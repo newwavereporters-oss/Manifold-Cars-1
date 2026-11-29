@@ -147,23 +147,89 @@ runTest('UnifiedDrivingStore prioritizes active wheel drag over keyboard and res
   assert.ok(resumedLeft.wheelAngleDeg < -120 && resumedLeft.steerAxis > 0.85, 'Held keyboard steer resumes cleanly after drag release');
 });
 
-runTest('UnifiedDrivingStore handles simultaneous opposing keys, alias releases, and clearAllInputs reset', () => {
+runTest('UnifiedDrivingStore handles simultaneous acceleration and steering, auto-repeat, independent releases, and opposing keys', () => {
   const store = new UnifiedDrivingStore();
 
-  // Simultaneous ArrowLeft + a, releasing 'a' must keep ArrowLeft active
+  // 1. Up + Left simultaneous -> accelerate while steering left (even if only ArrowUp repeats)
+  store.setKeyboardKey('ArrowUp', true, 'ArrowUp');
+  store.setKeyboardKey('ArrowLeft', true, 'ArrowLeft');
+  for (let i = 0; i < 30; i++) {
+    // Simulate OS repeating only the throttle key while ArrowLeft remains held
+    store.setKeyboardKey('ArrowUp', true, 'ArrowUp');
+    store.step(0.016);
+  }
+  const upLeft = store.getSnapshot();
+  assert.equal(upLeft.resolved.forward, true);
+  assert.equal(upLeft.keyboard.left, true);
+  assert.ok(upLeft.wheelAngleDeg < -110, `Expected wheel rotated left during Up+Left, got ${upLeft.wheelAngleDeg}`);
+  assert.ok(upLeft.steerAxis > 0.8, `Expected positive left steerAxis during Up+Left, got ${upLeft.steerAxis}`);
+
+  // 2. Releasing Left while holding Up -> forward stays active, steering smoothly returns to center
+  store.setKeyboardKey('ArrowLeft', false, 'ArrowLeft');
+  for (let i = 0; i < 40; i++) {
+    store.step(0.025);
+  }
+  const upOnly = store.getSnapshot();
+  assert.equal(upOnly.resolved.forward, true);
+  assert.equal(upOnly.wheelAngleDeg, 0);
+  assert.equal(upOnly.steerAxis, 0);
+
+  // 3. Up + Right simultaneous -> accelerate while steering right
+  store.setKeyboardKey('ArrowRight', true, 'ArrowRight');
+  for (let i = 0; i < 30; i++) {
+    store.step(0.016);
+  }
+  const upRight = store.getSnapshot();
+  assert.equal(upRight.resolved.forward, true);
+  assert.equal(upRight.keyboard.right, true);
+  assert.ok(upRight.wheelAngleDeg > 110, `Expected wheel rotated right during Up+Right, got ${upRight.wheelAngleDeg}`);
+  assert.ok(upRight.steerAxis < -0.8, `Expected negative right steerAxis during Up+Right, got ${upRight.steerAxis}`);
+
+  // 4. Releasing Up while holding Right -> forward stops, right steering remains active
+  store.setKeyboardKey('ArrowUp', false, 'ArrowUp');
+  const rightOnly = store.step(0.016);
+  assert.equal(rightOnly.resolved.forward, false);
+  assert.equal(rightOnly.keyboard.right, true);
+  assert.ok(rightOnly.wheelAngleDeg > 110);
+  assert.ok(rightOnly.steerAxis < -0.8);
+
+  // 5. Up + Left + Down simultaneous -> no conflicting state clears any held key
+  store.setKeyboardKey('ArrowRight', false, 'ArrowRight');
+  store.setKeyboardKey('ArrowUp', true, 'ArrowUp');
+  store.setKeyboardKey('ArrowLeft', true, 'ArrowLeft');
+  store.setKeyboardKey('ArrowDown', true, 'ArrowDown');
+  for (let i = 0; i < 20; i++) store.step(0.016);
+  const upLeftDown = store.getSnapshot();
+  assert.equal(upLeftDown.resolved.forward, true);
+  assert.equal(upLeftDown.resolved.backward, true);
+  assert.equal(upLeftDown.keyboard.left, true);
+  assert.ok(upLeftDown.steerAxis > 0.7);
+  store.clearAllInputs(true);
+
+  // 6. Mouse drag + ArrowUp held -> throttle continues while mouse drags wheel
+  store.setKeyboardKey('ArrowUp', true, 'ArrowUp');
+  store.beginWheelDrag(9, 'mouse');
+  store.updateWheelDragAngle(75, 9);
+  const dragWithThrottle = store.step(0.016);
+  assert.equal(dragWithThrottle.resolved.forward, true);
+  assert.equal(dragWithThrottle.wheelAngleDeg, 75);
+  assert.ok(dragWithThrottle.steerAxis < -0.4);
+  store.clearAllInputs(true);
+
+  // 7. Simultaneous ArrowLeft + a, releasing 'a' must keep ArrowLeft active
   store.setKeyboardKey('ArrowLeft', true, 'ArrowLeft');
   store.setKeyboardKey('a', true, 'KeyA');
   assert.equal(store.getKeyboardSteerDirection(), 1);
   store.setKeyboardKey('a', false, 'KeyA');
   assert.equal(store.getKeyboardSteerDirection(), 1);
 
-  // Simultaneous opposing ArrowLeft + ArrowRight cancels to 0; releasing ArrowLeft yields right (-1)
+  // 8. Simultaneous opposing ArrowLeft + ArrowRight cancels to 0; releasing ArrowLeft yields right (-1)
   store.setKeyboardKey('ArrowRight', true, 'ArrowRight');
   assert.equal(store.getKeyboardSteerDirection(), 0);
   store.setKeyboardKey('ArrowLeft', false, 'ArrowLeft');
   assert.equal(store.getKeyboardSteerDirection(), -1);
 
-  // Blur / modal clear resets everything cleanly
+  // 9. Blur / modal clear resets everything cleanly
   store.beginWheelDrag(2, 'mouse');
   store.updateWheelDragAngle(65, 2);
   store.setPedal('forward', true);
@@ -177,7 +243,7 @@ runTest('UnifiedDrivingStore handles simultaneous opposing keys, alias releases,
   assert.equal(cleared.resolved.right, false);
 });
 
-runTest('SteeringWheelControl and MobileTouchControls replace arrow buttons cleanly without Toyota/GR marks', () => {
+runTest('SteeringWheelControl, MobileTouchControls, and WorldCanvas preserve simultaneous inputs without listener teardown', () => {
   const touchControlsSrc = fs.readFileSync(
     path.resolve('src/components/world/MobileTouchControls.tsx'),
     'utf8'
@@ -203,6 +269,11 @@ runTest('SteeringWheelControl and MobileTouchControls replace arrow buttons clea
   assert.equal(wheelSrc.includes("window.addEventListener('pointermove'"), true, 'Desktop drag must track pointermove on window');
   assert.equal(worldCanvasSrc.includes('isScrollPreventableDrivingKey'), true, 'WorldCanvas must prevent Arrow keys from scrolling page');
   assert.equal(worldCanvasSrc.includes('unifiedDrivingInput'), true, 'WorldCanvas must read from single unified steering state');
+  assert.equal(
+    worldCanvasSrc.includes('[onEnterMarketplace, onInspectCar, onOpenCustomizer, onOpenDealerLounge]'),
+    false,
+    'WorldCanvas keyboard useEffect must not re-run and clear held keys when parent telemetry updates'
+  );
 });
 
 import {

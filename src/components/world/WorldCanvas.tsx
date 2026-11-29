@@ -289,6 +289,18 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
   const onZoneChangeRef = useRef(onZoneChange);
   onZoneChangeRef.current = onZoneChange;
 
+  const onInspectCarRef = useRef(onInspectCar);
+  onInspectCarRef.current = onInspectCar;
+
+  const onEnterMarketplaceRef = useRef(onEnterMarketplace);
+  onEnterMarketplaceRef.current = onEnterMarketplace;
+
+  const onOpenCustomizerRef = useRef(onOpenCustomizer);
+  onOpenCustomizerRef.current = onOpenCustomizer;
+
+  const onOpenDealerLoungeRef = useRef(onOpenDealerLounge);
+  onOpenDealerLoungeRef.current = onOpenDealerLounge;
+
   const onSpeedChangeRef = useRef(onSpeedChange);
   onSpeedChangeRef.current = onSpeedChange;
 
@@ -876,6 +888,10 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         return;
       }
 
+      if (e.metaKey || e.ctrlKey || e.altKey) {
+        return;
+      }
+
       if (isScrollPreventableDrivingKey(e.key, e.code)) {
         e.preventDefault();
       }
@@ -885,7 +901,7 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
       keys.current[k] = true;
       keys.current[e.code] = true;
 
-      // Sync Arrow / WASD / Space into unified driving controller
+      // Sync Arrow / WASD / Space into unified driving controller independently per key
       unifiedDrivingInput.setKeyboardKey(e.key, true, e.code);
 
       // Horn on 'h' (strictly separate from steering)
@@ -899,21 +915,21 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
       // Proximity Action on 'E'
       if (k === 'e' && activeZoneRef.current) {
         if (activeZoneRef.current === 'marketplace') {
-          onEnterMarketplace?.();
+          onEnterMarketplaceRef.current?.();
         } else if (activeZoneRef.current === 'customizer') {
-          onOpenCustomizer?.();
+          onOpenCustomizerRef.current?.();
         } else if (activeZoneRef.current === 'dealer-lounge') {
-          onOpenDealerLounge?.();
+          onOpenDealerLoungeRef.current?.();
         } else if (activeZoneRef.current === 'coastal-race') {
           onStartCoastalRaceRef.current?.();
         } else {
-          onInspectCar?.(activeZoneRef.current);
+          onInspectCarRef.current?.(activeZoneRef.current);
         }
       }
 
       // Customizer shortcut on 'C'
       if (k === 'c') {
-        onOpenCustomizer?.();
+        onOpenCustomizerRef.current?.();
       }
 
       // Transmission gear shortcuts: 1 (P), 2 (D0), 3 (D2), 4 (D1), 5 (R)
@@ -971,6 +987,15 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
+      if (
+        !presentationModeRef.current &&
+        !drivingDisabledRef.current &&
+        !isEditableFocused(e.target) &&
+        isScrollPreventableDrivingKey(e.key, e.code)
+      ) {
+        e.preventDefault();
+      }
+
       const k = e.key.toLowerCase();
       keys.current[k] = false;
       keys.current[e.code] = false;
@@ -995,7 +1020,7 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
       document.removeEventListener('visibilitychange', handleVisibility);
       clearHeldKeys();
     };
-  }, [onEnterMarketplace, onInspectCar, onOpenCustomizer, onOpenDealerLounge]);
+  }, []);
 
   // Reset Drone Orbit framing cleanly whenever entering DRONE mode
   useEffect(() => {

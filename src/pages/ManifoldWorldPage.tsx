@@ -1214,20 +1214,34 @@ export const ManifoldWorldPage: React.FC<ManifoldWorldPageProps> = ({
     setCoastalRaceState(null);
   }, []);
 
-  const handleSpeedTrap = (recordedSpeed: number) => {
+  const carsRef = useRef(cars);
+  carsRef.current = cars;
+
+  const handleSpeedTrap = useCallback((recordedSpeed: number) => {
     setSpeedTrapRecord(recordedSpeed);
     setTimeout(() => {
       setSpeedTrapRecord(null);
     }, 4500);
-  };
+  }, []);
 
-  const handleInspectShowroomCar = (carIdentifier: string) => {
+  const handleInspectShowroomCar = useCallback((carIdentifier: string) => {
+    const list = carsRef.current;
     const matched =
-      cars.find((c) => c.id === carIdentifier || c.slug === carIdentifier) || cars[0];
+      list.find((c) => c.id === carIdentifier || c.slug === carIdentifier) || list[0];
     if (matched) {
       setInspectingCar(matched);
     }
-  };
+  }, []);
+
+  const handleSpeedChange = useCallback((speed: number, revs: number, g: string) => {
+    setSpeedKmh(speed);
+    setRpm(revs);
+    setGear(g);
+  }, []);
+
+  const handleOpenMarketplaceModal = useCallback(() => setIsMarketplaceModalOpen(true), []);
+  const handleOpenCustomizerDrawer = useCallback(() => setIsCustomizerOpen(true), []);
+  const handleOpenDealerLoungeModal = useCallback(() => setIsDealerLoungeOpen(true), []);
 
   // Enforce 24-hour setting lock across all vehicle customization handlers
   const mergeWithLockEnforcement = (candidate: CarCustomization): CarCustomization => {
@@ -1460,17 +1474,13 @@ export const ManifoldWorldPage: React.FC<ManifoldWorldPageProps> = ({
             drivingDisabled={isDrivingBlocked}
             remotePlayers={worldStage === 'GAME' ? remotePlayers : []}
             onProjectedRemotePlayers={worldStage === 'GAME' ? handleProjectedPlayers : undefined}
-            onZoneChange={(zone) => setActiveZone(zone)}
-            onSpeedChange={(speed, revs, g) => {
-              setSpeedKmh(speed);
-              setRpm(revs);
-              setGear(g);
-            }}
+            onZoneChange={setActiveZone}
+            onSpeedChange={handleSpeedChange}
             onSpeedTrapTrigger={handleSpeedTrap}
             onInspectCar={handleInspectShowroomCar}
-            onEnterMarketplace={() => setIsMarketplaceModalOpen(true)}
-            onOpenCustomizer={() => setIsCustomizerOpen(true)}
-            onOpenDealerLounge={() => setIsDealerLoungeOpen(true)}
+            onEnterMarketplace={handleOpenMarketplaceModal}
+            onOpenCustomizer={handleOpenCustomizerDrawer}
+            onOpenDealerLounge={handleOpenDealerLoungeModal}
             onCarPositionUpdate={handleCarPositionUpdate}
             onMotionSample={handleMotionSample}
             onInitStageChange={setInitStage}
