@@ -2106,15 +2106,25 @@ async function fetchPublicCarsFromSupabase(client) {
     const dealerIds = Array.from(
       new Set(publicBase.map((r) => String(r.dealer_id || "")).filter(Boolean))
     );
+    const isMissingViewErr = (err) => {
+      if (!err) return false;
+      const msg = String(err.message || "").toLowerCase();
+      return err.code === "42P01" || err.code === "PGRST205" || msg.includes("public_dealers") || msg.includes("does not exist") || msg.includes("could not find");
+    };
     const fetchSafeDealers = async () => {
       if (dealerIds.length === 0) return { data: [] };
+      const viewRes = await client.from("public_dealers").select("id, name, business_name, slug, city, state, is_verified, dealer_status, joined_year").in("id", dealerIds);
+      if (!viewRes.error || !isMissingViewErr(viewRes.error)) {
+        return viewRes;
+      }
+      const dealerClient = getSupabaseAdminClient() ?? client;
       const dealerCandidates = resolvedServerCarDealerSelect ? [
         resolvedServerCarDealerSelect,
         ...PUBLIC_DEALER_SELECT_CANDIDATES.filter((c) => c !== resolvedServerCarDealerSelect)
       ] : PUBLIC_DEALER_SELECT_CANDIDATES;
       let res = { data: [] };
       for (const cols of dealerCandidates) {
-        res = await client.from("dealers").select(cols).in("id", dealerIds);
+        res = await dealerClient.from("dealers").select(cols).in("id", dealerIds);
         if (!res.error) {
           resolvedServerCarDealerSelect = cols;
           break;
@@ -2239,6 +2249,7 @@ var carsRouter = router3;
 
 // server/routes/dealers.ts
 var router4 = Router4();
+var PUBLIC_DEALER_VIEW_COLUMNS = "id, name, business_name, slug, city, state, is_verified, dealer_status, joined_year";
 var PUBLIC_DEALER_COLUMN_CANDIDATES = [
   "id, business_name, slug, city, state, is_verified, dealer_status, joined_year",
   "id, name, business_name, slug, city, state, is_verified, dealer_status, joined_year",
@@ -2248,6 +2259,11 @@ var PUBLIC_DEALER_COLUMN_CANDIDATES = [
   "id, name, city, state, is_verified, joined_year"
 ];
 var resolvedPublicDealerColumns = null;
+function isMissingPublicDealersViewError(err) {
+  if (!err) return false;
+  const msg = String(err.message || "").toLowerCase();
+  return err.code === "42P01" || err.code === "PGRST205" || msg.includes("public_dealers") || msg.includes("does not exist") || msg.includes("could not find");
+}
 router4.get("/public", standardApiLimiter, async (_req, res) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   res.setHeader("Pragma", "no-cache");
@@ -2261,19 +2277,22 @@ router4.get("/public", standardApiLimiter, async (_req, res) => {
       supabaseHost
     });
   }
-  const candidates = resolvedPublicDealerColumns ? [
-    resolvedPublicDealerColumns,
-    ...PUBLIC_DEALER_COLUMN_CANDIDATES.filter((c) => c !== resolvedPublicDealerColumns)
-  ] : PUBLIC_DEALER_COLUMN_CANDIDATES;
-  let query = null;
-  for (const cols of candidates) {
-    query = await supabase.from("dealers").select(cols);
-    if (!query.error) {
-      resolvedPublicDealerColumns = cols;
-      break;
-    }
-    if (query.error?.code !== "42703") {
-      break;
+  let query = await supabase.from("public_dealers").select(PUBLIC_DEALER_VIEW_COLUMNS);
+  if (query?.error && isMissingPublicDealersViewError(query.error)) {
+    const dealerClient = getSupabaseAdminClient() ?? supabase;
+    const candidates = resolvedPublicDealerColumns ? [
+      resolvedPublicDealerColumns,
+      ...PUBLIC_DEALER_COLUMN_CANDIDATES.filter((c) => c !== resolvedPublicDealerColumns)
+    ] : PUBLIC_DEALER_COLUMN_CANDIDATES;
+    for (const cols of candidates) {
+      query = await dealerClient.from("dealers").select(cols);
+      if (!query.error) {
+        resolvedPublicDealerColumns = cols;
+        break;
+      }
+      if (query.error?.code !== "42703") {
+        break;
+      }
     }
   }
   if (query?.error) {

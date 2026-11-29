@@ -61,10 +61,10 @@ class AuthService {
 
   /**
    * Section 2: ADMIN AUTHORIZATION
-   * Checks public.admin_users for:
-   * - user_id = auth.users.id (or email match)
+   * Checks public.admin_users strictly by:
+   * - user_id = auth.users.id (UUID-only, no email fallback)
    * - status = 'active'
-   * - role = 'admin' / authorized role
+   * - role = 'admin' / 'super_admin' / 'administrator'
    */
   private async verifyAdminAuthorization(
     userId: string,
@@ -73,34 +73,13 @@ class AuthService {
     const cleanEmail = email.trim().toLowerCase();
 
     try {
-      // 1. Query public.admin_users by authenticated user_id
-      let { data, error } = await supabase
+      // Query public.admin_users strictly by authenticated user_id
+      const { data, error } = await supabase
         .from('admin_users')
         .select('*')
         .eq('user_id', userId)
         .eq('status', 'active')
         .maybeSingle();
-
-      // 2. If not matched by user_id, check by authorized email
-      if (!data && cleanEmail) {
-        const emailQuery = await supabase
-          .from('admin_users')
-          .select('*')
-          .ilike('email', cleanEmail)
-          .eq('status', 'active')
-          .maybeSingle();
-
-        if (emailQuery.data) {
-          data = emailQuery.data;
-          // Associate user_id with auth.users.id
-          if (!data.user_id || data.user_id !== userId) {
-            await supabase
-              .from('admin_users')
-              .update({ user_id: userId })
-              .eq('id', data.id);
-          }
-        }
-      }
 
       if (error || !data) {
         return null;

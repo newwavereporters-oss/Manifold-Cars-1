@@ -2,7 +2,7 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { getServerEnv } from '../config/env.js';
-import { getSupabaseClient } from '../lib/supabaseServer.js';
+import { getSupabaseAdminClient, getSupabaseClient } from '../lib/supabaseServer.js';
 import { standardApiLimiter } from '../middleware/rateLimit.js';
 import { extractSupabaseHost } from './world.js';
 import { isApprovedVehicleImageUrl } from '../../src/utils/vehicleImageUrl.js';
@@ -115,8 +115,31 @@ export async function fetchPublicCarsFromSupabase(client: SupabaseClient): Promi
       new Set(publicBase.map((r) => String(r.dealer_id || '')).filter(Boolean))
     );
 
+    const isMissingViewErr = (err: any): boolean => {
+      if (!err) return false;
+      const msg = String(err.message || '').toLowerCase();
+      return (
+        err.code === '42P01' ||
+        err.code === 'PGRST205' ||
+        msg.includes('public_dealers') ||
+        msg.includes('does not exist') ||
+        msg.includes('could not find')
+      );
+    };
+
     const fetchSafeDealers = async () => {
       if (dealerIds.length === 0) return { data: [] };
+
+      const viewRes = await client
+        .from('public_dealers')
+        .select('id, name, business_name, slug, city, state, is_verified, dealer_status, joined_year')
+        .in('id', dealerIds);
+
+      if (!viewRes.error || !isMissingViewErr(viewRes.error)) {
+        return viewRes;
+      }
+
+      const dealerClient = getSupabaseAdminClient() ?? client;
       const dealerCandidates = resolvedServerCarDealerSelect
         ? [
             resolvedServerCarDealerSelect,
@@ -125,7 +148,7 @@ export async function fetchPublicCarsFromSupabase(client: SupabaseClient): Promi
         : PUBLIC_DEALER_SELECT_CANDIDATES;
       let res: any = { data: [] };
       for (const cols of dealerCandidates) {
-        res = await client.from('dealers').select(cols).in('id', dealerIds);
+        res = await dealerClient.from('dealers').select(cols).in('id', dealerIds);
         if (!res.error) {
           resolvedServerCarDealerSelect = cols;
           break;

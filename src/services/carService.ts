@@ -212,18 +212,51 @@ class CarService {
     }
   }
 
+  private isMissingPublicDealersViewError(err: any): boolean {
+    if (!err) return false;
+    const msg = String(err.message || '').toLowerCase();
+    return (
+      err.code === '42P01' ||
+      err.code === 'PGRST205' ||
+      msg.includes('public_dealers') ||
+      msg.includes('does not exist') ||
+      msg.includes('could not find')
+    );
+  }
+
   private async enrichCarsFromSeparateTables(rawCarRows: any[]): Promise<any[]> {
     if (!Array.isArray(rawCarRows) || rawCarRows.length === 0) return [];
+
+    const hasJoinedMedia = rawCarRows.every((r) => Array.isArray(r.car_media));
+    const hasJoinedImages = rawCarRows.every((r) => Array.isArray(r.car_images));
 
     const carIds = Array.from(
       new Set(rawCarRows.map((r) => String(r.id || '')).filter(Boolean))
     );
     const dealerIds = Array.from(
-      new Set(rawCarRows.map((r) => String(r.dealer_id || '')).filter(Boolean))
+      new Set(
+        rawCarRows
+          .filter((r) => !r.dealers && r.dealer_id)
+          .map((r) => String(r.dealer_id || ''))
+          .filter(Boolean)
+      )
     );
+
+    const PUBLIC_VIEW_COLS =
+      'id, name, business_name, slug, city, state, is_verified, dealer_status, joined_year';
 
     const fetchSafeDealers = async () => {
       if (dealerIds.length === 0) return { data: [], error: null };
+
+      const viewRes = await supabase
+        .from('public_dealers')
+        .select(PUBLIC_VIEW_COLS)
+        .in('id', dealerIds);
+
+      if (!viewRes.error || !this.isMissingPublicDealersViewError(viewRes.error)) {
+        return viewRes;
+      }
+
       const candidates = resolvedCarDealerSelect
         ? [
             resolvedCarDealerSelect,
@@ -243,10 +276,10 @@ class CarService {
     };
 
     const [mediaSettled, imagesSettled, dealersSettled] = await Promise.allSettled([
-      carIds.length > 0
+      !hasJoinedMedia && carIds.length > 0
         ? supabase.from('car_media').select('*').in('car_id', carIds)
         : Promise.resolve({ data: [], error: null }),
-      carIds.length > 0
+      !hasJoinedImages && carIds.length > 0
         ? supabase.from('car_images').select('*').in('car_id', carIds)
         : Promise.resolve({ data: [], error: null }),
       fetchSafeDealers(),
@@ -380,33 +413,26 @@ class CarService {
           // load shared public inventory from /api/cars instead of failing.
           resolvedRows = await this.fetchPublicCarsViaApi();
         } else {
-          // 1. Primary relational query with non-PII dealer projection
-          const candidates = resolvedCarDealerSelect
-            ? [
-                resolvedCarDealerSelect,
-                ...PUBLIC_DEALER_SELECT_CANDIDATES.filter((c) => c !== resolvedCarDealerSelect),
-              ]
-            : PUBLIC_DEALER_SELECT_CANDIDATES;
-          let primary: any = { data: null, error: null };
-          for (const cols of candidates) {
-            primary = await supabase
-              .from('cars')
-              .select(`
-                *,
-                car_media (*),
-                car_images (*),
-                dealers (${cols})
-              `)
-              .order('created_at', { ascending: false });
-            if (!primary.error) {
-              resolvedCarDealerSelect = cols;
-              break;
-            }
-            if (primary.error?.code !== '42703') break;
+          // 1. Primary car + media/images query (dealer display metadata enriched via public_dealers)
+          let primary: any = await supabase
+            .from('cars')
+            .select(`
+              *,
+              car_media (*),
+              car_images (*)
+            `)
+            .order('created_at', { ascending: false });
+
+          if (primary.error?.code === '42703') {
+            primary = await supabase.from('cars').select(`
+              *,
+              car_media (*),
+              car_images (*)
+            `);
           }
 
           if (!primary.error && Array.isArray(primary.data)) {
-            resolvedRows = primary.data;
+            resolvedRows = await this.enrichCarsFromSeparateTables(primary.data);
           } else {
             // 2. Fallback when relational FKs or join permissions fail (e.g. PGRST200)
             console.warn(
@@ -463,34 +489,20 @@ class CarService {
       return apiRow ? mapSupabaseToCar(apiRow) : null;
     }
 
-    const candidates = resolvedCarDealerSelect
-      ? [
-          resolvedCarDealerSelect,
-          ...PUBLIC_DEALER_SELECT_CANDIDATES.filter((c) => c !== resolvedCarDealerSelect),
-        ]
-      : PUBLIC_DEALER_SELECT_CANDIDATES;
-
-    let primary: any = { data: null, error: null };
-    for (const cols of candidates) {
-      primary = await supabase
-        .from('cars')
-        .select(`
-          *,
-          car_media (*),
-          car_images (*),
-          dealers (${cols})
-        `)
-        .eq('id', id)
-        .maybeSingle();
-      if (!primary.error) {
-        resolvedCarDealerSelect = cols;
-        break;
-      }
-      if (primary.error?.code !== '42703') break;
-    }
+    const primary = await supabase
+      .from('cars')
+      .select(`
+        *,
+        car_media (*),
+        car_images (*)
+      `)
+      .eq('id', id)
+      .maybeSingle();
 
     if (!primary.error) {
-      return primary.data ? mapSupabaseToCar(primary.data) : null;
+      if (!primary.data) return null;
+      const [enriched] = await this.enrichCarsFromSeparateTables([primary.data]);
+      return enriched ? mapSupabaseToCar(enriched) : null;
     }
 
     const fallback = await supabase.from('cars').select('*').eq('id', id).maybeSingle();
@@ -508,34 +520,20 @@ class CarService {
       return apiRow ? mapSupabaseToCar(apiRow) : null;
     }
 
-    const candidates = resolvedCarDealerSelect
-      ? [
-          resolvedCarDealerSelect,
-          ...PUBLIC_DEALER_SELECT_CANDIDATES.filter((c) => c !== resolvedCarDealerSelect),
-        ]
-      : PUBLIC_DEALER_SELECT_CANDIDATES;
-
-    let primary: any = { data: null, error: null };
-    for (const cols of candidates) {
-      primary = await supabase
-        .from('cars')
-        .select(`
-          *,
-          car_media (*),
-          car_images (*),
-          dealers (${cols})
-        `)
-        .eq('slug', slug)
-        .maybeSingle();
-      if (!primary.error) {
-        resolvedCarDealerSelect = cols;
-        break;
-      }
-      if (primary.error?.code !== '42703') break;
-    }
+    const primary = await supabase
+      .from('cars')
+      .select(`
+        *,
+        car_media (*),
+        car_images (*)
+      `)
+      .eq('slug', slug)
+      .maybeSingle();
 
     if (!primary.error) {
-      return primary.data ? mapSupabaseToCar(primary.data) : null;
+      if (!primary.data) return null;
+      const [enriched] = await this.enrichCarsFromSeparateTables([primary.data]);
+      return enriched ? mapSupabaseToCar(enriched) : null;
     }
 
     const fallback = await supabase.from('cars').select('*').eq('slug', slug).maybeSingle();

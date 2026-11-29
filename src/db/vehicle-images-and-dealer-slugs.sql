@@ -69,17 +69,46 @@ GRANT EXECUTE ON FUNCTION public.is_game_player() TO authenticated, service_role
 --    re-encodes images with Sharp/libvips, and writes using server-side service_role.
 -- ------------------------------------------------------------------------------
 DROP POLICY IF EXISTS "Public read vehicle images" ON storage.objects;
+DROP POLICY IF EXISTS "Public read published vehicle images" ON storage.objects;
+DROP POLICY IF EXISTS "Dealers read own vehicle images" ON storage.objects;
+DROP POLICY IF EXISTS "Admins read all vehicle images" ON storage.objects;
 DROP POLICY IF EXISTS "Dealers upload own vehicle images" ON storage.objects;
 DROP POLICY IF EXISTS "Dealers update own vehicle images" ON storage.objects;
 DROP POLICY IF EXISTS "Dealers delete own vehicle images" ON storage.objects;
 
-CREATE POLICY "Public read vehicle images"
+CREATE POLICY "Public read published vehicle images"
 ON storage.objects
 FOR SELECT
 TO anon, authenticated
 USING (
   bucket_id = 'vehicle-images'
   AND name ~* '\.(webp|jpe?g)$'
+  AND EXISTS (
+    SELECT 1
+    FROM public.cars c
+    WHERE c.id::TEXT = pg_catalog.split_part(name, '/', 2)
+      AND pg_catalog.upper(COALESCE(c.status::TEXT, '')) = 'PUBLISHED'
+  )
+);
+
+CREATE POLICY "Dealers read own vehicle images"
+ON storage.objects
+FOR SELECT
+TO authenticated
+USING (
+  bucket_id = 'vehicle-images'
+  AND name ~* '\.(webp|jpe?g)$'
+  AND public.current_dealer_id() IS NOT NULL
+  AND pg_catalog.split_part(name, '/', 1) = public.current_dealer_id()::TEXT
+);
+
+CREATE POLICY "Admins read all vehicle images"
+ON storage.objects
+FOR SELECT
+TO authenticated
+USING (
+  bucket_id = 'vehicle-images'
+  AND public.is_active_admin()
 );
 
 -- ------------------------------------------------------------------------------

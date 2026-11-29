@@ -111,7 +111,10 @@ CREATE TABLE IF NOT EXISTS public.cars (
   description TEXT,
   status TEXT NOT NULL DEFAULT 'DRAFT', -- 'PUBLISHED', 'DRAFT', 'ARCHIVED', 'SOLD'
   is_featured BOOLEAN DEFAULT false,
-  is_verified BOOLEAN DEFAULT true,
+  is_verified BOOLEAN DEFAULT false,
+  inspection_score INTEGER,
+  verified_by TEXT,
+  verified_date TEXT,
   views_count INTEGER DEFAULT 0,
   features JSONB DEFAULT '[]'::jsonb,
   
@@ -378,59 +381,250 @@ ALTER TABLE public.commissions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.car_hunt_requests ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.admin_users ENABLE ROW LEVEL SECURITY;
 
--- Helper function to check if requesting user is active admin
+-- Helper functions to check if requesting user is an active admin
 CREATE OR REPLACE FUNCTION public.is_active_admin()
-RETURNS BOOLEAN AS $$
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_matched BOOLEAN := false;
 BEGIN
-  RETURN EXISTS (
-    SELECT 1 FROM public.admin_users
-    WHERE (user_id = auth.uid() OR email = auth.jwt()->>'email')
-      AND status = 'active'
-  );
-END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+  IF v_uid IS NULL THEN
+    RETURN false;
+  END IF;
 
--- Public can read published vehicles and media
-CREATE POLICY "Public read published cars" ON public.cars FOR SELECT USING (status = 'PUBLISHED' OR public.is_active_admin());
-CREATE POLICY "Admins moderate cars" ON public.cars FOR UPDATE USING (public.is_active_admin());
-CREATE POLICY "Admins delete cars" ON public.cars FOR DELETE USING (public.is_active_admin());
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.admin_users au
+    WHERE au.user_id = v_uid
+      AND pg_catalog.lower(au.status::TEXT) = 'active'
+      AND pg_catalog.lower(au.role::TEXT) IN ('admin', 'super_admin', 'superadmin', 'administrator')
+  ) INTO v_matched;
+
+  RETURN COALESCE(v_matched, false);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_admin()
+RETURNS BOOLEAN
+LANGUAGE SQL
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT public.is_active_admin();
+$$;
+
+REVOKE ALL ON FUNCTION public.is_active_admin() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_active_admin() TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated, service_role;
+
+-- Public can read published vehicles and published media only
+CREATE POLICY "Public read published cars" ON public.cars
+  FOR SELECT TO anon, authenticated
+  USING (pg_catalog.upper(COALESCE(status::TEXT, '')) = 'PUBLISHED');
+CREATE POLICY "Admins read all cars" ON public.cars
+  FOR SELECT TO authenticated
+  USING (public.is_active_admin());
+CREATE POLICY "Admins moderate cars" ON public.cars
+  FOR UPDATE TO authenticated
+  USING (public.is_active_admin())
+  WITH CHECK (public.is_active_admin());
+CREATE POLICY "Admins delete cars" ON public.cars
+  FOR DELETE TO authenticated
+  USING (public.is_active_admin());
 
 -- PHASE 4: Admin MUST NOT list or create dealer vehicles (Section 1 Requirement)
 -- Only Admin-approved authenticated dealers may insert vehicles, and only with their own dealer_id
 CREATE POLICY "Dealers insert own cars" ON public.cars
-  FOR INSERT
+  FOR INSERT TO authenticated
   WITH CHECK (
     public.is_approved_dealer() AND
-    dealer_id::TEXT = public.current_dealer_id() AND
-    public.current_dealer_id() IS NOT NULL
+    public.current_dealer_id() IS NOT NULL AND
+    dealer_id::TEXT = public.current_dealer_id()::TEXT AND
+    COALESCE(is_verified, false) = false AND
+    COALESCE(is_featured, false) = false
   );
 
-CREATE POLICY "Public read car media" ON public.car_media FOR SELECT USING (status = 'published' OR public.is_active_admin());
-CREATE POLICY "Admins full access car media" ON public.car_media FOR ALL USING (public.is_active_admin());
+CREATE POLICY "Public read car media" ON public.car_media
+  FOR SELECT TO anon, authenticated
+  USING (
+    COALESCE(NULLIF(pg_catalog.lower(pg_catalog.btrim(status::TEXT)), ''), 'published') = 'published'
+    AND (
+      car_id IS NULL
+      OR EXISTS (
+        SELECT 1 FROM public.cars c
+        WHERE c.id::TEXT = car_media.car_id::TEXT
+          AND pg_catalog.upper(COALESCE(c.status::TEXT, '')) = 'PUBLISHED'
+      )
+    )
+  );
+CREATE POLICY "Dealers view own car media" ON public.car_media
+  FOR SELECT TO authenticated
+  USING (
+    public.current_dealer_id() IS NOT NULL
+    AND car_id IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM public.cars c
+      WHERE c.id::TEXT = car_media.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+    )
+  );
+CREATE POLICY "Dealers insert own car media" ON public.car_media
+  FOR INSERT TO authenticated
+  WITH CHECK (
+    public.current_dealer_id() IS NOT NULL
+    AND car_id IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM public.cars c
+      WHERE c.id::TEXT = car_media.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+    )
+  );
+CREATE POLICY "Dealers update own car media" ON public.car_media
+  FOR UPDATE TO authenticated
+  USING (
+    public.current_dealer_id() IS NOT NULL
+    AND car_id IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM public.cars c
+      WHERE c.id::TEXT = car_media.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+    )
+  )
+  WITH CHECK (
+    public.current_dealer_id() IS NOT NULL
+    AND car_id IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM public.cars c
+      WHERE c.id::TEXT = car_media.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+    )
+  );
+CREATE POLICY "Dealers delete own car media" ON public.car_media
+  FOR DELETE TO authenticated
+  USING (
+    public.current_dealer_id() IS NOT NULL
+    AND car_id IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM public.cars c
+      WHERE c.id::TEXT = car_media.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+    )
+  );
+CREATE POLICY "Admins full access car media" ON public.car_media
+  FOR ALL TO authenticated
+  USING (public.is_active_admin())
+  WITH CHECK (public.is_active_admin());
 
-CREATE POLICY "Public read car images" ON public.car_images FOR SELECT USING (true);
-CREATE POLICY "Admins full access car images" ON public.car_images FOR ALL USING (public.is_active_admin());
+CREATE POLICY "Public read car images" ON public.car_images
+  FOR SELECT TO anon, authenticated
+  USING (
+    EXISTS (
+      SELECT 1 FROM public.cars c
+      WHERE c.id::TEXT = car_images.car_id::TEXT
+        AND pg_catalog.upper(COALESCE(c.status::TEXT, '')) = 'PUBLISHED'
+    )
+  );
+CREATE POLICY "Dealers view own car images" ON public.car_images
+  FOR SELECT TO authenticated
+  USING (
+    public.current_dealer_id() IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM public.cars c
+      WHERE c.id::TEXT = car_images.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+    )
+  );
+CREATE POLICY "Dealers insert own car images" ON public.car_images
+  FOR INSERT TO authenticated
+  WITH CHECK (
+    public.current_dealer_id() IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM public.cars c
+      WHERE c.id::TEXT = car_images.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+    )
+  );
+CREATE POLICY "Dealers update own car images" ON public.car_images
+  FOR UPDATE TO authenticated
+  USING (
+    public.current_dealer_id() IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM public.cars c
+      WHERE c.id::TEXT = car_images.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+    )
+  )
+  WITH CHECK (
+    public.current_dealer_id() IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM public.cars c
+      WHERE c.id::TEXT = car_images.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+    )
+  );
+CREATE POLICY "Dealers delete own car images" ON public.car_images
+  FOR DELETE TO authenticated
+  USING (
+    public.current_dealer_id() IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM public.cars c
+      WHERE c.id::TEXT = car_images.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+    )
+  );
+CREATE POLICY "Admins full access car images" ON public.car_images
+  FOR ALL TO authenticated
+  USING (public.is_active_admin())
+  WITH CHECK (public.is_active_admin());
 
-CREATE POLICY "Public read active brands" ON public.car_brands FOR SELECT USING (is_active = true OR public.is_active_admin());
-CREATE POLICY "Admins full access brands" ON public.car_brands FOR ALL USING (public.is_active_admin());
+CREATE POLICY "Public read active brands" ON public.car_brands FOR SELECT TO anon, authenticated USING (is_active = true);
+CREATE POLICY "Admins full access brands" ON public.car_brands FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
 
-CREATE POLICY "Public read active models" ON public.car_models FOR SELECT USING (is_active = true OR public.is_active_admin());
-CREATE POLICY "Admins full access models" ON public.car_models FOR ALL USING (public.is_active_admin());
+CREATE POLICY "Public read active models" ON public.car_models FOR SELECT TO anon, authenticated USING (is_active = true);
+CREATE POLICY "Admins full access models" ON public.car_models FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
 
-CREATE POLICY "Public read active types" ON public.car_types FOR SELECT USING (is_active = true OR public.is_active_admin());
-CREATE POLICY "Admins full access types" ON public.car_types FOR ALL USING (public.is_active_admin());
+CREATE POLICY "Public read active types" ON public.car_types FOR SELECT TO anon, authenticated USING (is_active = true);
+CREATE POLICY "Admins full access types" ON public.car_types FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
 
--- Dealers: Public can read basic non-confidential info; Admins have full access
-CREATE POLICY "Public read dealers" ON public.dealers FOR SELECT USING (true);
-CREATE POLICY "Admins full access dealers" ON public.dealers FOR ALL USING (public.is_active_admin());
+-- Dealers: PII locked down to owner dealer & admins; public uses public_dealers view
+REVOKE ALL ON public.dealers FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.dealers TO authenticated;
+CREATE POLICY "Admins full access dealers" ON public.dealers FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+CREATE POLICY "Dealers view own dealer row" ON public.dealers FOR SELECT TO authenticated USING (public.current_dealer_id() IS NOT NULL AND id::TEXT = public.current_dealer_id()::TEXT);
 
--- Inquiries: Public can submit; Admins can read & update
-CREATE POLICY "Public insert inquiries" ON public.buyer_inquiries FOR INSERT WITH CHECK (true);
-CREATE POLICY "Admins full access inquiries" ON public.buyer_inquiries FOR ALL USING (public.is_active_admin());
+CREATE OR REPLACE VIEW public.public_dealers AS
+SELECT
+  dealers.id,
+  dealers.name,
+  dealers.name AS business_name,
+  dealers.slug,
+  dealers.city,
+  dealers.state,
+  dealers.is_verified,
+  dealers.dealer_status,
+  dealers.joined_year,
+  dealers.created_at
+FROM public.dealers
+WHERE COALESCE(dealers.dealer_status, 'approved') NOT IN ('disapproved', 'suspended');
+
+REVOKE ALL ON public.public_dealers FROM PUBLIC;
+GRANT SELECT ON public.public_dealers TO anon, authenticated, service_role;
+
+-- Inquiries: Public can submit; Admins & owning Dealers can read & update
+CREATE POLICY "Public insert inquiries" ON public.buyer_inquiries FOR INSERT TO anon, authenticated WITH CHECK (true);
+CREATE POLICY "Admins full access inquiries" ON public.buyer_inquiries FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
 
 -- Car Hunt Requests: Public can submit; Admins can read & manage
-CREATE POLICY "Public can submit car hunt requests" ON public.car_hunt_requests FOR INSERT WITH CHECK (true);
-CREATE POLICY "Admins full access car hunt requests" ON public.car_hunt_requests FOR ALL USING (public.is_active_admin());
+CREATE POLICY "Public can submit car hunt requests" ON public.car_hunt_requests FOR INSERT TO anon, authenticated WITH CHECK (true);
+CREATE POLICY "Admins full access car hunt requests" ON public.car_hunt_requests FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
 
 -- Sales & Commissions: Admin only
 CREATE POLICY "Admins full access sales" ON public.sales FOR ALL USING (public.is_active_admin());
@@ -450,7 +644,7 @@ CREATE POLICY "Admins manage commission agreements" ON public.commission_agreeme
   FOR ALL USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
 
 CREATE POLICY "Dealers read own agreement" ON public.commission_agreements
-  FOR SELECT USING (dealer_id::TEXT = public.current_dealer_id());
+  FOR SELECT TO authenticated USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id());
 
 -- Seed Initial Commission Rules (Section 5 Tiers)
 INSERT INTO public.commission_rules (id, name, min_price, max_price, commission_percentage, fixed_fee, currency, is_active)
@@ -462,9 +656,16 @@ VALUES
   ('crule-tier-5', 'Tier 5 (₦50M+)', 50000000, NULL, 0.8, 0, 'NGN', true)
 ON CONFLICT (id) DO NOTHING;
 
--- Admin Users table: authenticated users can read their own authorization row; admins can manage
-CREATE POLICY "Self read admin authorization" ON public.admin_users FOR SELECT USING (user_id = auth.uid() OR email = auth.jwt()->>'email');
-CREATE POLICY "Admins manage admin users" ON public.admin_users FOR ALL USING (public.is_active_admin());
+-- Admin Users table: ENABLE (not FORCE) RLS so SECURITY DEFINER is_active_admin() works across all owner configs;
+-- authenticated users can read their own authorization row by UUID only; active admins can manage
+ALTER TABLE public.admin_users ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "Self read admin authorization" ON public.admin_users
+  FOR SELECT TO authenticated
+  USING (user_id = auth.uid());
+CREATE POLICY "Admins manage admin users" ON public.admin_users
+  FOR ALL TO authenticated
+  USING (public.is_active_admin())
+  WITH CHECK (public.is_active_admin());
 
 -- ==============================================================================
 -- PHASE 3: DEALER OPERATIONS RLS POLICIES & FUNCTIONS
@@ -511,8 +712,9 @@ $$ LANGUAGE plpgsql SECURITY DEFINER STABLE;
 
 -- Dealer Inquiries: Dealer can read inquiries only for vehicles they own
 CREATE POLICY "Dealers view inquiries for own cars" ON public.buyer_inquiries
-  FOR SELECT
+  FOR SELECT TO authenticated
   USING (
+    public.current_dealer_id() IS NOT NULL AND
     car_id IN (
       SELECT id FROM public.cars
       WHERE dealer_id::TEXT = public.current_dealer_id()
@@ -521,68 +723,190 @@ CREATE POLICY "Dealers view inquiries for own cars" ON public.buyer_inquiries
 
 -- Dealer Inquiries: Dealer can update inquiry status for their own vehicles
 CREATE POLICY "Dealers update status on own inquiries" ON public.buyer_inquiries
-  FOR UPDATE
+  FOR UPDATE TO authenticated
   USING (
+    public.current_dealer_id() IS NOT NULL AND
     car_id IN (
       SELECT id FROM public.cars
       WHERE dealer_id::TEXT = public.current_dealer_id()
     )
   )
   WITH CHECK (
+    public.current_dealer_id() IS NOT NULL AND
     car_id IN (
       SELECT id FROM public.cars
       WHERE dealer_id::TEXT = public.current_dealer_id()
     )
   );
 
--- Business Profiles & Addresses: Scoped strictly to authenticated dealer
+-- Business Profiles, Addresses, Accounts, Notifications, Profiles, Verifications,
+-- Inspections, Viewings, Favorites, Saved Searches, Audit Logs RLS
 ALTER TABLE public.dealer_business_profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.dealer_addresses ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.dealer_accounts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.profiles FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.vehicle_verifications ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.vehicle_verifications FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.vehicle_inspections ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.vehicle_inspections FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.viewings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.viewings FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.favorites ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.favorites FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.saved_searches ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.saved_searches FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.audit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.audit_logs FORCE ROW LEVEL SECURITY;
+
+REVOKE ALL ON public.profiles FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.profiles TO authenticated;
+CREATE POLICY "Users read own profile" ON public.profiles FOR SELECT TO authenticated USING (id = auth.uid() OR public.is_active_admin());
+CREATE POLICY "Users insert own profile" ON public.profiles FOR INSERT TO authenticated WITH CHECK (id = auth.uid());
+CREATE POLICY "Users update own profile" ON public.profiles FOR UPDATE TO authenticated USING (id = auth.uid() OR public.is_active_admin()) WITH CHECK (id = auth.uid() OR public.is_active_admin());
+CREATE POLICY "Admins delete profiles" ON public.profiles FOR DELETE TO authenticated USING (public.is_active_admin());
+
+REVOKE ALL ON public.vehicle_verifications FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.vehicle_verifications TO authenticated;
+CREATE POLICY "Admins full access vehicle verifications" ON public.vehicle_verifications FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+CREATE POLICY "Dealers read own vehicle verifications" ON public.vehicle_verifications FOR SELECT TO authenticated USING (public.current_dealer_id() IS NOT NULL AND EXISTS (SELECT 1 FROM public.cars c WHERE c.id::TEXT = vehicle_verifications.car_id::TEXT AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT));
+
+REVOKE ALL ON public.vehicle_inspections FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.vehicle_inspections TO authenticated;
+CREATE POLICY "Admins full access vehicle inspections" ON public.vehicle_inspections FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+CREATE POLICY "Dealers read own vehicle inspections" ON public.vehicle_inspections FOR SELECT TO authenticated USING (public.current_dealer_id() IS NOT NULL AND EXISTS (SELECT 1 FROM public.cars c WHERE c.id::TEXT = vehicle_inspections.car_id::TEXT AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT));
+
+REVOKE ALL ON public.viewings FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.viewings TO authenticated;
+CREATE POLICY "Admins full access viewings" ON public.viewings FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+CREATE POLICY "Dealers view own car viewings" ON public.viewings FOR SELECT TO authenticated USING (public.current_dealer_id() IS NOT NULL AND EXISTS (SELECT 1 FROM public.cars c WHERE c.id::TEXT = viewings.car_id::TEXT AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT));
+
+REVOKE ALL ON public.favorites FROM PUBLIC, anon;
+GRANT SELECT, INSERT, DELETE ON public.favorites TO authenticated;
+CREATE POLICY "Users manage own favorites" ON public.favorites FOR ALL TO authenticated USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+CREATE POLICY "Admins read favorites" ON public.favorites FOR SELECT TO authenticated USING (public.is_active_admin());
+
+REVOKE ALL ON public.saved_searches FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.saved_searches TO authenticated;
+CREATE POLICY "Users manage own saved searches" ON public.saved_searches FOR ALL TO authenticated USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+CREATE POLICY "Admins read saved searches" ON public.saved_searches FOR SELECT TO authenticated USING (public.is_active_admin());
+
+REVOKE ALL ON public.audit_logs FROM PUBLIC, anon, authenticated;
+GRANT SELECT ON public.audit_logs TO authenticated;
+GRANT ALL ON public.audit_logs TO service_role;
+CREATE POLICY "Admins read audit logs" ON public.audit_logs FOR SELECT TO authenticated USING (public.is_active_admin());
+
+CREATE OR REPLACE FUNCTION public.enforce_cars_column_governance()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+DECLARE
+  v_jwt_role TEXT := pg_catalog.lower(
+    COALESCE(
+      NULLIF(pg_catalog.current_setting('request.jwt.claim.role', true), ''),
+      (NULLIF(pg_catalog.current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'),
+      ''
+    )
+  );
+  v_new_json JSONB;
+  v_old_json JSONB;
+BEGIN
+  IF current_user IN ('postgres', 'supabase_admin', 'supabase_auth_admin', 'service_role')
+     OR v_jwt_role = 'service_role' THEN
+    RETURN NEW;
+  END IF;
+
+  IF auth.uid() IS NOT NULL AND public.is_active_admin() THEN
+    RETURN NEW;
+  END IF;
+
+  v_new_json := pg_catalog.to_jsonb(NEW);
+
+  IF TG_OP = 'INSERT' THEN
+    IF COALESCE((v_new_json->>'is_verified')::BOOLEAN, false) = true
+       OR COALESCE((v_new_json->>'is_featured')::BOOLEAN, false) = true
+       OR COALESCE((v_new_json->>'views_count')::INTEGER, 0) <> 0
+       OR (v_new_json->>'inspection_score') IS NOT NULL
+       OR NULLIF(pg_catalog.btrim(COALESCE(v_new_json->>'verified_by', '')), '') IS NOT NULL
+       OR NULLIF(pg_catalog.btrim(COALESCE(v_new_json->>'verified_date', '')), '') IS NOT NULL THEN
+      RAISE EXCEPTION 'Permission denied: only MANIFOLD administrators may set verification, featured, or view counter fields.'
+        USING ERRCODE = '42501';
+    END IF;
+    NEW.is_verified := false;
+    NEW.is_featured := false;
+    NEW.views_count := 0;
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'UPDATE' THEN
+    v_old_json := pg_catalog.to_jsonb(OLD);
+    IF (v_new_json->>'is_verified') IS DISTINCT FROM (v_old_json->>'is_verified')
+       OR (v_new_json->>'is_featured') IS DISTINCT FROM (v_old_json->>'is_featured')
+       OR (v_new_json->>'inspection_score') IS DISTINCT FROM (v_old_json->>'inspection_score')
+       OR (v_new_json->>'verified_by') IS DISTINCT FROM (v_old_json->>'verified_by')
+       OR (v_new_json->>'verified_date') IS DISTINCT FROM (v_old_json->>'verified_date')
+       OR (v_new_json->>'views_count') IS DISTINCT FROM (v_old_json->>'views_count')
+       OR (v_new_json->>'dealer_id') IS DISTINCT FROM (v_old_json->>'dealer_id') THEN
+      RAISE EXCEPTION 'Permission denied: dealers cannot modify admin-controlled vehicle fields.'
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_enforce_cars_column_governance ON public.cars;
+CREATE TRIGGER trg_enforce_cars_column_governance
+  BEFORE INSERT OR UPDATE ON public.cars
+  FOR EACH ROW
+  EXECUTE FUNCTION public.enforce_cars_column_governance();
 
 CREATE POLICY "Dealers manage own business profile" ON public.dealer_business_profiles
-  FOR ALL
-  USING (dealer_id::TEXT = public.current_dealer_id())
-  WITH CHECK (dealer_id::TEXT = public.current_dealer_id());
+  FOR ALL TO authenticated
+  USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id())
+  WITH CHECK (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id());
 
 CREATE POLICY "Dealers manage own address" ON public.dealer_addresses
-  FOR ALL
-  USING (dealer_id::TEXT = public.current_dealer_id())
-  WITH CHECK (dealer_id::TEXT = public.current_dealer_id());
+  FOR ALL TO authenticated
+  USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id())
+  WITH CHECK (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id());
 
 CREATE POLICY "Admins manage dealer accounts" ON public.dealer_accounts
-  FOR ALL
+  FOR ALL TO authenticated
   USING (public.is_active_admin())
   WITH CHECK (public.is_active_admin());
 
 CREATE POLICY "Dealers view own account" ON public.dealer_accounts
-  FOR SELECT
-  USING (user_id = auth.uid() OR dealer_id::TEXT = public.current_dealer_id() OR public.is_active_admin());
+  FOR SELECT TO authenticated
+  USING (user_id = auth.uid() OR (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()) OR public.is_active_admin());
 
 CREATE POLICY "Dealers view own cars" ON public.cars
-  FOR SELECT
-  USING (dealer_id::TEXT = public.current_dealer_id() OR status = 'PUBLISHED' OR public.is_active_admin());
+  FOR SELECT TO authenticated
+  USING ((public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()) OR public.is_active_admin());
 
 CREATE POLICY "Dealers update own cars" ON public.cars
-  FOR UPDATE
-  USING (dealer_id::TEXT = public.current_dealer_id())
+  FOR UPDATE TO authenticated
+  USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id())
   WITH CHECK (
+    public.current_dealer_id() IS NOT NULL AND
     dealer_id::TEXT = public.current_dealer_id() AND
     (public.is_approved_dealer() OR status IN ('DRAFT', 'ARCHIVED', 'SOLD'))
   );
 
 CREATE POLICY "Dealers delete own cars" ON public.cars
-  FOR DELETE
-  USING (dealer_id::TEXT = public.current_dealer_id());
+  FOR DELETE TO authenticated
+  USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id());
 
 -- Notifications: Strict isolation by user_id = auth.uid()
 CREATE POLICY "Users read own notifications" ON public.notifications
-  FOR SELECT
+  FOR SELECT TO authenticated
   USING (user_id = auth.uid());
 
 CREATE POLICY "Users update own notifications" ON public.notifications
-  FOR UPDATE
+  FOR UPDATE TO authenticated
   USING (user_id = auth.uid())
   WITH CHECK (user_id = auth.uid());
 

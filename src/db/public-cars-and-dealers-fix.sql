@@ -43,8 +43,9 @@ SET status = 'PUBLISHED',
     updated_at = NOW()
 WHERE pg_catalog.upper(COALESCE(status::TEXT, '')) = 'PENDING_REVIEW';
 
--- 2. Remove any legacy public/anon RLS policies on catalog tables that call
---    authenticated-only helper functions (e.g. current_dealer_id(), is_active_admin())
+-- 2. Dynamically drop ALL existing policies on public.cars, public.dealers,
+--    public.car_media, and public.car_images (plus any anon/public helper-calling
+--    policies on car_brands/car_models/car_types) so no legacy USING (true) policy remains.
 DO $$
 DECLARE
   pol RECORD;
@@ -53,7 +54,16 @@ BEGIN
     SELECT schemaname, tablename, policyname
     FROM pg_policies
     WHERE schemaname = 'public'
-      AND tablename IN ('cars', 'dealers', 'car_media', 'car_images', 'car_brands', 'car_models', 'car_types')
+      AND tablename IN ('cars', 'dealers', 'car_media', 'car_images')
+  LOOP
+    EXECUTE format('DROP POLICY IF EXISTS %I ON %I.%I', pol.policyname, pol.schemaname, pol.tablename);
+  END LOOP;
+
+  FOR pol IN
+    SELECT schemaname, tablename, policyname
+    FROM pg_policies
+    WHERE schemaname = 'public'
+      AND tablename IN ('car_brands', 'car_models', 'car_types')
       AND ('public' = ANY(roles) OR 'anon' = ANY(roles))
       AND (
         COALESCE(qual, '') ~* '(current_dealer_id|is_approved_dealer|is_active_dealer|is_active_admin|is_admin)'
@@ -64,14 +74,17 @@ BEGIN
   END LOOP;
 END $$;
 
--- 3. Public + Authenticated policies on public.cars
+-- 3. Public + Dealer + Admin policies & least-privilege grants on public.cars
 ALTER TABLE public.cars ENABLE ROW LEVEL SECURITY;
 
-DROP POLICY IF EXISTS "Public read published cars" ON public.cars;
+REVOKE ALL ON public.cars FROM PUBLIC, anon;
+GRANT SELECT ON public.cars TO anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.cars TO authenticated;
+
 CREATE POLICY "Public read published cars" ON public.cars
   FOR SELECT TO anon, authenticated
   USING (
-    pg_catalog.upper(COALESCE(status::TEXT, '')) NOT IN ('DRAFT', 'ARCHIVED')
+    pg_catalog.upper(COALESCE(status::TEXT, '')) = 'PUBLISHED'
   );
 
 DO $$
@@ -80,8 +93,20 @@ BEGIN
     SELECT 1 FROM pg_proc p
     JOIN pg_namespace n ON n.oid = p.pronamespace
     WHERE n.nspname = 'public' AND p.proname = 'current_dealer_id'
+  ) AND EXISTS (
+    SELECT 1 FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.proname = 'is_approved_dealer'
   ) THEN
-    EXECUTE 'DROP POLICY IF EXISTS "Dealers view own cars" ON public.cars';
+    EXECUTE 'CREATE POLICY "Dealers view own cars" ON public.cars FOR SELECT TO authenticated USING ((public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()::TEXT) OR public.is_active_admin())';
+    EXECUTE 'CREATE POLICY "Dealers insert own cars" ON public.cars FOR INSERT TO authenticated WITH CHECK (public.is_approved_dealer() AND public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()::TEXT AND pg_catalog.upper(COALESCE(status::TEXT, ''DRAFT'')) IN (''DRAFT'', ''PENDING_REVIEW'', ''PUBLISHED'') AND COALESCE(is_verified, false) = false AND COALESCE(is_featured, false) = false)';
+    EXECUTE 'CREATE POLICY "Dealers update own cars" ON public.cars FOR UPDATE TO authenticated USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()::TEXT) WITH CHECK (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()::TEXT AND pg_catalog.upper(COALESCE(status::TEXT, ''DRAFT'')) IN (''DRAFT'', ''PENDING_REVIEW'', ''PUBLISHED'', ''SOLD'', ''ARCHIVED'') AND (public.is_approved_dealer() OR pg_catalog.upper(COALESCE(status::TEXT, '''')) IN (''DRAFT'', ''ARCHIVED'', ''SOLD'')))';
+    EXECUTE 'CREATE POLICY "Dealers delete own cars" ON public.cars FOR DELETE TO authenticated USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()::TEXT)';
+  ELSIF EXISTS (
+    SELECT 1 FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.proname = 'current_dealer_id'
+  ) THEN
     EXECUTE 'CREATE POLICY "Dealers view own cars" ON public.cars FOR SELECT TO authenticated USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()::TEXT)';
   END IF;
 
@@ -90,19 +115,17 @@ BEGIN
     JOIN pg_namespace n ON n.oid = p.pronamespace
     WHERE n.nspname = 'public' AND p.proname = 'is_active_admin'
   ) THEN
-    EXECUTE 'DROP POLICY IF EXISTS "Admins read all cars" ON public.cars';
     EXECUTE 'CREATE POLICY "Admins read all cars" ON public.cars FOR SELECT TO authenticated USING (public.is_active_admin())';
-    EXECUTE 'DROP POLICY IF EXISTS "Admins moderate cars" ON public.cars';
     EXECUTE 'CREATE POLICY "Admins moderate cars" ON public.cars FOR UPDATE TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin())';
-    EXECUTE 'DROP POLICY IF EXISTS "Admins delete cars" ON public.cars';
     EXECUTE 'CREATE POLICY "Admins delete cars" ON public.cars FOR DELETE TO authenticated USING (public.is_active_admin())';
   END IF;
 END $$;
 
--- 4. Public + Admin policies on car_media, car_images, car_brands, car_models, car_types
+-- 4. Public + Dealer + Admin policies on car_media, car_images, car_brands, car_models, car_types
 DO $$
 DECLARE
   has_admin_fn BOOLEAN;
+  has_dealer_fn BOOLEAN;
 BEGIN
   SELECT EXISTS (
     SELECT 1 FROM pg_proc p
@@ -110,15 +133,99 @@ BEGIN
     WHERE n.nspname = 'public' AND p.proname = 'is_active_admin'
   ) INTO has_admin_fn;
 
+  SELECT EXISTS (
+    SELECT 1 FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.proname = 'current_dealer_id'
+  ) INTO has_dealer_fn;
+
   IF EXISTS (
     SELECT 1 FROM information_schema.tables
     WHERE table_schema = 'public' AND table_name = 'car_media'
   ) THEN
     EXECUTE 'ALTER TABLE public.car_media ENABLE ROW LEVEL SECURITY';
-    EXECUTE 'DROP POLICY IF EXISTS "Public read car media" ON public.car_media';
-    EXECUTE 'CREATE POLICY "Public read car media" ON public.car_media FOR SELECT TO anon, authenticated USING (true)';
+    EXECUTE 'REVOKE ALL ON public.car_media FROM PUBLIC, anon';
+    EXECUTE 'GRANT SELECT ON public.car_media TO anon';
+    EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON public.car_media TO authenticated';
+    EXECUTE $pol$
+      CREATE POLICY "Public read car media" ON public.car_media
+        FOR SELECT TO anon, authenticated
+        USING (
+          COALESCE(NULLIF(pg_catalog.lower(pg_catalog.btrim(status::TEXT)), ''), 'published') = 'published'
+          AND (
+            car_id IS NULL
+            OR EXISTS (
+              SELECT 1 FROM public.cars c
+              WHERE c.id::TEXT = car_media.car_id::TEXT
+                AND pg_catalog.upper(COALESCE(c.status::TEXT, '')) = 'PUBLISHED'
+            )
+          )
+        )
+    $pol$;
+    IF has_dealer_fn THEN
+      EXECUTE $pol$
+        CREATE POLICY "Dealers view own car media" ON public.car_media
+          FOR SELECT TO authenticated
+          USING (
+            public.current_dealer_id() IS NOT NULL
+            AND car_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM public.cars c
+              WHERE c.id::TEXT = car_media.car_id::TEXT
+                AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+            )
+          )
+      $pol$;
+      EXECUTE $pol$
+        CREATE POLICY "Dealers insert own car media" ON public.car_media
+          FOR INSERT TO authenticated
+          WITH CHECK (
+            public.current_dealer_id() IS NOT NULL
+            AND car_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM public.cars c
+              WHERE c.id::TEXT = car_media.car_id::TEXT
+                AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+            )
+          )
+      $pol$;
+      EXECUTE $pol$
+        CREATE POLICY "Dealers update own car media" ON public.car_media
+          FOR UPDATE TO authenticated
+          USING (
+            public.current_dealer_id() IS NOT NULL
+            AND car_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM public.cars c
+              WHERE c.id::TEXT = car_media.car_id::TEXT
+                AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+            )
+          )
+          WITH CHECK (
+            public.current_dealer_id() IS NOT NULL
+            AND car_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM public.cars c
+              WHERE c.id::TEXT = car_media.car_id::TEXT
+                AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+            )
+          )
+      $pol$;
+      EXECUTE $pol$
+        CREATE POLICY "Dealers delete own car media" ON public.car_media
+          FOR DELETE TO authenticated
+          USING (
+            public.current_dealer_id() IS NOT NULL
+            AND car_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM public.cars c
+              WHERE c.id::TEXT = car_media.car_id::TEXT
+                AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+            )
+          )
+      $pol$;
+    END IF;
     IF has_admin_fn THEN
-      EXECUTE 'DROP POLICY IF EXISTS "Admins full access car media" ON public.car_media';
       EXECUTE 'CREATE POLICY "Admins full access car media" ON public.car_media FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin())';
     END IF;
   END IF;
@@ -128,10 +235,79 @@ BEGIN
     WHERE table_schema = 'public' AND table_name = 'car_images'
   ) THEN
     EXECUTE 'ALTER TABLE public.car_images ENABLE ROW LEVEL SECURITY';
-    EXECUTE 'DROP POLICY IF EXISTS "Public read car images" ON public.car_images';
-    EXECUTE 'CREATE POLICY "Public read car images" ON public.car_images FOR SELECT TO anon, authenticated USING (true)';
+    EXECUTE 'REVOKE ALL ON public.car_images FROM PUBLIC, anon';
+    EXECUTE 'GRANT SELECT ON public.car_images TO anon';
+    EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON public.car_images TO authenticated';
+    EXECUTE $pol$
+      CREATE POLICY "Public read car images" ON public.car_images
+        FOR SELECT TO anon, authenticated
+        USING (
+          EXISTS (
+            SELECT 1 FROM public.cars c
+            WHERE c.id::TEXT = car_images.car_id::TEXT
+              AND pg_catalog.upper(COALESCE(c.status::TEXT, '')) = 'PUBLISHED'
+          )
+        )
+    $pol$;
+    IF has_dealer_fn THEN
+      EXECUTE $pol$
+        CREATE POLICY "Dealers view own car images" ON public.car_images
+          FOR SELECT TO authenticated
+          USING (
+            public.current_dealer_id() IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM public.cars c
+              WHERE c.id::TEXT = car_images.car_id::TEXT
+                AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+            )
+          )
+      $pol$;
+      EXECUTE $pol$
+        CREATE POLICY "Dealers insert own car images" ON public.car_images
+          FOR INSERT TO authenticated
+          WITH CHECK (
+            public.current_dealer_id() IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM public.cars c
+              WHERE c.id::TEXT = car_images.car_id::TEXT
+                AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+            )
+          )
+      $pol$;
+      EXECUTE $pol$
+        CREATE POLICY "Dealers update own car images" ON public.car_images
+          FOR UPDATE TO authenticated
+          USING (
+            public.current_dealer_id() IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM public.cars c
+              WHERE c.id::TEXT = car_images.car_id::TEXT
+                AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+            )
+          )
+          WITH CHECK (
+            public.current_dealer_id() IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM public.cars c
+              WHERE c.id::TEXT = car_images.car_id::TEXT
+                AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+            )
+          )
+      $pol$;
+      EXECUTE $pol$
+        CREATE POLICY "Dealers delete own car images" ON public.car_images
+          FOR DELETE TO authenticated
+          USING (
+            public.current_dealer_id() IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM public.cars c
+              WHERE c.id::TEXT = car_images.car_id::TEXT
+                AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+            )
+          )
+      $pol$;
+    END IF;
     IF has_admin_fn THEN
-      EXECUTE 'DROP POLICY IF EXISTS "Admins full access car images" ON public.car_images';
       EXECUTE 'CREATE POLICY "Admins full access car images" ON public.car_images FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin())';
     END IF;
   END IF;
@@ -176,7 +352,7 @@ BEGIN
   END IF;
 END $$;
 
--- 5. Ensure public.dealers has slug column, backfilled slugs, and public directory SELECT policy
+-- 5. Ensure public.dealers has slug column, backfilled slugs, and non-PII public_dealers view
 ALTER TABLE public.dealers
   ADD COLUMN IF NOT EXISTS slug TEXT;
 
@@ -189,27 +365,76 @@ WHERE d.slug IS NULL OR TRIM(d.slug) = '';
 
 ALTER TABLE public.dealers ENABLE ROW LEVEL SECURITY;
 
-DROP POLICY IF EXISTS "Public read dealers" ON public.dealers;
-CREATE POLICY "Public read dealers" ON public.dealers
-  FOR SELECT TO anon, authenticated
-  USING (
-    COALESCE(
-      NULLIF(TRIM(pg_catalog.to_jsonb(dealers)->>'dealer_status'), ''),
-      NULLIF(TRIM(pg_catalog.to_jsonb(dealers)->>'status'), ''),
-      'approved'
-    ) NOT IN ('disapproved', 'suspended')
-  );
+REVOKE ALL ON public.dealers FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.dealers TO authenticated;
 
 DO $$
 BEGIN
   IF EXISTS (
     SELECT 1 FROM pg_proc p
     JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.proname = 'current_dealer_id'
+  ) THEN
+    EXECUTE 'CREATE POLICY "Dealers view own dealer row" ON public.dealers FOR SELECT TO authenticated USING (public.current_dealer_id() IS NOT NULL AND id::TEXT = public.current_dealer_id()::TEXT)';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
     WHERE n.nspname = 'public' AND p.proname = 'is_active_admin'
   ) THEN
-    EXECUTE 'DROP POLICY IF EXISTS "Admins full access dealers" ON public.dealers';
     EXECUTE 'CREATE POLICY "Admins full access dealers" ON public.dealers FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin())';
   END IF;
+END $$;
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_catalog.pg_views v
+    WHERE v.schemaname = 'public' AND v.viewname = 'public_dealers'
+  ) THEN
+    DROP VIEW public.public_dealers;
+  END IF;
+
+  EXECUTE $view$
+    CREATE VIEW public.public_dealers AS
+    SELECT
+      dealers.id,
+      COALESCE(
+        NULLIF(pg_catalog.btrim(pg_catalog.to_jsonb(dealers)->>'business_name'), ''),
+        NULLIF(pg_catalog.btrim(pg_catalog.to_jsonb(dealers)->>'name'), ''),
+        'MANIFOLD Partner Dealership'
+      ) AS name,
+      COALESCE(
+        NULLIF(pg_catalog.btrim(pg_catalog.to_jsonb(dealers)->>'business_name'), ''),
+        NULLIF(pg_catalog.btrim(pg_catalog.to_jsonb(dealers)->>'name'), ''),
+        'MANIFOLD Partner Dealership'
+      ) AS business_name,
+      NULLIF(pg_catalog.btrim(pg_catalog.to_jsonb(dealers)->>'slug'), '') AS slug,
+      COALESCE(NULLIF(pg_catalog.btrim(pg_catalog.to_jsonb(dealers)->>'city'), ''), 'Lagos') AS city,
+      COALESCE(NULLIF(pg_catalog.btrim(pg_catalog.to_jsonb(dealers)->>'state'), ''), 'Lagos') AS state,
+      COALESCE(
+        (pg_catalog.to_jsonb(dealers)->>'is_verified')::BOOLEAN,
+        (pg_catalog.to_jsonb(dealers)->>'verified_partner')::BOOLEAN,
+        false
+      ) AS is_verified,
+      COALESCE(
+        NULLIF(pg_catalog.btrim(pg_catalog.to_jsonb(dealers)->>'dealer_status'), ''),
+        NULLIF(pg_catalog.btrim(pg_catalog.to_jsonb(dealers)->>'status'), ''),
+        'approved'
+      ) AS dealer_status,
+      COALESCE((pg_catalog.to_jsonb(dealers)->>'joined_year')::INTEGER, 2024) AS joined_year,
+      (pg_catalog.to_jsonb(dealers)->>'created_at')::TIMESTAMPTZ AS created_at
+    FROM public.dealers
+    WHERE COALESCE(
+      NULLIF(pg_catalog.btrim(pg_catalog.to_jsonb(dealers)->>'dealer_status'), ''),
+      NULLIF(pg_catalog.btrim(pg_catalog.to_jsonb(dealers)->>'status'), ''),
+      'approved'
+    ) NOT IN ('disapproved', 'suspended')
+  $view$;
+
+  REVOKE ALL ON public.public_dealers FROM PUBLIC;
+  GRANT SELECT ON public.public_dealers TO anon, authenticated, service_role;
 END $$;
 
 -- 6. Ensure anon/authenticated roles have table & view SELECT privileges alongside RLS policies
@@ -219,7 +444,7 @@ DECLARE
   t TEXT;
 BEGIN
   FOREACH t IN ARRAY ARRAY[
-    'cars', 'dealers', 'car_media', 'car_images',
+    'cars', 'public_dealers', 'car_media', 'car_images',
     'car_brands', 'car_models', 'car_types', 'car_brand_inventory'
   ]
   LOOP

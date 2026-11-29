@@ -19,26 +19,42 @@ EXCEPTION WHEN OTHERS THEN
 END $$;
 
 -- ==============================================================================
--- 1. HELPER FUNCTIONS: is_active_admin() with secure search_path
+-- 1. HELPER FUNCTIONS: is_active_admin() with hardened role & uid checks
 -- ==============================================================================
 CREATE OR REPLACE FUNCTION public.is_active_admin()
 RETURNS BOOLEAN
 LANGUAGE plpgsql
+STABLE
 SECURITY DEFINER
-SET search_path = public, auth, pg_temp
+SET search_path = ''
 AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_matched BOOLEAN := false;
 BEGIN
-  RETURN EXISTS (
-    SELECT 1 FROM public.admin_users
-    WHERE (user_id = auth.uid() OR email = auth.jwt()->>'email')
-      AND status = 'active'
-  );
+  IF v_uid IS NULL THEN
+    RETURN false;
+  END IF;
+
+  IF pg_catalog.to_regclass('public.admin_users') IS NULL THEN
+    RETURN false;
+  END IF;
+
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.admin_users au
+    WHERE au.user_id = v_uid
+      AND pg_catalog.lower(au.status::TEXT) = 'active'
+      AND pg_catalog.lower(au.role::TEXT) IN ('admin', 'super_admin', 'superadmin', 'administrator')
+  ) INTO v_matched;
+
+  RETURN COALESCE(v_matched, false);
 END;
 $$;
 
--- Grant execution to anon, authenticated, and service_role so RLS expressions evaluate cleanly
-REVOKE ALL ON FUNCTION public.is_active_admin() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.is_active_admin() TO anon, authenticated, service_role;
+-- Restrict execution strictly to authenticated and service_role
+REVOKE ALL ON FUNCTION public.is_active_admin() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_active_admin() TO authenticated, service_role;
 
 -- ==============================================================================
 -- 2. MARKET DATA SOURCES

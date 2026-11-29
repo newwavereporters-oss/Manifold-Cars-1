@@ -1,0 +1,545 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fetchPublicCarsFromSupabase } from '../server/routes/cars';
+
+function readProjectFile(relPath: string): string {
+  return fs.readFileSync(path.join(process.cwd(), relPath), 'utf8');
+}
+
+function testHardenedUuidOnlyAdminAuthAcrossSqlAndTs() {
+  const sqlFiles = [
+    'src/db/security-hardening-phase2a.sql',
+    'src/db/admin-auth-fix.sql',
+    'src/db/market-intelligence-migration.sql',
+    'src/db/game-world-social-migration.sql',
+    'src/db/supabase-schema.sql',
+  ];
+
+  for (const file of sqlFiles) {
+    const sql = readProjectFile(file);
+
+    assert.ok(
+      sql.includes('CREATE OR REPLACE FUNCTION public.is_active_admin()'),
+      `${file} must define public.is_active_admin()`
+    );
+    assert.ok(
+      sql.includes("SET search_path = ''"),
+      `${file} is_active_admin() must lock down search_path = ''`
+    );
+    assert.ok(
+      sql.includes("'admin', 'super_admin', 'superadmin', 'administrator'"),
+      `${file} is_active_admin() must enforce explicit admin role allowlist (excluding editor/inspector)`
+    );
+    assert.ok(
+      sql.includes('au.user_id ='),
+      `${file} is_active_admin() must match strictly on au.user_id`
+    );
+    // Strict UUID-only requirement: NO JWT email authorization fallback anywhere in SQL
+    assert.equal(
+      sql.includes('v_jwt_email') || sql.includes('jwt_email'),
+      false,
+      `${file} must NOT retain JWT email fallback inside is_active_admin()`
+    );
+    assert.ok(
+      sql.includes('REVOKE ALL ON FUNCTION public.is_active_admin() FROM PUBLIC, anon'),
+      `${file} must revoke is_active_admin() execute privilege from PUBLIC and anon`
+    );
+    assert.ok(
+      !sql.includes('GRANT EXECUTE ON FUNCTION public.is_active_admin() TO anon'),
+      `${file} must never grant is_active_admin() execute privilege to anon`
+    );
+    if (sql.includes('Self read admin authorization')) {
+      assert.ok(
+        sql.includes('CREATE POLICY "Self read admin authorization" ON public.admin_users') &&
+          sql.includes('USING (user_id = auth.uid())'),
+        `${file} Self read admin authorization policy must be strictly UUID-only: USING (user_id = auth.uid())`
+      );
+    }
+  }
+
+  // Verify admin_auth_fix and security-hardening-phase2a warn about any remaining user_id IS NULL rows
+  assert.ok(
+    readProjectFile('src/db/security-hardening-phase2a.sql').includes('RAISE WARNING'),
+    'security-hardening-phase2a.sql must log WARNING for unlinked admin_users rows'
+  );
+  assert.ok(
+    readProjectFile('src/db/admin-auth-fix.sql').includes('RAISE WARNING'),
+    'admin-auth-fix.sql must log WARNING for unlinked admin_users rows'
+  );
+
+  // Strict UUID-only requirement in TypeScript auth callers
+  const authServiceTs = readProjectFile('src/services/authService.ts');
+  const roleServiceTs = readProjectFile('src/services/roleService.ts');
+  const supabaseServerTs = readProjectFile('server/lib/supabaseServer.ts');
+
+  for (const [tsName, tsContent] of [
+    ['src/services/authService.ts', authServiceTs],
+    ['src/services/roleService.ts', roleServiceTs],
+    ['server/lib/supabaseServer.ts', supabaseServerTs],
+  ] as const) {
+    assert.equal(
+      tsContent.includes("ilike('email'"),
+      false,
+      `${tsName} must NOT query admin_users by email fallback`
+    );
+    assert.equal(
+      tsContent.includes(".from('admin_users')\n              .update(") ||
+        tsContent.includes(".from('admin_users')\n                .update("),
+      false,
+      `${tsName} must NOT auto-link admin_users by email`
+    );
+  }
+
+  console.log('✓ Strict UUID-only is_active_admin() & TS admin verification passed');
+}
+
+function testPhase2aMigrationPolicyReconciliationMediaStorageAndForceRls() {
+  const migrationSql = readProjectFile('src/db/security-hardening-phase2a.sql');
+  const publicFixSql = readProjectFile('src/db/public-cars-and-dealers-fix.sql');
+  const schemaSql = readProjectFile('src/db/supabase-schema.sql');
+  const storageSql = readProjectFile('src/db/vehicle-images-and-dealer-slugs.sql');
+
+  // 1. Dynamic pg_policies reconciliation so zero legacy USING (true) policies survive
+  for (const tbl of ['admin_users', 'dealers', 'cars', 'car_media', 'car_images']) {
+    assert.ok(
+      migrationSql.includes(`p.tablename = '${tbl}'`) &&
+        migrationSql.includes('DROP POLICY IF EXISTS %I ON public.' + tbl),
+      `security-hardening-phase2a.sql must dynamically drop ALL pg_policies on public.${tbl}`
+    );
+  }
+  assert.ok(
+    publicFixSql.includes("tablename IN ('cars', 'dealers', 'car_media', 'car_images')") &&
+      publicFixSql.includes('DROP POLICY IF EXISTS %I ON %I.%I'),
+    'public-cars-and-dealers-fix.sql must dynamically drop ALL policies on cars, dealers, car_media, car_images'
+  );
+
+  // 2. Dealer PII lockdown & non-PII public_dealers view
+  for (const [name, sql] of [
+    ['security-hardening-phase2a.sql', migrationSql],
+    ['public-cars-and-dealers-fix.sql', publicFixSql],
+    ['supabase-schema.sql', schemaSql],
+  ] as const) {
+    assert.ok(
+      sql.includes('REVOKE ALL ON public.dealers FROM PUBLIC, anon'),
+      `${name} must revoke direct public.dealers access from PUBLIC and anon`
+    );
+    assert.ok(
+      sql.includes('CREATE VIEW public.public_dealers') ||
+        sql.includes('CREATE OR REPLACE VIEW public.public_dealers'),
+      `${name} must define public.public_dealers view`
+    );
+    assert.ok(
+      sql.includes('GRANT SELECT ON public.public_dealers TO anon, authenticated'),
+      `${name} must grant SELECT on public.public_dealers to anon, authenticated`
+    );
+    assert.ok(
+      !sql.includes('CREATE POLICY "Public read dealers" ON public.dealers\n  FOR SELECT USING (true)'),
+      `${name} must not expose public.dealers via USING (true)`
+    );
+    assert.ok(
+      !sql.includes('CREATE POLICY "Public read car media" ON public.car_media\n  FOR SELECT USING (true)'),
+      `${name} must not expose all car_media via USING (true)`
+    );
+    assert.ok(
+      !sql.includes('CREATE POLICY "Public read car images" ON public.car_images\n  FOR SELECT USING (true)'),
+      `${name} must not expose all car_images via USING (true)`
+    );
+
+    // Full dealer-owned CRUD policies on car_media & car_images
+    for (const polName of [
+      'Dealers view own car media',
+      'Dealers insert own car media',
+      'Dealers update own car media',
+      'Dealers delete own car media',
+      'Dealers view own car images',
+      'Dealers insert own car images',
+      'Dealers update own car images',
+      'Dealers delete own car images',
+    ]) {
+      assert.ok(
+        sql.includes(polName),
+        `${name} must include "${polName}" policy`
+      );
+    }
+  }
+
+  // Ensure public.public_dealers view projection never selects PII columns
+  const viewMatch = migrationSql.match(/CREATE VIEW public\.public_dealers AS([\s\S]*?)FROM public\.dealers/);
+  assert.ok(viewMatch && viewMatch[1], 'Must match public_dealers view SELECT list');
+  for (const piiCol of ['phone', 'email', 'address', 'cac_registration_number', 'contact_name']) {
+    assert.equal(
+      viewMatch[1].toLowerCase().includes(piiCol),
+      false,
+      `public.public_dealers view must never expose PII column: ${piiCol}`
+    );
+  }
+
+  // 3. RLS + FORCE ROW LEVEL SECURITY on all 7 newly protected tables + immutable audit_logs
+  const forceProtectedTables = [
+    'public.profiles',
+    'public.vehicle_verifications',
+    'public.vehicle_inspections',
+    'public.viewings',
+    'public.favorites',
+    'public.saved_searches',
+    'public.audit_logs',
+  ];
+
+  for (const tbl of forceProtectedTables) {
+    assert.ok(
+      migrationSql.includes(`ALTER TABLE ${tbl} ENABLE ROW LEVEL SECURITY`),
+      `security-hardening-phase2a.sql must enable RLS on ${tbl}`
+    );
+    assert.ok(
+      migrationSql.includes(`ALTER TABLE ${tbl} FORCE ROW LEVEL SECURITY`),
+      `security-hardening-phase2a.sql must FORCE RLS on ${tbl}`
+    );
+    assert.ok(
+      migrationSql.includes(`REVOKE ALL ON ${tbl} FROM PUBLIC, anon`),
+      `security-hardening-phase2a.sql must revoke PUBLIC/anon table access on ${tbl}`
+    );
+    assert.ok(
+      schemaSql.includes(`ALTER TABLE ${tbl} ENABLE ROW LEVEL SECURITY`) &&
+        schemaSql.includes(`ALTER TABLE ${tbl} FORCE ROW LEVEL SECURITY`),
+      `supabase-schema.sql must enable and FORCE RLS on ${tbl}`
+    );
+  }
+
+  // admin_users & dealers must NOT use FORCE RLS (keeps SECURITY DEFINER is_active_admin() & public_dealers view functional across owner privilege configs)
+  assert.equal(
+    migrationSql.includes('ALTER TABLE public.admin_users FORCE ROW LEVEL SECURITY'),
+    false,
+    'admin_users should use ENABLE RLS (not FORCE) so SECURITY DEFINER is_active_admin() stays compatible'
+  );
+  assert.equal(
+    migrationSql.includes('ALTER TABLE public.dealers FORCE ROW LEVEL SECURITY'),
+    false,
+    'dealers should use ENABLE RLS (not FORCE) so public.public_dealers view stays compatible'
+  );
+
+  assert.ok(
+    migrationSql.includes('CREATE OR REPLACE FUNCTION public.prevent_audit_logs_mutation()'),
+    'Phase 2A migration must prevent audit_logs mutation'
+  );
+  assert.ok(
+    migrationSql.includes('BEFORE UPDATE OR DELETE ON public.audit_logs'),
+    'Phase 2A migration must attach immutability trigger on audit_logs'
+  );
+
+  // 4. Cars admin-controlled column governance trigger
+  for (const protectedCol of [
+    'is_verified',
+    'is_featured',
+    'inspection_score',
+    'verified_by',
+    'verified_date',
+    'views_count',
+    'dealer_id',
+  ]) {
+    assert.ok(
+      migrationSql.includes(`'${protectedCol}'`),
+      `enforce_cars_column_governance() must protect cars.${protectedCol}`
+    );
+  }
+  assert.ok(
+    migrationSql.includes('CREATE TRIGGER trg_enforce_cars_column_governance'),
+    'Phase 2A migration must create trg_enforce_cars_column_governance trigger'
+  );
+
+  // 5. Car media, car images & storage.objects unpublished vehicle protection
+  assert.ok(
+    migrationSql.includes('c.id::TEXT = car_media.car_id::TEXT') &&
+      migrationSql.includes("= 'PUBLISHED'"),
+    'car_media public SELECT policy must verify linked vehicle status is PUBLISHED'
+  );
+  assert.ok(
+    migrationSql.includes('c.id::TEXT = car_images.car_id::TEXT') &&
+      migrationSql.includes("= 'PUBLISHED'"),
+    'car_images public SELECT policy must verify linked vehicle status is PUBLISHED'
+  );
+
+  for (const [name, sql] of [
+    ['security-hardening-phase2a.sql', migrationSql],
+    ['vehicle-images-and-dealer-slugs.sql', storageSql],
+  ] as const) {
+    assert.ok(
+      sql.includes('"Public read published vehicle images"') &&
+        sql.includes('"Dealers read own vehicle images"') &&
+        sql.includes('"Admins read all vehicle images"'),
+      `${name} must harden storage.objects read policies to published / dealer-owned / admin`
+    );
+  }
+
+  // 6. Real transactional PostgreSQL verification suite exists & validates all personas
+  const pgTestSql = readProjectFile('src/db/tests/phase2a_rls_verification.sql');
+  assert.ok(pgTestSql.includes('BEGIN;') && pgTestSql.includes('ROLLBACK;'));
+  for (const expectedSection of [
+    'PERSONA 1: anon',
+    'PERSONA 2: authenticated player',
+    'PERSONA 3: authenticated approved dealer A',
+    'PERSONA 4: authenticated approved dealer B',
+    'PERSONA 5: editor & inspector',
+    'PERSONA 6: unlinked email attacker',
+    'PERSONA 7: authenticated active admin',
+    'PERSONA 8: service_role',
+    'pg_policies',
+  ]) {
+    assert.ok(
+      pgTestSql.includes(expectedSection),
+      `phase2a_rls_verification.sql must include section/check: ${expectedSection}`
+    );
+  }
+
+  console.log('✓ Phase 2A SQL policy reconciliation, dealer CRUD, storage RLS, FORCE RLS & Pg test suite checks passed');
+}
+
+async function testRuntimePublicDealersAndCarsCallers() {
+  const prevUrl = process.env.VITE_SUPABASE_URL;
+  const prevKey = process.env.VITE_SUPABASE_ANON_KEY;
+
+  process.env.VITE_SUPABASE_URL = 'https://demo-phase2a.supabase.co';
+  process.env.VITE_SUPABASE_ANON_KEY = 'anon-demo-key';
+
+  try {
+    const { supabase } = await import('../src/lib/supabase');
+    const { dealerService } = await import('../src/services/dealerService');
+    const { carService } = await import('../src/services/carService');
+
+    const originalFrom = supabase.from.bind(supabase);
+
+    try {
+      const queriedTables: string[] = [];
+      (supabase as any).from = (table: string) => {
+        queriedTables.push(table);
+        return {
+          select: async (cols: string) => {
+            assert.equal(table, 'public_dealers', 'getPublicDealers must query public_dealers first');
+            assert.ok(!cols.includes('phone') && !cols.includes('email') && !cols.includes('address'));
+            return {
+              data: [
+                {
+                  id: 'dlr-1',
+                  name: 'Prestige Motors',
+                  business_name: 'Prestige Motors',
+                  slug: 'prestige-motors',
+                  city: 'Lekki',
+                  state: 'Lagos',
+                  is_verified: true,
+                  dealer_status: 'approved',
+                  joined_year: 2024,
+                },
+                {
+                  id: 'dlr-2',
+                  name: 'Suspended Auto',
+                  business_name: 'Suspended Auto',
+                  slug: 'suspended-auto',
+                  city: 'Abuja',
+                  state: 'FCT',
+                  is_verified: false,
+                  dealer_status: 'suspended',
+                  joined_year: 2024,
+                },
+              ],
+              error: null,
+            };
+          },
+        };
+      };
+
+      const publicDealers = await dealerService.getPublicDealers();
+      assert.equal(publicDealers.length, 1);
+      assert.equal(publicDealers[0].name, 'Prestige Motors');
+      assert.deepEqual(queriedTables, ['public_dealers']);
+      assert.equal((publicDealers[0] as any).phone, undefined);
+      assert.equal((publicDealers[0] as any).email, undefined);
+
+      const fallbackTables: string[] = [];
+      (supabase as any).from = (table: string) => {
+        fallbackTables.push(table);
+        return {
+          select: async (cols: string) => {
+            if (table === 'public_dealers') {
+              return {
+                data: null,
+                error: { code: '42P01', message: 'relation "public.public_dealers" does not exist' },
+              };
+            }
+            assert.equal(table, 'dealers');
+            assert.ok(!cols.includes('*'), 'Fallback dealers select must never use select(*)');
+            return {
+              data: [
+                {
+                  id: 'dlr-3',
+                  name: 'Legacy Motors',
+                  slug: 'legacy-motors',
+                  city: 'Ikeja',
+                  state: 'Lagos',
+                  is_verified: true,
+                  joined_year: 2023,
+                },
+              ],
+              error: null,
+            };
+          },
+        };
+      };
+
+      const legacyDealers = await dealerService.getPublicDealers();
+      assert.equal(legacyDealers.length, 1);
+      assert.equal(legacyDealers[0].name, 'Legacy Motors');
+      assert.deepEqual(fallbackTables, ['public_dealers', 'dealers']);
+
+      const carQueries: Array<{ table: string; cols: string }> = [];
+      (supabase as any).from = (table: string) => ({
+        select: (cols: string) => {
+          carQueries.push({ table, cols });
+          if (table === 'cars') {
+            assert.equal(
+              cols.includes('dealers ('),
+              false,
+              'carService must not join locked-down public.dealers in PostgREST select'
+            );
+            return {
+              order: async () => ({
+                data: [
+                  {
+                    id: 'car-101',
+                    slug: '2024-lexus-rx350',
+                    title: '2024 Lexus RX350',
+                    year: 2024,
+                    make: 'Lexus',
+                    model: 'RX350',
+                    price: 85000000,
+                    status: 'PUBLISHED',
+                    dealer_id: 'dlr-1',
+                    car_media: [],
+                    car_images: [],
+                  },
+                ],
+                error: null,
+              }),
+            };
+          }
+          if (table === 'public_dealers') {
+            return {
+              in: async () => ({
+                data: [
+                  {
+                    id: 'dlr-1',
+                    name: 'Prestige Motors',
+                    business_name: 'Prestige Motors',
+                    city: 'Lekki',
+                    state: 'Lagos',
+                    is_verified: true,
+                    dealer_status: 'approved',
+                    joined_year: 2024,
+                  },
+                ],
+                error: null,
+              }),
+            };
+          }
+          throw new Error(`Unexpected table queried during carService.getCars(): ${table}`);
+        },
+      });
+
+      const cars = await carService.getCars();
+      assert.equal(cars.length, 1);
+      assert.equal(cars[0].dealer.name, 'Prestige Motors');
+      assert.equal(cars[0].dealer.verified_partner, true);
+      assert.equal((cars[0].dealer as any).phone, undefined);
+      assert.equal((cars[0].dealer as any).email, undefined);
+      assert.deepEqual(
+        carQueries.map((q) => q.table),
+        ['cars', 'public_dealers']
+      );
+
+      const mockLockedDealersClient = {
+        from(table: string) {
+          return {
+            select(cols: string) {
+              if (table === 'cars' && cols.includes('dealers (')) {
+                return {
+                  order: async () => ({
+                    data: null,
+                    error: { code: '42501', message: 'permission denied for table dealers' },
+                  }),
+                };
+              }
+              if (table === 'cars') {
+                return {
+                  order: async () => ({
+                    data: [
+                      {
+                        id: 'car-srv-1',
+                        slug: 'mercedes-gle',
+                        title: 'Mercedes GLE',
+                        status: 'PUBLISHED',
+                        dealer_id: 'dlr-srv-1',
+                      },
+                    ],
+                    error: null,
+                  }),
+                };
+              }
+              if (table === 'car_media' || table === 'car_images') {
+                return { in: async () => ({ data: [], error: null }) };
+              }
+              if (table === 'public_dealers') {
+                return {
+                  in: async () => ({
+                    data: [
+                      {
+                        id: 'dlr-srv-1',
+                        name: 'Apex Auto VI',
+                        business_name: 'Apex Auto VI',
+                        city: 'Victoria Island',
+                        state: 'Lagos',
+                        is_verified: true,
+                        dealer_status: 'approved',
+                        joined_year: 2024,
+                      },
+                    ],
+                    error: null,
+                  }),
+                };
+              }
+              throw new Error(`Unexpected direct query to ${table} when public_dealers is available`);
+            },
+          };
+        },
+      } as any;
+
+      const srvResult = await fetchPublicCarsFromSupabase(mockLockedDealersClient);
+      assert.equal(srvResult.ok, true);
+      if (srvResult.ok) {
+        assert.equal(srvResult.cars.length, 1);
+        assert.equal(srvResult.cars[0].dealers?.name, 'Apex Auto VI');
+        assert.equal(srvResult.cars[0].dealers?.phone, undefined);
+        assert.equal(srvResult.cars[0].dealers?.email, undefined);
+      }
+
+      console.log('✓ Runtime public_dealers & PII-safe car/dealer service checks passed');
+    } finally {
+      (supabase as any).from = originalFrom;
+    }
+  } finally {
+    if (prevUrl === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.VITE_SUPABASE_ANON_KEY;
+    else process.env.VITE_SUPABASE_ANON_KEY = prevKey;
+  }
+}
+
+async function main() {
+  testHardenedUuidOnlyAdminAuthAcrossSqlAndTs();
+  testPhase2aMigrationPolicyReconciliationMediaStorageAndForceRls();
+  await testRuntimePublicDealersAndCarsCallers();
+  console.log('\nALL PHASE 2A DATABASE SECURITY REGRESSION TESTS PASSED.');
+}
+
+main().catch((err) => {
+  console.error('Phase 2A DB security regression test failed:', err);
+  process.exit(1);
+});

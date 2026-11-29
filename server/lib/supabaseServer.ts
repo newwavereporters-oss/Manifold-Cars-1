@@ -121,15 +121,10 @@ export async function verifyActiveAdmin(
 ): Promise<{ isAdmin: boolean; role?: string }> {
   const adminClient = getSupabaseAdminClient();
   const lookupClient = adminClient ?? supabase;
-  const verifiedEmail =
-    typeof user.email === 'string' && user.email.trim().length > 0
-      ? user.email.trim().toLowerCase()
-      : null;
-
   const diagnosticReasons: string[] = [];
 
   try {
-    // 1. Primary authoritative lookup by verified Supabase Auth user.id
+    // 1. Primary authoritative lookup by verified Supabase Auth user.id (strict UUID-only)
     const uidLookup = await lookupClient
       .from('admin_users')
       .select('*')
@@ -153,55 +148,7 @@ export async function verifyActiveAdmin(
       diagnosticReasons.push('uid_not_found');
     }
 
-    // 2. Secondary lookup by server-verified Auth user.email (only for unlinked or matching user_id rows)
-    if (verifiedEmail) {
-      const emailLookup = await lookupClient
-        .from('admin_users')
-        .select('*')
-        .ilike('email', verifiedEmail)
-        .limit(10);
-
-      if (emailLookup.error) {
-        diagnosticReasons.push(`email_query_err:${emailLookup.error.code || emailLookup.error.message}`);
-      } else if (Array.isArray(emailLookup.data) && emailLookup.data.length > 0) {
-        for (const row of emailLookup.data as Record<string, any>[]) {
-          // Never allow an account with a different bound user_id to claim another admin row
-          if (row.user_id && String(row.user_id) !== user.id) {
-            diagnosticReasons.push('email_row_user_id_mismatch');
-            continue;
-          }
-
-          const evalRes = evaluateAdminRow(row);
-          if (!evalRes.isAuthorized) {
-            if (evalRes.rejectReason) {
-              diagnosticReasons.push(`email_row_${evalRes.rejectReason}`);
-            }
-            continue;
-          }
-
-          // Best-effort auto-link if user_id was NULL in admin_users
-          if (!row.user_id && row.id) {
-            try {
-              await lookupClient
-                .from('admin_users')
-                .update({ user_id: user.id })
-                .eq('id', row.id)
-                .is('user_id', null);
-            } catch {
-              // Non-fatal: authorization already succeeded on verified row
-            }
-          }
-
-          return { isAdmin: true, role: evalRes.role };
-        }
-      } else {
-        diagnosticReasons.push('email_not_found');
-      }
-    } else {
-      diagnosticReasons.push('no_verified_email');
-    }
-
-    // 3. Authoritative PostgreSQL SECURITY DEFINER RPC fallback (bypasses direct table RLS safely using auth.uid())
+    // 2. Authoritative PostgreSQL SECURITY DEFINER RPC check (strict UUID-only via auth.uid())
     try {
       const activeRpc = await supabase.rpc('is_active_admin');
       if (!activeRpc.error && activeRpc.data === true) {

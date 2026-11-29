@@ -29,7 +29,7 @@ const ALLOWED_ADMIN_ROLES = new Set([
   'administrator',
 ]);
 
-async function checkIsActiveAdminDirect(userId: string, email: string): Promise<{ isAdmin: boolean; role?: string }> {
+async function checkIsActiveAdminDirect(userId: string): Promise<{ isAdmin: boolean; role?: string }> {
   try {
     const uidRes = await supabase
       .from('admin_users')
@@ -42,25 +42,6 @@ async function checkIsActiveAdminDirect(userId: string, email: string): Promise<
       const rawRole = String(uidRes.data.role || '').trim().toLowerCase();
       if (ALLOWED_ADMIN_ROLES.has(rawRole)) {
         return { isAdmin: true, role: rawRole };
-      }
-    }
-
-    if (email) {
-      const emailRes = await supabase
-        .from('admin_users')
-        .select('id, user_id, role, status')
-        .ilike('email', email)
-        .eq('status', 'active')
-        .maybeSingle();
-
-      if (!emailRes.error && emailRes.data) {
-        const row = emailRes.data;
-        if (!row.user_id || String(row.user_id) === userId) {
-          const rawRole = String(row.role || '').trim().toLowerCase();
-          if (ALLOWED_ADMIN_ROLES.has(rawRole)) {
-            return { isAdmin: true, role: rawRole };
-          }
-        }
       }
     }
 
@@ -146,7 +127,7 @@ export async function resolveCurrentUserRole(explicitToken?: string | null): Pro
 
   // 2. Direct DB role resolution (strict separation order)
   const [adminCheck, playerRes, dealerRes] = await Promise.all([
-    checkIsActiveAdminDirect(userId, email),
+    checkIsActiveAdminDirect(userId),
     supabase
       .from('player_profiles')
       .select('id, nickname, account_status')

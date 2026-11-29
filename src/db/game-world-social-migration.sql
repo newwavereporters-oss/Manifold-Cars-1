@@ -13,48 +13,45 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 -- Uses CREATE OR REPLACE FUNCTION so existing RLS policies depending on is_admin()
 -- and is_active_admin() remain intact.
 -- ------------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION public.is_admin()
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-STABLE
-SECURITY DEFINER
-SET search_path = public, auth, pg_temp
-AS $$
-BEGIN
-  IF auth.uid() IS NULL THEN
-    RETURN false;
-  END IF;
-
-  RETURN EXISTS (
-    SELECT 1
-    FROM public.admin_users
-    WHERE user_id = auth.uid()
-      AND role = 'admin'::admin_role
-      AND status = 'active'::user_status
-  );
-END;
-$$;
-
 CREATE OR REPLACE FUNCTION public.is_active_admin()
 RETURNS BOOLEAN
 LANGUAGE plpgsql
 STABLE
 SECURITY DEFINER
-SET search_path = public, auth, pg_temp
+SET search_path = ''
 AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_matched BOOLEAN := false;
 BEGIN
-  IF auth.uid() IS NULL THEN
+  IF v_uid IS NULL THEN
     RETURN false;
   END IF;
 
-  RETURN EXISTS (
+  IF pg_catalog.to_regclass('public.admin_users') IS NULL THEN
+    RETURN false;
+  END IF;
+
+  SELECT EXISTS (
     SELECT 1
-    FROM public.admin_users
-    WHERE user_id = auth.uid()
-      AND role = 'admin'::admin_role
-      AND status = 'active'::user_status
-  );
+    FROM public.admin_users au
+    WHERE au.user_id = v_uid
+      AND pg_catalog.lower(au.status::TEXT) = 'active'
+      AND pg_catalog.lower(au.role::TEXT) IN ('admin', 'super_admin', 'superadmin', 'administrator')
+  ) INTO v_matched;
+
+  RETURN COALESCE(v_matched, false);
 END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_admin()
+RETURNS BOOLEAN
+LANGUAGE SQL
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT public.is_active_admin();
 $$;
 
 REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC, anon;
