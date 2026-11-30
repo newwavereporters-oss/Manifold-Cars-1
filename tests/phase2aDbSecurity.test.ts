@@ -300,8 +300,14 @@ function testPhase2aMigrationPolicyReconciliationMediaStorageAndForceRls() {
       pgTestSql.includes('v_non_admin_uid') &&
       pgTestSql.includes('INSERT INTO public.admin_users') &&
       pgTestSql.includes('UPDATE public.admin_users') &&
-      pgTestSql.includes('DELETE FROM public.admin_users'),
-    'phase2a_rls_verification.sql must test non-admin mutation denial and suspended/spoofed UUID checks using valid UUIDs'
+      pgTestSql.includes('DELETE FROM public.admin_users') &&
+      pgTestSql.includes("c.table_name = 'dealers'") &&
+      pgTestSql.includes("'business_name'") &&
+      pgTestSql.includes('pg_catalog.pg_enum') &&
+      pgTestSql.includes('v_cm_video_type') &&
+      pgTestSql.includes("c.table_name = 'vehicle_verifications'") &&
+      pgTestSql.includes('v_seeded_verif'),
+    'phase2a_rls_verification.sql must test non-admin mutation denial, valid UUID checks, dynamic dealers/optional table seeding, and pg_enum resolution for car_media'
   );
 
   // 7. Verify fresh-install baseline & companion migration fixes from 6-file review
@@ -650,6 +656,12 @@ async function testSchemaDriftMigrationResilienceAndCommissionCompatibility() {
       `${name} must support both commission_rules.active and commission_rules.is_active`
     );
   }
+  assert.ok(
+    schemaSql.includes("c.table_name = 'commission_rules' AND c.column_name = 'id'") &&
+      schemaSql.includes("IF v_id_type = 'uuid' THEN") &&
+      schemaSql.includes('11111111-1111-4111-8111-000000000001'),
+    'supabase-schema.sql commission_rules seed must inspect id data_type and seed UUIDs when id is uuid'
+  );
 
   for (const [name, sql] of [
     ['src/db/security-hardening-phase2a.sql', phase2aSql],

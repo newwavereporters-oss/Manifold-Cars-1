@@ -1053,10 +1053,11 @@ DROP POLICY IF EXISTS "Dealers read own agreement" ON public.commission_agreemen
 CREATE POLICY "Dealers read own agreement" ON public.commission_agreements
   FOR SELECT TO authenticated USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()::TEXT);
 
--- Seed Initial Commission Rules (Section 5 Tiers) using actual live active/is_active column
+-- Seed Initial Commission Rules (Section 5 Tiers) using actual live id type (uuid vs text) and active/is_active column
 DO $$
 DECLARE
   v_active_col TEXT;
+  v_id_type    TEXT;
 BEGIN
   IF EXISTS (
     SELECT 1 FROM information_schema.columns
@@ -1070,20 +1071,54 @@ BEGIN
     v_active_col := 'is_active';
   END IF;
 
+  SELECT c.data_type INTO v_id_type
+  FROM information_schema.columns c
+  WHERE c.table_schema = 'public' AND c.table_name = 'commission_rules' AND c.column_name = 'id';
+
   IF v_active_col IS NOT NULL THEN
-    EXECUTE pg_catalog.format(
-      $seed$
-      INSERT INTO public.commission_rules (id, name, min_price, max_price, commission_percentage, fixed_fee, currency, %I)
-      VALUES
-        ('crule-tier-1', 'Tier 1 (₦5M - ₦10M)', 5000000, 9999999, 1.8, 0, 'NGN', true),
-        ('crule-tier-2', 'Tier 2 (₦10M - ₦20M)', 10000000, 19999999, 1.5, 0, 'NGN', true),
-        ('crule-tier-3', 'Tier 3 (₦20M - ₦30M)', 20000000, 29999999, 1.25, 0, 'NGN', true),
-        ('crule-tier-4', 'Tier 4 (₦30M - ₦50M)', 30000000, 49999999, 1.0, 0, 'NGN', true),
-        ('crule-tier-5', 'Tier 5 (₦50M+)', 50000000, NULL, 0.8, 0, 'NGN', true)
-      ON CONFLICT (id) DO NOTHING
-      $seed$,
-      v_active_col
-    );
+    IF v_id_type = 'uuid' THEN
+      EXECUTE pg_catalog.format(
+        $seed$
+        INSERT INTO public.commission_rules (id, name, min_price, max_price, commission_percentage, fixed_fee, currency, %I)
+        SELECT v.id::UUID, v.name, v.min_price, v.max_price, v.commission_percentage, v.fixed_fee, v.currency, v.is_act
+        FROM (VALUES
+          ('11111111-1111-4111-8111-000000000001', 'Tier 1 (₦5M - ₦10M)',  5000000::BIGINT,  9999999::BIGINT, 1.80::NUMERIC, 0::BIGINT, 'NGN', true),
+          ('11111111-1111-4111-8111-000000000002', 'Tier 2 (₦10M - ₦20M)', 10000000::BIGINT, 19999999::BIGINT, 1.50::NUMERIC, 0::BIGINT, 'NGN', true),
+          ('11111111-1111-4111-8111-000000000003', 'Tier 3 (₦20M - ₦30M)', 20000000::BIGINT, 29999999::BIGINT, 1.25::NUMERIC, 0::BIGINT, 'NGN', true),
+          ('11111111-1111-4111-8111-000000000004', 'Tier 4 (₦30M - ₦50M)', 30000000::BIGINT, 49999999::BIGINT, 1.00::NUMERIC, 0::BIGINT, 'NGN', true),
+          ('11111111-1111-4111-8111-000000000005', 'Tier 5 (₦50M+)',       50000000::BIGINT, NULL::BIGINT,     0.80::NUMERIC, 0::BIGINT, 'NGN', true)
+        ) AS v(id, name, min_price, max_price, commission_percentage, fixed_fee, currency, is_act)
+        WHERE NOT EXISTS (
+          SELECT 1 FROM public.commission_rules existing
+          WHERE existing.id = v.id::UUID
+             OR pg_catalog.lower(existing.name) = pg_catalog.lower(v.name)
+        )
+        ON CONFLICT (id) DO NOTHING
+        $seed$,
+        v_active_col
+      );
+    ELSE
+      EXECUTE pg_catalog.format(
+        $seed$
+        INSERT INTO public.commission_rules (id, name, min_price, max_price, commission_percentage, fixed_fee, currency, %I)
+        SELECT v.id, v.name, v.min_price, v.max_price, v.commission_percentage, v.fixed_fee, v.currency, v.is_act
+        FROM (VALUES
+          ('crule-tier-1', 'Tier 1 (₦5M - ₦10M)',  5000000::BIGINT,  9999999::BIGINT, 1.80::NUMERIC, 0::BIGINT, 'NGN', true),
+          ('crule-tier-2', 'Tier 2 (₦10M - ₦20M)', 10000000::BIGINT, 19999999::BIGINT, 1.50::NUMERIC, 0::BIGINT, 'NGN', true),
+          ('crule-tier-3', 'Tier 3 (₦20M - ₦30M)', 20000000::BIGINT, 29999999::BIGINT, 1.25::NUMERIC, 0::BIGINT, 'NGN', true),
+          ('crule-tier-4', 'Tier 4 (₦30M - ₦50M)', 30000000::BIGINT, 49999999::BIGINT, 1.00::NUMERIC, 0::BIGINT, 'NGN', true),
+          ('crule-tier-5', 'Tier 5 (₦50M+)',       50000000::BIGINT, NULL::BIGINT,     0.80::NUMERIC, 0::BIGINT, 'NGN', true)
+        ) AS v(id, name, min_price, max_price, commission_percentage, fixed_fee, currency, is_act)
+        WHERE NOT EXISTS (
+          SELECT 1 FROM public.commission_rules existing
+          WHERE existing.id::TEXT = v.id
+             OR pg_catalog.lower(existing.name) = pg_catalog.lower(v.name)
+        )
+        ON CONFLICT (id) DO NOTHING
+        $seed$,
+        v_active_col
+      );
+    END IF;
   END IF;
 END $$;
 

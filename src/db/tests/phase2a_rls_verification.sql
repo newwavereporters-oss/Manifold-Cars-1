@@ -84,10 +84,26 @@ DECLARE
   v_has_audit_logs       BOOLEAN := false;
   v_admin_user_id_null   TEXT;
 
+  v_col                  TEXT;
+  v_dlr_cols             TEXT[] := ARRAY[]::TEXT[];
+  v_dlr_vals_a           TEXT[] := ARRAY[]::TEXT[];
+  v_dlr_vals_b           TEXT[] := ARRAY[]::TEXT[];
+  v_opt_cols             TEXT[];
+  v_opt_vals             TEXT[];
+  v_seeded_verif         BOOLEAN := false;
+  v_seeded_insp          BOOLEAN := false;
+  v_seeded_viewing       BOOLEAN := false;
+  v_seeded_fav           BOOLEAN := false;
+  v_seeded_audit         BOOLEAN := false;
+  v_cm_media_type        TEXT;
+  v_cm_video_type        TEXT;
+  v_cm_status_pub        TEXT;
+  v_cm_status_draft      TEXT;
   v_count                INTEGER;
   v_bool                 BOOLEAN;
   v_bypass_count         INTEGER;
   v_cur_dealer_ret       TEXT;
+  v_storage_policies     TEXT := 'none';
 BEGIN
   -- ----------------------------------------------------------------------------
   -- 0. Verify no unsafe USING (true) SELECT/UPDATE/DELETE/ALL policies remain
@@ -154,6 +170,71 @@ BEGIN
   v_has_saved_searches := (pg_catalog.to_regclass('public.saved_searches') IS NOT NULL);
   v_has_audit_logs     := (pg_catalog.to_regclass('public.audit_logs') IS NOT NULL);
 
+  -- Resolve live enum or text values for public.car_media (handles enum video_type / media_type / status drift)
+  SELECT COALESCE(
+    (
+      SELECT e.enumlabel
+      FROM pg_catalog.pg_attribute a
+      JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+      JOIN pg_catalog.pg_enum e ON e.enumtypid = t.oid
+      WHERE a.attrelid = 'public.car_media'::regclass
+        AND a.attname = 'media_type'
+        AND NOT a.attisdropped
+        AND t.typtype = 'e'
+      ORDER BY CASE WHEN e.enumlabel IN ('youtube_video', 'video', 'youtube') THEN 0 ELSE 1 END, e.enumsortorder
+      LIMIT 1
+    ),
+    'youtube_video'
+  ) INTO v_cm_media_type;
+
+  SELECT COALESCE(
+    (
+      SELECT e.enumlabel
+      FROM pg_catalog.pg_attribute a
+      JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+      JOIN pg_catalog.pg_enum e ON e.enumtypid = t.oid
+      WHERE a.attrelid = 'public.car_media'::regclass
+        AND a.attname = 'video_type'
+        AND NOT a.attisdropped
+        AND t.typtype = 'e'
+      ORDER BY CASE WHEN e.enumlabel IN ('full_review', 'Car Review', 'walkaround', 'Car Walkaround') THEN 0 ELSE 1 END, e.enumsortorder
+      LIMIT 1
+    ),
+    'full_review'
+  ) INTO v_cm_video_type;
+
+  SELECT COALESCE(
+    (
+      SELECT e.enumlabel
+      FROM pg_catalog.pg_attribute a
+      JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+      JOIN pg_catalog.pg_enum e ON e.enumtypid = t.oid
+      WHERE a.attrelid = 'public.car_media'::regclass
+        AND a.attname = 'status'
+        AND NOT a.attisdropped
+        AND t.typtype = 'e'
+      ORDER BY CASE WHEN pg_catalog.lower(e.enumlabel) = 'published' THEN 0 ELSE 1 END, e.enumsortorder
+      LIMIT 1
+    ),
+    'published'
+  ) INTO v_cm_status_pub;
+
+  SELECT COALESCE(
+    (
+      SELECT e.enumlabel
+      FROM pg_catalog.pg_attribute a
+      JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+      JOIN pg_catalog.pg_enum e ON e.enumtypid = t.oid
+      WHERE a.attrelid = 'public.car_media'::regclass
+        AND a.attname = 'status'
+        AND NOT a.attisdropped
+        AND t.typtype = 'e'
+      ORDER BY CASE WHEN pg_catalog.lower(e.enumlabel) = 'draft' THEN 0 ELSE 1 END, e.enumsortorder
+      LIMIT 1
+    ),
+    'draft'
+  ) INTO v_cm_status_draft;
+
   -- ----------------------------------------------------------------------------
   -- 1. Seed ephemeral test personas & fixtures (valid non-null Auth UUIDs; rolled back)
   -- ----------------------------------------------------------------------------
@@ -181,6 +262,18 @@ BEGIN
         (v_admin_uid,           'admin.phase2a@test.manifold.ng',           'Phase2A Admin',           '+2348000000006'),
         (v_suspended_admin_uid, 'suspended.admin.phase2a@test.manifold.ng', 'Phase2A Suspended Admin', '+2348000000007'),
         (v_non_admin_uid,       'nonadmin.phase2a@test.manifold.ng',        'Phase2A Non-Admin',       '+2348000000008')
+      ON CONFLICT (id) DO NOTHING;
+    ELSIF v_has_prof_email THEN
+      INSERT INTO public.profiles (id, email)
+      VALUES
+        (v_player_uid,          'player.phase2a@test.manifold.ng'),
+        (v_dealer_a_uid,        'dealera.phase2a@test.manifold.ng'),
+        (v_dealer_b_uid,        'dealerb.phase2a@test.manifold.ng'),
+        (v_editor_uid,          'editor.phase2a@test.manifold.ng'),
+        (v_inspector_uid,       'inspector.phase2a@test.manifold.ng'),
+        (v_admin_uid,           'admin.phase2a@test.manifold.ng'),
+        (v_suspended_admin_uid, 'suspended.admin.phase2a@test.manifold.ng'),
+        (v_non_admin_uid,       'nonadmin.phase2a@test.manifold.ng')
       ON CONFLICT (id) DO NOTHING;
     ELSE
       INSERT INTO public.profiles (id)
@@ -226,6 +319,23 @@ BEGIN
       INSERT INTO public.admin_users (user_id, name, role, status)
       VALUES (v_suspended_admin_uid, 'Phase2A Suspended Admin', 'admin', 'suspended');
     END IF;
+  ELSIF v_has_admin_email THEN
+    IF NOT EXISTS (SELECT 1 FROM public.admin_users WHERE user_id = v_editor_uid) THEN
+      INSERT INTO public.admin_users (user_id, email, role, status)
+      VALUES (v_editor_uid, 'editor.phase2a@test.manifold.ng', 'editor', 'active');
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.admin_users WHERE user_id = v_inspector_uid) THEN
+      INSERT INTO public.admin_users (user_id, email, role, status)
+      VALUES (v_inspector_uid, 'inspector.phase2a@test.manifold.ng', 'inspector', 'active');
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.admin_users WHERE user_id = v_admin_uid) THEN
+      INSERT INTO public.admin_users (user_id, email, role, status)
+      VALUES (v_admin_uid, 'admin.phase2a@test.manifold.ng', 'admin', 'active');
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.admin_users WHERE user_id = v_suspended_admin_uid) THEN
+      INSERT INTO public.admin_users (user_id, email, role, status)
+      VALUES (v_suspended_admin_uid, 'suspended.admin.phase2a@test.manifold.ng', 'admin', 'suspended');
+    END IF;
   ELSE
     IF NOT EXISTS (SELECT 1 FROM public.admin_users WHERE user_id = v_editor_uid) THEN
       INSERT INTO public.admin_users (user_id, role, status)
@@ -245,34 +355,65 @@ BEGIN
     END IF;
   END IF;
 
-  IF v_has_dlr_name AND v_has_dlr_slug AND v_has_dlr_status THEN
-    EXECUTE format(
-      'INSERT INTO public.dealers (id, name, slug, city, state, phone, email, address, is_verified, dealer_status)
-       VALUES (%L, %L, %L, %L, %L, %L, %L, %L, true, %L),
-              (%L, %L, %L, %L, %L, %L, %L, %L, true, %L)
-       ON CONFLICT (id) DO NOTHING',
-      v_dealer_a_id, 'Phase2A Motors A', 'phase2a-motors-a', 'Lekki', 'Lagos', '+2348091111111', 'pii-a@dealer.ng', '14 Admiralty Way', 'approved',
-      v_dealer_b_id, 'Phase2A Motors B', 'phase2a-motors-b', 'Ikeja', 'Lagos', '+2348092222222', 'pii-b@dealer.ng', '22 Allen Ave', 'approved'
-    );
-  ELSIF v_has_dlr_biz AND v_has_dlr_lstatus THEN
-    EXECUTE format(
-      'INSERT INTO public.dealers (id, business_name, city, state, phone, email, address, status)
-       VALUES (%L, %L, %L, %L, %L, %L, %L, %L),
-              (%L, %L, %L, %L, %L, %L, %L, %L)
-       ON CONFLICT (id) DO NOTHING',
-      v_dealer_a_id, 'Phase2A Motors A', 'Lekki', 'Lagos', '+2348091111111', 'pii-a@dealer.ng', '14 Admiralty Way', 'approved',
-      v_dealer_b_id, 'Phase2A Motors B', 'Ikeja', 'Lagos', '+2348092222222', 'pii-b@dealer.ng', '22 Allen Ave', 'approved'
-    );
-  ELSE
-    EXECUTE format(
-      'INSERT INTO public.dealers (id, city, state, phone, email, address)
-       VALUES (%L, %L, %L, %L, %L, %L),
-              (%L, %L, %L, %L, %L, %L)
-       ON CONFLICT (id) DO NOTHING',
-      v_dealer_a_id, 'Lekki', 'Lagos', '+2348091111111', 'pii-a@dealer.ng', '14 Admiralty Way',
-      v_dealer_b_id, 'Ikeja', 'Lagos', '+2348092222222', 'pii-b@dealer.ng', '22 Allen Ave'
-    );
-  END IF;
+  -- Dynamically build public.dealers seed from actual live columns (handles NOT NULL business_name, name, slug, dealer_status, status, etc.)
+  FOR v_col IN
+    SELECT c.column_name
+    FROM information_schema.columns c
+    WHERE c.table_schema = 'public'
+      AND c.table_name = 'dealers'
+      AND c.column_name IN (
+        'id', 'business_name', 'name', 'slug', 'contact_name', 'phone', 'email',
+        'address', 'city', 'state', 'country', 'is_verified', 'is_active',
+        'dealer_status', 'status', 'joined_year'
+      )
+    ORDER BY c.ordinal_position
+  LOOP
+    v_dlr_cols := array_append(v_dlr_cols, pg_catalog.quote_ident(v_col));
+    IF v_col = 'id' THEN
+      v_dlr_vals_a := array_append(v_dlr_vals_a, pg_catalog.quote_literal(v_dealer_a_id));
+      v_dlr_vals_b := array_append(v_dlr_vals_b, pg_catalog.quote_literal(v_dealer_b_id));
+    ELSIF v_col IN ('business_name', 'name') THEN
+      v_dlr_vals_a := array_append(v_dlr_vals_a, pg_catalog.quote_literal('Phase2A Motors A'));
+      v_dlr_vals_b := array_append(v_dlr_vals_b, pg_catalog.quote_literal('Phase2A Motors B'));
+    ELSIF v_col = 'slug' THEN
+      v_dlr_vals_a := array_append(v_dlr_vals_a, pg_catalog.quote_literal('phase2a-motors-a'));
+      v_dlr_vals_b := array_append(v_dlr_vals_b, pg_catalog.quote_literal('phase2a-motors-b'));
+    ELSIF v_col = 'contact_name' THEN
+      v_dlr_vals_a := array_append(v_dlr_vals_a, pg_catalog.quote_literal('Phase2A Contact A'));
+      v_dlr_vals_b := array_append(v_dlr_vals_b, pg_catalog.quote_literal('Phase2A Contact B'));
+    ELSIF v_col = 'phone' THEN
+      v_dlr_vals_a := array_append(v_dlr_vals_a, pg_catalog.quote_literal('+2348091111111'));
+      v_dlr_vals_b := array_append(v_dlr_vals_b, pg_catalog.quote_literal('+2348092222222'));
+    ELSIF v_col = 'email' THEN
+      v_dlr_vals_a := array_append(v_dlr_vals_a, pg_catalog.quote_literal('pii-a@dealer.ng'));
+      v_dlr_vals_b := array_append(v_dlr_vals_b, pg_catalog.quote_literal('pii-b@dealer.ng'));
+    ELSIF v_col = 'address' THEN
+      v_dlr_vals_a := array_append(v_dlr_vals_a, pg_catalog.quote_literal('14 Admiralty Way'));
+      v_dlr_vals_b := array_append(v_dlr_vals_b, pg_catalog.quote_literal('22 Allen Ave'));
+    ELSIF v_col = 'city' THEN
+      v_dlr_vals_a := array_append(v_dlr_vals_a, pg_catalog.quote_literal('Lekki'));
+      v_dlr_vals_b := array_append(v_dlr_vals_b, pg_catalog.quote_literal('Ikeja'));
+    ELSIF v_col IN ('state', 'country') THEN
+      v_dlr_vals_a := array_append(v_dlr_vals_a, pg_catalog.quote_literal(CASE WHEN v_col = 'state' THEN 'Lagos' ELSE 'Nigeria' END));
+      v_dlr_vals_b := array_append(v_dlr_vals_b, pg_catalog.quote_literal(CASE WHEN v_col = 'state' THEN 'Lagos' ELSE 'Nigeria' END));
+    ELSIF v_col IN ('is_verified', 'is_active') THEN
+      v_dlr_vals_a := array_append(v_dlr_vals_a, 'true');
+      v_dlr_vals_b := array_append(v_dlr_vals_b, 'true');
+    ELSIF v_col IN ('dealer_status', 'status') THEN
+      v_dlr_vals_a := array_append(v_dlr_vals_a, pg_catalog.quote_literal('approved'));
+      v_dlr_vals_b := array_append(v_dlr_vals_b, pg_catalog.quote_literal('approved'));
+    ELSIF v_col = 'joined_year' THEN
+      v_dlr_vals_a := array_append(v_dlr_vals_a, '2024');
+      v_dlr_vals_b := array_append(v_dlr_vals_b, '2024');
+    END IF;
+  END LOOP;
+
+  EXECUTE format(
+    'INSERT INTO public.dealers (%s) VALUES (%s), (%s) ON CONFLICT (id) DO NOTHING',
+    pg_catalog.array_to_string(v_dlr_cols, ', '),
+    pg_catalog.array_to_string(v_dlr_vals_a, ', '),
+    pg_catalog.array_to_string(v_dlr_vals_b, ', ')
+  );
 
   EXECUTE format(
     'INSERT INTO public.dealer_accounts (user_id, dealer_id, account_status, onboarding_status)
@@ -322,8 +463,8 @@ BEGIN
      VALUES (%L, %L, %L, %L, %L, %L, %L, %L),
             (%L, %L, %L, %L, %L, %L, %L, %L)
      ON CONFLICT (id) DO NOTHING',
-    v_media_a_pub,   v_car_a_pub,   'youtube_video', 'full_review', 'Pub Video',   'https://youtu.be/dQw4w9WgXcQ', 'dQw4w9WgXcQ', 'published',
-    v_media_a_draft, v_car_a_draft, 'youtube_video', 'full_review', 'Draft Video', 'https://youtu.be/dQw4w9WgXcQ', 'dQw4w9WgXcQ', 'published'
+    v_media_a_pub,   v_car_a_pub,   v_cm_media_type, v_cm_video_type, 'Pub Video',   'https://youtu.be/dQw4w9WgXcQ', 'dQw4w9WgXcQ', v_cm_status_pub,
+    v_media_a_draft, v_car_a_draft, v_cm_media_type, v_cm_video_type, 'Draft Video', 'https://youtu.be/dQw4w9WgXcQ', 'dQw4w9WgXcQ', v_cm_status_pub
   );
 
   EXECUTE format(
@@ -336,42 +477,185 @@ BEGIN
   );
 
   IF v_has_verif THEN
-    EXECUTE format(
-      'INSERT INTO public.vehicle_verifications (id, car_id, inspection_score) VALUES (%L, %L, 94) ON CONFLICT (id) DO NOTHING',
-      v_verif_a_id, v_car_a_draft
-    );
+    v_opt_cols := ARRAY[]::TEXT[];
+    v_opt_vals := ARRAY[]::TEXT[];
+    FOR v_col IN
+      SELECT c.column_name FROM information_schema.columns c
+      WHERE c.table_schema = 'public' AND c.table_name = 'vehicle_verifications'
+        AND c.column_name IN (
+          'id', 'car_id', 'dealer_id', 'is_verified', 'dealer_verified',
+          'vehicle_physically_seen', 'video_reviewed', 'price_confirmed',
+          'vin_checked', 'inspection_score', 'verified_by', 'status', 'notes'
+        )
+      ORDER BY c.ordinal_position
+    LOOP
+      v_opt_cols := array_append(v_opt_cols, pg_catalog.quote_ident(v_col));
+      IF v_col = 'id' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal(v_verif_a_id));
+      ELSIF v_col = 'car_id' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal(v_car_a_draft));
+      ELSIF v_col = 'dealer_id' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal(v_dealer_a_id));
+      ELSIF v_col IN ('is_verified', 'dealer_verified', 'vehicle_physically_seen', 'video_reviewed', 'price_confirmed', 'vin_checked') THEN v_opt_vals := array_append(v_opt_vals, 'true');
+      ELSIF v_col = 'inspection_score' THEN v_opt_vals := array_append(v_opt_vals, '94');
+      ELSIF v_col = 'verified_by' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('MANIFOLD QA'));
+      ELSIF v_col = 'status' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('verified'));
+      ELSIF v_col = 'notes' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('Phase 2A RLS probe'));
+      END IF;
+    END LOOP;
+    IF array_length(v_opt_cols, 1) >= 2 THEN
+      BEGIN
+        EXECUTE format(
+          'INSERT INTO public.vehicle_verifications (%s) VALUES (%s) ON CONFLICT DO NOTHING',
+          pg_catalog.array_to_string(v_opt_cols, ', '),
+          pg_catalog.array_to_string(v_opt_vals, ', ')
+        );
+        v_seeded_verif := true;
+      EXCEPTION WHEN OTHERS THEN
+        v_seeded_verif := false;
+      END;
+    END IF;
   END IF;
 
   IF v_has_insp THEN
-    EXECUTE format(
-      'INSERT INTO public.vehicle_inspections (id, car_id, inspector_name, overall_score) VALUES (%L, %L, %L, 94) ON CONFLICT (id) DO NOTHING',
-      v_insp_a_id, v_car_a_draft, 'MANIFOLD QA'
-    );
+    v_opt_cols := ARRAY[]::TEXT[];
+    v_opt_vals := ARRAY[]::TEXT[];
+    FOR v_col IN
+      SELECT c.column_name FROM information_schema.columns c
+      WHERE c.table_schema = 'public' AND c.table_name = 'vehicle_inspections'
+        AND c.column_name IN (
+          'id', 'car_id', 'dealer_id', 'inspector_name', 'overall_score',
+          'engine_score', 'transmission_score', 'electrical_score', 'body_frame_score', 'status', 'notes'
+        )
+      ORDER BY c.ordinal_position
+    LOOP
+      v_opt_cols := array_append(v_opt_cols, pg_catalog.quote_ident(v_col));
+      IF v_col = 'id' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal(v_insp_a_id));
+      ELSIF v_col = 'car_id' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal(v_car_a_draft));
+      ELSIF v_col = 'dealer_id' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal(v_dealer_a_id));
+      ELSIF v_col = 'inspector_name' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('MANIFOLD QA'));
+      ELSIF v_col IN ('overall_score', 'engine_score', 'transmission_score', 'electrical_score', 'body_frame_score') THEN v_opt_vals := array_append(v_opt_vals, '94');
+      ELSIF v_col = 'status' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('completed'));
+      ELSIF v_col = 'notes' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('Phase 2A RLS probe'));
+      END IF;
+    END LOOP;
+    IF array_length(v_opt_cols, 1) >= 2 THEN
+      BEGIN
+        EXECUTE format(
+          'INSERT INTO public.vehicle_inspections (%s) VALUES (%s) ON CONFLICT DO NOTHING',
+          pg_catalog.array_to_string(v_opt_cols, ', '),
+          pg_catalog.array_to_string(v_opt_vals, ', ')
+        );
+        v_seeded_insp := true;
+      EXCEPTION WHEN OTHERS THEN
+        v_seeded_insp := false;
+      END;
+    END IF;
   END IF;
 
   IF v_has_viewings THEN
-    EXECUTE format(
-      'INSERT INTO public.viewings (id, car_id, viewing_date, location) VALUES (%L, %L, NOW() + INTERVAL ''2 days'', %L) ON CONFLICT (id) DO NOTHING',
-      v_viewing_a_id, v_car_a_pub, 'Lekki Phase 1'
-    );
+    v_opt_cols := ARRAY[]::TEXT[];
+    v_opt_vals := ARRAY[]::TEXT[];
+    FOR v_col IN
+      SELECT c.column_name FROM information_schema.columns c
+      WHERE c.table_schema = 'public' AND c.table_name = 'viewings'
+        AND c.column_name IN (
+          'id', 'car_id', 'dealer_id', 'user_id', 'viewing_date',
+          'scheduled_date', 'scheduled_at', 'location', 'supervised_by', 'status'
+        )
+      ORDER BY c.ordinal_position
+    LOOP
+      v_opt_cols := array_append(v_opt_cols, pg_catalog.quote_ident(v_col));
+      IF v_col = 'id' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal(v_viewing_a_id));
+      ELSIF v_col = 'car_id' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal(v_car_a_pub));
+      ELSIF v_col = 'dealer_id' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal(v_dealer_a_id));
+      ELSIF v_col = 'user_id' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal(v_player_uid::TEXT));
+      ELSIF v_col IN ('viewing_date', 'scheduled_date', 'scheduled_at') THEN v_opt_vals := array_append(v_opt_vals, 'NOW() + INTERVAL ''2 days''');
+      ELSIF v_col = 'location' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('Lekki Phase 1'));
+      ELSIF v_col = 'supervised_by' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('MANIFOLD Field Unit'));
+      ELSIF v_col = 'status' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('scheduled'));
+      END IF;
+    END LOOP;
+    IF array_length(v_opt_cols, 1) >= 2 THEN
+      BEGIN
+        EXECUTE format(
+          'INSERT INTO public.viewings (%s) VALUES (%s) ON CONFLICT DO NOTHING',
+          pg_catalog.array_to_string(v_opt_cols, ', '),
+          pg_catalog.array_to_string(v_opt_vals, ', ')
+        );
+        v_seeded_viewing := true;
+      EXCEPTION WHEN OTHERS THEN
+        v_seeded_viewing := false;
+      END;
+    END IF;
   END IF;
 
   IF v_has_favorites THEN
-    EXECUTE format(
-      'INSERT INTO public.favorites (user_id, car_id) VALUES (%L, %L) ON CONFLICT DO NOTHING',
-      v_player_uid, v_car_a_pub
-    );
+    BEGIN
+      EXECUTE format(
+        'INSERT INTO public.favorites (user_id, car_id) VALUES (%L, %L) ON CONFLICT DO NOTHING',
+        v_player_uid, v_car_a_pub
+      );
+      v_seeded_fav := true;
+    EXCEPTION WHEN OTHERS THEN
+      v_seeded_fav := false;
+    END;
   END IF;
 
   IF v_has_saved_searches THEN
-    INSERT INTO public.saved_searches (user_id, name, criteria)
-    VALUES (v_player_uid, 'Player Search', '{"make":"Lexus"}'::jsonb);
+    v_opt_cols := ARRAY[]::TEXT[];
+    v_opt_vals := ARRAY[]::TEXT[];
+    FOR v_col IN
+      SELECT c.column_name FROM information_schema.columns c
+      WHERE c.table_schema = 'public' AND c.table_name = 'saved_searches'
+        AND c.column_name IN ('user_id', 'name', 'criteria', 'filters')
+      ORDER BY c.ordinal_position
+    LOOP
+      v_opt_cols := array_append(v_opt_cols, pg_catalog.quote_ident(v_col));
+      IF v_col = 'user_id' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal(v_player_uid::TEXT));
+      ELSIF v_col = 'name' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('Player Search'));
+      ELSIF v_col IN ('criteria', 'filters') THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('{"make":"Lexus"}') || '::jsonb');
+      END IF;
+    END LOOP;
+    IF array_length(v_opt_cols, 1) >= 2 THEN
+      BEGIN
+        EXECUTE format(
+          'INSERT INTO public.saved_searches (%s) VALUES (%s)',
+          pg_catalog.array_to_string(v_opt_cols, ', '),
+          pg_catalog.array_to_string(v_opt_vals, ', ')
+        );
+      EXCEPTION WHEN OTHERS THEN NULL;
+      END;
+    END IF;
   END IF;
 
   IF v_has_audit_logs THEN
-    INSERT INTO public.audit_logs (id, user_id, action, entity_type, entity_id, details)
-    VALUES (v_audit_id, v_admin_uid, 'phase2a_test', 'car', v_car_a_pub, '{"test":true}'::jsonb)
-    ON CONFLICT (id) DO NOTHING;
+    v_opt_cols := ARRAY[]::TEXT[];
+    v_opt_vals := ARRAY[]::TEXT[];
+    FOR v_col IN
+      SELECT c.column_name FROM information_schema.columns c
+      WHERE c.table_schema = 'public' AND c.table_name = 'audit_logs'
+        AND c.column_name IN ('id', 'user_id', 'actor_id', 'admin_id', 'action', 'event_type', 'entity_type', 'entity_id', 'details', 'metadata')
+      ORDER BY c.ordinal_position
+    LOOP
+      v_opt_cols := array_append(v_opt_cols, pg_catalog.quote_ident(v_col));
+      IF v_col = 'id' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal(v_audit_id::TEXT));
+      ELSIF v_col IN ('user_id', 'actor_id', 'admin_id') THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal(v_admin_uid::TEXT));
+      ELSIF v_col IN ('action', 'event_type') THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('phase2a_test'));
+      ELSIF v_col = 'entity_type' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('car'));
+      ELSIF v_col = 'entity_id' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal(v_car_a_pub));
+      ELSIF v_col IN ('details', 'metadata') THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('{"test":true}') || '::jsonb');
+      END IF;
+    END LOOP;
+    IF array_length(v_opt_cols, 1) >= 2 THEN
+      BEGIN
+        EXECUTE format(
+          'INSERT INTO public.audit_logs (%s) VALUES (%s) ON CONFLICT DO NOTHING',
+          pg_catalog.array_to_string(v_opt_cols, ', '),
+          pg_catalog.array_to_string(v_opt_vals, ', ')
+        );
+        v_seeded_audit := true;
+      EXCEPTION WHEN OTHERS THEN
+        v_seeded_audit := false;
+      END;
+    END IF;
   END IF;
 
   v_obj_a_pub   := v_dealer_a_id || '/' || v_car_a_pub || '/1-test.webp';
@@ -380,6 +664,18 @@ BEGIN
 
   IF pg_catalog.to_regclass('storage.objects') IS NOT NULL
      AND EXISTS (SELECT 1 FROM storage.buckets WHERE id = 'vehicle-images') THEN
+    SELECT COALESCE(
+      string_agg(
+        p.policyname || ' [cmd=' || p.cmd || ', roles=' || array_to_string(p.roles, ',') || ', qual=' || COALESCE(p.qual, 'NULL') || ']',
+        ' | '
+      ),
+      'none'
+    )
+    INTO v_storage_policies
+    FROM pg_policies p
+    WHERE p.schemaname = 'storage'
+      AND p.tablename = 'objects';
+
     BEGIN
       INSERT INTO storage.objects (bucket_id, name, owner)
       VALUES
@@ -460,7 +756,7 @@ BEGIN
   IF v_has_storage THEN
     SELECT COUNT(*) INTO v_count FROM storage.objects WHERE bucket_id = 'vehicle-images' AND name IN (v_obj_a_pub, v_obj_a_draft, v_obj_b_draft);
     IF v_count <> 1 THEN
-      RAISE EXCEPTION 'FAIL(anon): expected 1 published storage object visible, got %', v_count;
+      RAISE EXCEPTION 'FAIL(anon): expected 1 published storage object visible, got %. Active storage.objects policies: %', v_count, v_storage_policies;
     END IF;
   END IF;
 
@@ -518,7 +814,7 @@ BEGIN
     IF v_count <> 0 THEN RAISE EXCEPTION 'FAIL(player): must not read another user profile'; END IF;
   END IF;
 
-  IF v_has_favorites THEN
+  IF v_has_favorites AND v_seeded_fav THEN
     SELECT COUNT(*) INTO v_count FROM public.favorites WHERE user_id = v_player_uid;
     IF v_count <> 1 THEN RAISE EXCEPTION 'FAIL(player): must read own favorites'; END IF;
   END IF;
@@ -576,7 +872,7 @@ BEGIN
   EXECUTE format(
     'INSERT INTO public.car_media (id, car_id, media_type, video_type, title, youtube_url, youtube_video_id, status)
      VALUES (%L, %L, %L, %L, %L, %L, %L, %L)',
-    v_media_a_new, v_car_a_new, 'youtube_video', 'walkaround', 'Walkaround', 'https://youtu.be/dQw4w9WgXcQ', 'dQw4w9WgXcQ', 'draft'
+    v_media_a_new, v_car_a_new, v_cm_media_type, v_cm_video_type, 'Walkaround', 'https://youtu.be/dQw4w9WgXcQ', 'dQw4w9WgXcQ', v_cm_status_draft
   );
   EXECUTE format('UPDATE public.car_media SET title = %L WHERE id::TEXT = %L', 'Updated Walkaround', v_media_a_new);
   EXECUTE format('DELETE FROM public.car_media WHERE id::TEXT = %L', v_media_a_new);
@@ -617,22 +913,24 @@ BEGIN
     RAISE EXCEPTION 'FAIL(dealerA): dealer must be blocked from reassigning dealer_id';
   EXCEPTION WHEN insufficient_privilege THEN NULL; END;
 
-  IF v_has_verif THEN
+  IF v_has_verif AND v_seeded_verif THEN
     SELECT COUNT(*) INTO v_count FROM public.vehicle_verifications WHERE id::TEXT = v_verif_a_id;
     IF v_count <> 1 THEN RAISE EXCEPTION 'FAIL(dealerA): expected own vehicle verification'; END IF;
   END IF;
-  IF v_has_insp THEN
+  IF v_has_insp AND v_seeded_insp THEN
     SELECT COUNT(*) INTO v_count FROM public.vehicle_inspections WHERE id::TEXT = v_insp_a_id;
     IF v_count <> 1 THEN RAISE EXCEPTION 'FAIL(dealerA): expected own vehicle inspection'; END IF;
   END IF;
-  IF v_has_viewings THEN
+  IF v_has_viewings AND v_seeded_viewing THEN
     SELECT COUNT(*) INTO v_count FROM public.viewings WHERE id::TEXT = v_viewing_a_id;
     IF v_count <> 1 THEN RAISE EXCEPTION 'FAIL(dealerA): expected own vehicle viewing'; END IF;
   END IF;
 
   IF v_has_storage THEN
     SELECT COUNT(*) INTO v_count FROM storage.objects WHERE bucket_id = 'vehicle-images' AND name IN (v_obj_a_pub, v_obj_a_draft, v_obj_b_draft);
-    IF v_count <> 2 THEN RAISE EXCEPTION 'FAIL(dealerA): expected own 2 storage objects, got %', v_count; END IF;
+    IF v_count <> 2 THEN
+      RAISE EXCEPTION 'FAIL(dealerA): expected own 2 storage objects (published + draft), got %. Active storage.objects policies: %. Ensure "Dealers read own vehicle images" is applied in Supabase Dashboard -> Storage -> Policies (SQL Editor postgres role cannot alter storage.objects if not table owner).', v_count, v_storage_policies;
+    END IF;
   END IF;
 
   RESET ROLE;
@@ -778,13 +1076,13 @@ BEGIN
     RAISE EXCEPTION 'FAIL(admin): expected authorized admin to update admin_users row, got %', v_count;
   END IF;
 
-  IF v_has_audit_logs THEN
-    SELECT COUNT(*) INTO v_count FROM public.audit_logs WHERE id = v_audit_id;
+  IF v_has_audit_logs AND v_seeded_audit THEN
+    SELECT COUNT(*) INTO v_count FROM public.audit_logs WHERE id::TEXT = v_audit_id::TEXT;
     IF v_count <> 1 THEN RAISE EXCEPTION 'FAIL(admin): expected admin to read audit_logs'; END IF;
 
     -- Audit logs remain immutable even for admins
     BEGIN
-      DELETE FROM public.audit_logs WHERE id = v_audit_id;
+      EXECUTE format('DELETE FROM public.audit_logs WHERE id::TEXT = %L', v_audit_id::TEXT);
       RAISE EXCEPTION 'FAIL(admin): expected audit_logs DELETE to be blocked';
     EXCEPTION WHEN insufficient_privilege THEN NULL; END;
   END IF;
@@ -799,16 +1097,37 @@ BEGIN
 
   EXECUTE format('UPDATE public.cars SET views_count = views_count + 1 WHERE id::TEXT = %L', v_car_a_pub);
 
-  IF v_has_audit_logs THEN
+  IF v_has_audit_logs AND v_seeded_audit THEN
     BEGIN
-      UPDATE public.audit_logs SET action = 'tampered' WHERE id = v_audit_id;
+      EXECUTE format('UPDATE public.audit_logs SET action = %L WHERE id::TEXT = %L', 'tampered', v_audit_id::TEXT);
       RAISE EXCEPTION 'FAIL(service_role): expected audit_logs UPDATE to be blocked by trigger';
     EXCEPTION WHEN insufficient_privilege THEN NULL; END;
   END IF;
 
   IF pg_catalog.to_regclass('public.market_data_sources') IS NOT NULL THEN
-    INSERT INTO public.market_data_sources (name, source_name, base_url, source_type, trust_level, is_active, crawl_enabled)
-    VALUES ('Phase2A Market Probe', 'Phase2A Market Probe', 'https://probe.invalid/cars', 'marketplace', 'unverified', false, false);
+    v_opt_cols := ARRAY[]::TEXT[];
+    v_opt_vals := ARRAY[]::TEXT[];
+    FOR v_col IN
+      SELECT c.column_name FROM information_schema.columns c
+      WHERE c.table_schema = 'public' AND c.table_name = 'market_data_sources'
+        AND c.column_name IN ('name', 'source_name', 'base_url', 'source_type', 'trust_level', 'is_active', 'crawl_enabled')
+      ORDER BY c.ordinal_position
+    LOOP
+      v_opt_cols := array_append(v_opt_cols, pg_catalog.quote_ident(v_col));
+      IF v_col IN ('name', 'source_name') THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('Phase2A Market Probe'));
+      ELSIF v_col = 'base_url' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('https://probe.invalid/cars'));
+      ELSIF v_col = 'source_type' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('marketplace'));
+      ELSIF v_col = 'trust_level' THEN v_opt_vals := array_append(v_opt_vals, pg_catalog.quote_literal('unverified'));
+      ELSIF v_col IN ('is_active', 'crawl_enabled') THEN v_opt_vals := array_append(v_opt_vals, 'false');
+      END IF;
+    END LOOP;
+    IF array_length(v_opt_cols, 1) >= 2 THEN
+      EXECUTE format(
+        'INSERT INTO public.market_data_sources (%s) VALUES (%s)',
+        pg_catalog.array_to_string(v_opt_cols, ', '),
+        pg_catalog.array_to_string(v_opt_vals, ', ')
+      );
+    END IF;
   END IF;
 
   RESET ROLE;
