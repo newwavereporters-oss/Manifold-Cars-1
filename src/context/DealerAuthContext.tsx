@@ -75,12 +75,22 @@ export const DealerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, newSession) => {
       if (!mounted) return;
       setSession(newSession);
-      setUser(newSession?.user || null);
+      setUser((prev) => {
+        const nextUser = newSession?.user || null;
+        if (prev && nextUser && prev.id === nextUser.id && prev.email === nextUser.email) {
+          return prev;
+        }
+        return nextUser;
+      });
 
       if (event === 'SIGNED_OUT' || !newSession?.user) {
         setDealerAccount(null);
       } else if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
-        await fetchDealerAccount(newSession);
+        try {
+          await fetchDealerAccount(newSession);
+        } catch (err) {
+          console.warn('Dealer status background refresh warning:', err);
+        }
       }
     });
 

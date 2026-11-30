@@ -291,6 +291,38 @@ function testPhase2aMigrationPolicyReconciliationMediaStorageAndForceRls() {
     );
   }
 
+  // 7. Verify fresh-install baseline & companion migration fixes from 6-file review
+  assert.ok(
+    !schemaSql.includes('CREATE POLICY "Public and dealers query knowledge base" ON public.knowledge_base\n  FOR SELECT USING (true)'),
+    'supabase-schema.sql must NOT expose unapproved knowledge_base entries with USING (true)'
+  );
+  assert.ok(
+    schemaSql.includes("status TEXT NOT NULL DEFAULT 'approved'") &&
+      schemaSql.includes('CREATE POLICY "Public and dealers query knowledge base" ON public.knowledge_base\n  FOR SELECT TO anon, authenticated USING (status = \'approved\')'),
+    'supabase-schema.sql must enforce status = approved on knowledge_base'
+  );
+  assert.ok(
+    schemaSql.includes('crawl_enabled BOOLEAN DEFAULT false'),
+    'supabase-schema.sql market_data_sources.crawl_enabled must default to false'
+  );
+  assert.ok(
+    schemaSql.includes('REVOKE ALL ON FUNCTION public.current_dealer_id() FROM PUBLIC, anon') &&
+      schemaSql.includes('REVOKE ALL ON FUNCTION public.is_approved_dealer() FROM PUBLIC, anon'),
+    'supabase-schema.sql must lock down dealer helper functions from PUBLIC and anon'
+  );
+  const marketSql = readProjectFile('src/db/market-intelligence-migration.sql');
+  assert.ok(
+    !marketSql.includes('GRANT SELECT ON public.market_data_submissions TO anon') &&
+      !marketSql.includes('GRANT SELECT ON public.market_crawl_jobs TO anon') &&
+      !marketSql.includes('GRANT SELECT ON public.market_observation_revisions TO anon'),
+    'market-intelligence-migration.sql must not grant anon SELECT on admin-only tables'
+  );
+  const gameSql = readProjectFile('src/db/game-world-social-migration.sql');
+  assert.ok(
+    !gameSql.includes("adm.role = 'admin'::admin_role"),
+    'game-world-social-migration.sql must use TEXT allowlist instead of hardcoded ::admin_role cast'
+  );
+
   console.log('✓ Phase 2A SQL policy reconciliation, dealer CRUD, storage RLS, FORCE RLS & Pg test suite checks passed');
 }
 

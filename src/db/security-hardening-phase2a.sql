@@ -787,6 +787,62 @@ BEGIN
       USING (public.is_active_admin())
       WITH CHECK (public.is_active_admin());
   END IF;
+
+  -- Reconcile sales, commissions, commission_rules, and market intelligence / knowledge_base
+  IF pg_catalog.to_regclass('public.sales') IS NOT NULL THEN
+    ALTER TABLE public.sales ENABLE ROW LEVEL SECURITY;
+    REVOKE ALL ON public.sales FROM PUBLIC, anon;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.sales TO authenticated;
+    DROP POLICY IF EXISTS "Admins full access sales" ON public.sales;
+    CREATE POLICY "Admins full access sales" ON public.sales
+      FOR ALL TO authenticated
+      USING (public.is_active_admin())
+      WITH CHECK (public.is_active_admin());
+  END IF;
+
+  IF pg_catalog.to_regclass('public.commissions') IS NOT NULL THEN
+    ALTER TABLE public.commissions ENABLE ROW LEVEL SECURITY;
+    REVOKE ALL ON public.commissions FROM PUBLIC, anon;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.commissions TO authenticated;
+    DROP POLICY IF EXISTS "Admins full access commissions" ON public.commissions;
+    CREATE POLICY "Admins full access commissions" ON public.commissions
+      FOR ALL TO authenticated
+      USING (public.is_active_admin())
+      WITH CHECK (public.is_active_admin());
+  END IF;
+
+  IF pg_catalog.to_regclass('public.commission_rules') IS NOT NULL THEN
+    ALTER TABLE public.commission_rules ENABLE ROW LEVEL SECURITY;
+    REVOKE ALL ON public.commission_rules FROM PUBLIC, anon;
+    GRANT SELECT ON public.commission_rules TO anon, authenticated;
+    GRANT INSERT, UPDATE, DELETE ON public.commission_rules TO authenticated;
+    DROP POLICY IF EXISTS "Admins manage commission rules" ON public.commission_rules;
+    CREATE POLICY "Admins manage commission rules" ON public.commission_rules
+      FOR ALL TO authenticated
+      USING (public.is_active_admin())
+      WITH CHECK (public.is_active_admin());
+    DROP POLICY IF EXISTS "Public read active commission rules" ON public.commission_rules;
+    CREATE POLICY "Public read active commission rules" ON public.commission_rules
+      FOR SELECT TO anon, authenticated
+      USING (is_active = true);
+  END IF;
+
+  IF pg_catalog.to_regclass('public.knowledge_base') IS NOT NULL THEN
+    ALTER TABLE public.knowledge_base ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'approved';
+    ALTER TABLE public.knowledge_base ENABLE ROW LEVEL SECURITY;
+    REVOKE ALL ON public.knowledge_base FROM PUBLIC, anon;
+    GRANT SELECT ON public.knowledge_base TO anon, authenticated;
+    GRANT INSERT, UPDATE, DELETE ON public.knowledge_base TO authenticated;
+    DROP POLICY IF EXISTS "Admins manage knowledge base" ON public.knowledge_base;
+    CREATE POLICY "Admins manage knowledge base" ON public.knowledge_base
+      FOR ALL TO authenticated
+      USING (public.is_active_admin())
+      WITH CHECK (public.is_active_admin());
+    DROP POLICY IF EXISTS "Public and dealers query knowledge base" ON public.knowledge_base;
+    CREATE POLICY "Public and dealers query knowledge base" ON public.knowledge_base
+      FOR SELECT TO anon, authenticated
+      USING (status = 'approved');
+  END IF;
 END $$;
 
 -- ------------------------------------------------------------------------------

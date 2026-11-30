@@ -108,7 +108,10 @@ WHERE source_name IS NULL AND name IS NOT NULL;
 
 -- Automatically keep name and source_name in sync on all future inserts and updates
 CREATE OR REPLACE FUNCTION public.sync_market_data_source_names()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
 BEGIN
   IF NEW.name IS NULL AND NEW.source_name IS NOT NULL THEN
     NEW.name := NEW.source_name;
@@ -117,7 +120,7 @@ BEGIN
   END IF;
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql;
+$$;
 
 DROP TRIGGER IF EXISTS trg_sync_market_data_source_names ON public.market_data_sources;
 CREATE TRIGGER trg_sync_market_data_source_names
@@ -485,28 +488,25 @@ CREATE POLICY "Public and dealers query knowledge base" ON public.knowledge_base
 -- 11. LEAST-PRIVILEGE TABLE GRANTS
 -- Replace blanket GRANT ALL with specific granular permissions governed by RLS.
 -- ==============================================================================
-REVOKE ALL ON public.market_data_sources FROM anon, authenticated;
-REVOKE ALL ON public.market_data_submissions FROM anon, authenticated;
-REVOKE ALL ON public.market_crawl_jobs FROM anon, authenticated;
-REVOKE ALL ON public.market_price_observations FROM anon, authenticated;
-REVOKE ALL ON public.market_observation_revisions FROM anon, authenticated;
-REVOKE ALL ON public.knowledge_base FROM anon, authenticated;
+REVOKE ALL ON public.market_data_sources FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON public.market_data_submissions FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON public.market_crawl_jobs FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON public.market_price_observations FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON public.market_observation_revisions FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON public.knowledge_base FROM PUBLIC, anon, authenticated;
 
--- SELECT is granted to API roles; actual row access is strictly governed by RLS policies
+-- SELECT granted to anon strictly for public-facing catalog/approved tables; admin-only tables require authenticated
 GRANT SELECT ON public.market_data_sources TO anon, authenticated;
-GRANT SELECT ON public.market_data_submissions TO anon, authenticated;
-GRANT SELECT ON public.market_crawl_jobs TO anon, authenticated;
 GRANT SELECT ON public.market_price_observations TO anon, authenticated;
-GRANT SELECT ON public.market_observation_revisions TO anon, authenticated;
 GRANT SELECT ON public.knowledge_base TO anon, authenticated;
 
--- Authenticated roles have DML privileges, strictly bounded by is_active_admin() RLS policies
-GRANT INSERT, UPDATE, DELETE ON public.market_data_sources TO authenticated;
-GRANT INSERT, UPDATE, DELETE ON public.market_data_submissions TO authenticated;
-GRANT INSERT, UPDATE, DELETE ON public.market_crawl_jobs TO authenticated;
-GRANT INSERT, UPDATE, DELETE ON public.market_price_observations TO authenticated;
-GRANT INSERT, UPDATE, DELETE ON public.market_observation_revisions TO authenticated;
-GRANT INSERT, UPDATE, DELETE ON public.knowledge_base TO authenticated;
+-- Authenticated roles have DML privileges, strictly bounded by RLS policies
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.market_data_sources TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.market_data_submissions TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.market_crawl_jobs TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.market_price_observations TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.market_observation_revisions TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.knowledge_base TO authenticated;
 
 -- Service role retains full administrative access
 GRANT ALL ON public.market_data_sources TO service_role;

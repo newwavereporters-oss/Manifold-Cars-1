@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS public.dealers (
   phone TEXT, -- NEVER exposed to public visitors
   email TEXT, -- NEVER exposed to public visitors
   is_verified BOOLEAN DEFAULT true,
-  dealer_status TEXT NOT NULL DEFAULT 'pending' CHECK (dealer_status IN ('pending', 'approved', 'disapproved')),
+  dealer_status TEXT NOT NULL DEFAULT 'pending' CHECK (dealer_status IN ('pending', 'approved', 'disapproved', 'suspended')),
   joined_year INTEGER DEFAULT 2024,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -425,6 +425,90 @@ GRANT EXECUTE ON FUNCTION public.is_active_admin() TO authenticated, service_rol
 REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated, service_role;
 
+-- Helper functions to obtain current authenticated dealer ID and approval status
+CREATE OR REPLACE FUNCTION public.current_dealer_id()
+RETURNS TEXT
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  IF pg_catalog.to_regclass('public.dealer_accounts') IS NULL THEN
+    RETURN NULL;
+  END IF;
+  RETURN (
+    SELECT dealer_id::TEXT FROM public.dealer_accounts
+    WHERE user_id = auth.uid()
+      AND account_status != 'suspended'
+    LIMIT 1
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_active_dealer()
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  IF pg_catalog.to_regclass('public.dealer_accounts') IS NULL THEN
+    RETURN false;
+  END IF;
+  RETURN EXISTS (
+    SELECT 1 FROM public.dealer_accounts
+    WHERE user_id = auth.uid()
+      AND account_status != 'suspended'
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_approved_dealer()
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  IF pg_catalog.to_regclass('public.dealer_accounts') IS NULL THEN
+    RETURN false;
+  END IF;
+  RETURN EXISTS (
+    SELECT 1
+    FROM public.dealer_accounts da
+    LEFT JOIN public.dealers d ON d.id::TEXT = da.dealer_id::TEXT
+    WHERE da.user_id = auth.uid()
+      AND da.account_status = 'active'
+      AND COALESCE((pg_catalog.to_jsonb(d)->>'is_verified')::BOOLEAN, true) = true
+      AND COALESCE(NULLIF(pg_catalog.to_jsonb(d)->>'dealer_status', ''), 'approved') = 'approved'
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.current_dealer_id() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.current_dealer_id() TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.is_active_dealer() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_active_dealer() TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.is_approved_dealer() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_approved_dealer() TO authenticated, service_role;
+
+REVOKE ALL ON public.cars FROM PUBLIC, anon;
+GRANT SELECT ON public.cars TO anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.cars TO authenticated;
+
+REVOKE ALL ON public.car_media FROM PUBLIC, anon;
+GRANT SELECT ON public.car_media TO anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.car_media TO authenticated;
+
+REVOKE ALL ON public.car_images FROM PUBLIC, anon;
+GRANT SELECT ON public.car_images TO anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.car_images TO authenticated;
+
 -- Public can read published vehicles and published media only
 CREATE POLICY "Public read published cars" ON public.cars
   FOR SELECT TO anon, authenticated
@@ -448,6 +532,7 @@ CREATE POLICY "Dealers insert own cars" ON public.cars
     public.is_approved_dealer() AND
     public.current_dealer_id() IS NOT NULL AND
     dealer_id::TEXT = public.current_dealer_id()::TEXT AND
+    pg_catalog.upper(COALESCE(status::TEXT, 'DRAFT')) IN ('DRAFT', 'PENDING_REVIEW', 'PUBLISHED') AND
     COALESCE(is_verified, false) = false AND
     COALESCE(is_featured, false) = false
   );
@@ -619,32 +704,50 @@ REVOKE ALL ON public.public_dealers FROM PUBLIC;
 GRANT SELECT ON public.public_dealers TO anon, authenticated, service_role;
 
 -- Inquiries: Public can submit; Admins & owning Dealers can read & update
+REVOKE ALL ON public.buyer_inquiries FROM PUBLIC, anon;
+GRANT INSERT ON public.buyer_inquiries TO anon, authenticated;
+GRANT SELECT, UPDATE, DELETE ON public.buyer_inquiries TO authenticated;
 CREATE POLICY "Public insert inquiries" ON public.buyer_inquiries FOR INSERT TO anon, authenticated WITH CHECK (true);
 CREATE POLICY "Admins full access inquiries" ON public.buyer_inquiries FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
 
 -- Car Hunt Requests: Public can submit; Admins can read & manage
+REVOKE ALL ON public.car_hunt_requests FROM PUBLIC, anon;
+GRANT INSERT ON public.car_hunt_requests TO anon, authenticated;
+GRANT SELECT, UPDATE, DELETE ON public.car_hunt_requests TO authenticated;
 CREATE POLICY "Public can submit car hunt requests" ON public.car_hunt_requests FOR INSERT TO anon, authenticated WITH CHECK (true);
 CREATE POLICY "Admins full access car hunt requests" ON public.car_hunt_requests FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
 
 -- Sales & Commissions: Admin only
-CREATE POLICY "Admins full access sales" ON public.sales FOR ALL USING (public.is_active_admin());
-CREATE POLICY "Admins full access commissions" ON public.commissions FOR ALL USING (public.is_active_admin());
+REVOKE ALL ON public.sales FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.sales TO authenticated;
+CREATE POLICY "Admins full access sales" ON public.sales FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+
+REVOKE ALL ON public.commissions FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.commissions TO authenticated;
+CREATE POLICY "Admins full access commissions" ON public.commissions FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
 
 -- Commission Rules & Agreements RLS (Phase 4: Admin Commission Control)
 ALTER TABLE public.commission_rules ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.commission_agreements ENABLE ROW LEVEL SECURITY;
 
+REVOKE ALL ON public.commission_rules FROM PUBLIC, anon;
+GRANT SELECT ON public.commission_rules TO anon, authenticated;
+GRANT INSERT, UPDATE, DELETE ON public.commission_rules TO authenticated;
+
 CREATE POLICY "Admins manage commission rules" ON public.commission_rules
-  FOR ALL USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+  FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
 
 CREATE POLICY "Public read active commission rules" ON public.commission_rules
-  FOR SELECT USING (is_active = true);
+  FOR SELECT TO anon, authenticated USING (is_active = true);
+
+REVOKE ALL ON public.commission_agreements FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.commission_agreements TO authenticated;
 
 CREATE POLICY "Admins manage commission agreements" ON public.commission_agreements
-  FOR ALL USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+  FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
 
 CREATE POLICY "Dealers read own agreement" ON public.commission_agreements
-  FOR SELECT TO authenticated USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id());
+  FOR SELECT TO authenticated USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()::TEXT);
 
 -- Seed Initial Commission Rules (Section 5 Tiers)
 INSERT INTO public.commission_rules (id, name, min_price, max_price, commission_percentage, fixed_fee, currency, is_active)
@@ -659,6 +762,8 @@ ON CONFLICT (id) DO NOTHING;
 -- Admin Users table: ENABLE (not FORCE) RLS so SECURITY DEFINER is_active_admin() works across all owner configs;
 -- authenticated users can read their own authorization row by UUID only; active admins can manage
 ALTER TABLE public.admin_users ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.admin_users FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.admin_users TO authenticated;
 CREATE POLICY "Self read admin authorization" ON public.admin_users
   FOR SELECT TO authenticated
   USING (user_id = auth.uid());
@@ -671,53 +776,15 @@ CREATE POLICY "Admins manage admin users" ON public.admin_users
 -- PHASE 3: DEALER OPERATIONS RLS POLICIES & FUNCTIONS
 -- ==============================================================================
 
--- Helper function to obtain current authenticated dealer ID from dealer_accounts
-CREATE OR REPLACE FUNCTION public.current_dealer_id()
-RETURNS TEXT AS $$
-BEGIN
-  RETURN (
-    SELECT dealer_id::TEXT FROM public.dealer_accounts
-    WHERE user_id = auth.uid()
-      AND account_status != 'suspended'
-    LIMIT 1
-  );
-END;
-$$ LANGUAGE plpgsql SECURITY DEFINER STABLE;
-
-CREATE OR REPLACE FUNCTION public.is_active_dealer()
-RETURNS BOOLEAN AS $$
-BEGIN
-  RETURN EXISTS (
-    SELECT 1 FROM public.dealer_accounts
-    WHERE user_id = auth.uid()
-      AND account_status != 'suspended'
-  );
-END;
-$$ LANGUAGE plpgsql SECURITY DEFINER STABLE;
-
-CREATE OR REPLACE FUNCTION public.is_approved_dealer()
-RETURNS BOOLEAN AS $$
-BEGIN
-  RETURN EXISTS (
-    SELECT 1
-    FROM public.dealer_accounts da
-    LEFT JOIN public.dealers d ON d.id::TEXT = da.dealer_id::TEXT
-    WHERE da.user_id = auth.uid()
-      AND da.account_status = 'active'
-      AND COALESCE((to_jsonb(d)->>'is_verified')::BOOLEAN, true) = true
-      AND COALESCE(NULLIF(to_jsonb(d)->>'dealer_status', ''), 'approved') = 'approved'
-  );
-END;
-$$ LANGUAGE plpgsql SECURITY DEFINER STABLE;
-
 -- Dealer Inquiries: Dealer can read inquiries only for vehicles they own
 CREATE POLICY "Dealers view inquiries for own cars" ON public.buyer_inquiries
   FOR SELECT TO authenticated
   USING (
     public.current_dealer_id() IS NOT NULL AND
-    car_id IN (
-      SELECT id FROM public.cars
-      WHERE dealer_id::TEXT = public.current_dealer_id()
+    EXISTS (
+      SELECT 1 FROM public.cars c
+      WHERE c.id::TEXT = buyer_inquiries.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
     )
   );
 
@@ -726,24 +793,22 @@ CREATE POLICY "Dealers update status on own inquiries" ON public.buyer_inquiries
   FOR UPDATE TO authenticated
   USING (
     public.current_dealer_id() IS NOT NULL AND
-    car_id IN (
-      SELECT id FROM public.cars
-      WHERE dealer_id::TEXT = public.current_dealer_id()
+    EXISTS (
+      SELECT 1 FROM public.cars c
+      WHERE c.id::TEXT = buyer_inquiries.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
     )
   )
   WITH CHECK (
     public.current_dealer_id() IS NOT NULL AND
-    car_id IN (
-      SELECT id FROM public.cars
-      WHERE dealer_id::TEXT = public.current_dealer_id()
+    EXISTS (
+      SELECT 1 FROM public.cars c
+      WHERE c.id::TEXT = buyer_inquiries.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
     )
   );
 
--- Business Profiles, Addresses, Accounts, Notifications, Profiles, Verifications,
--- Inspections, Viewings, Favorites, Saved Searches, Audit Logs RLS
-ALTER TABLE public.dealer_business_profiles ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.dealer_addresses ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.dealer_accounts ENABLE ROW LEVEL SECURITY;
+-- Profiles, Verifications, Inspections, Viewings, Favorites, Saved Searches, Audit Logs, Notifications RLS
 ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.profiles FORCE ROW LEVEL SECURITY;
@@ -796,6 +861,25 @@ REVOKE ALL ON public.audit_logs FROM PUBLIC, anon, authenticated;
 GRANT SELECT ON public.audit_logs TO authenticated;
 GRANT ALL ON public.audit_logs TO service_role;
 CREATE POLICY "Admins read audit logs" ON public.audit_logs FOR SELECT TO authenticated USING (public.is_active_admin());
+
+CREATE OR REPLACE FUNCTION public.prevent_audit_logs_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+BEGIN
+  RAISE EXCEPTION 'audit_logs records are immutable and cannot be modified or deleted'
+    USING ERRCODE = '42501';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.prevent_audit_logs_mutation() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_prevent_audit_logs_mutation ON public.audit_logs;
+CREATE TRIGGER trg_prevent_audit_logs_mutation
+  BEFORE UPDATE OR DELETE ON public.audit_logs
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_audit_logs_mutation();
 
 CREATE OR REPLACE FUNCTION public.enforce_cars_column_governance()
 RETURNS TRIGGER
@@ -858,49 +942,82 @@ BEGIN
 END;
 $$;
 
+REVOKE ALL ON FUNCTION public.enforce_cars_column_governance() FROM PUBLIC, anon, authenticated;
+
 DROP TRIGGER IF EXISTS trg_enforce_cars_column_governance ON public.cars;
 CREATE TRIGGER trg_enforce_cars_column_governance
   BEFORE INSERT OR UPDATE ON public.cars
   FOR EACH ROW
   EXECUTE FUNCTION public.enforce_cars_column_governance();
 
-CREATE POLICY "Dealers manage own business profile" ON public.dealer_business_profiles
-  FOR ALL TO authenticated
-  USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id())
-  WITH CHECK (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id());
+DO $$
+BEGIN
+  IF pg_catalog.to_regclass('public.dealer_business_profiles') IS NOT NULL THEN
+    ALTER TABLE public.dealer_business_profiles ENABLE ROW LEVEL SECURITY;
+    REVOKE ALL ON public.dealer_business_profiles FROM PUBLIC, anon;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.dealer_business_profiles TO authenticated;
+    DROP POLICY IF EXISTS "Admins manage dealer business profiles" ON public.dealer_business_profiles;
+    CREATE POLICY "Admins manage dealer business profiles" ON public.dealer_business_profiles
+      FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+    DROP POLICY IF EXISTS "Dealers manage own business profile" ON public.dealer_business_profiles;
+    CREATE POLICY "Dealers manage own business profile" ON public.dealer_business_profiles
+      FOR ALL TO authenticated
+      USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()::TEXT)
+      WITH CHECK (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()::TEXT);
+    CREATE INDEX IF NOT EXISTS idx_dealer_business_profiles_dealer_id ON public.dealer_business_profiles(dealer_id);
+  END IF;
 
-CREATE POLICY "Dealers manage own address" ON public.dealer_addresses
-  FOR ALL TO authenticated
-  USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id())
-  WITH CHECK (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id());
+  IF pg_catalog.to_regclass('public.dealer_addresses') IS NOT NULL THEN
+    ALTER TABLE public.dealer_addresses ENABLE ROW LEVEL SECURITY;
+    REVOKE ALL ON public.dealer_addresses FROM PUBLIC, anon;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.dealer_addresses TO authenticated;
+    DROP POLICY IF EXISTS "Admins manage dealer addresses" ON public.dealer_addresses;
+    CREATE POLICY "Admins manage dealer addresses" ON public.dealer_addresses
+      FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+    DROP POLICY IF EXISTS "Dealers manage own address" ON public.dealer_addresses;
+    CREATE POLICY "Dealers manage own address" ON public.dealer_addresses
+      FOR ALL TO authenticated
+      USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()::TEXT)
+      WITH CHECK (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()::TEXT);
+    CREATE INDEX IF NOT EXISTS idx_dealer_addresses_dealer_id ON public.dealer_addresses(dealer_id);
+  END IF;
 
-CREATE POLICY "Admins manage dealer accounts" ON public.dealer_accounts
-  FOR ALL TO authenticated
-  USING (public.is_active_admin())
-  WITH CHECK (public.is_active_admin());
-
-CREATE POLICY "Dealers view own account" ON public.dealer_accounts
-  FOR SELECT TO authenticated
-  USING (user_id = auth.uid() OR (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()) OR public.is_active_admin());
+  IF pg_catalog.to_regclass('public.dealer_accounts') IS NOT NULL THEN
+    ALTER TABLE public.dealer_accounts ENABLE ROW LEVEL SECURITY;
+    REVOKE ALL ON public.dealer_accounts FROM PUBLIC, anon;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.dealer_accounts TO authenticated;
+    DROP POLICY IF EXISTS "Admins manage dealer accounts" ON public.dealer_accounts;
+    CREATE POLICY "Admins manage dealer accounts" ON public.dealer_accounts
+      FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+    DROP POLICY IF EXISTS "Dealers view own account" ON public.dealer_accounts;
+    CREATE POLICY "Dealers view own account" ON public.dealer_accounts
+      FOR SELECT TO authenticated
+      USING (user_id = auth.uid() OR (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()::TEXT) OR public.is_active_admin());
+    CREATE INDEX IF NOT EXISTS idx_dealer_accounts_user_id ON public.dealer_accounts(user_id);
+  END IF;
+END $$;
 
 CREATE POLICY "Dealers view own cars" ON public.cars
   FOR SELECT TO authenticated
-  USING ((public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()) OR public.is_active_admin());
+  USING ((public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()::TEXT) OR public.is_active_admin());
 
 CREATE POLICY "Dealers update own cars" ON public.cars
   FOR UPDATE TO authenticated
-  USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id())
+  USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()::TEXT)
   WITH CHECK (
     public.current_dealer_id() IS NOT NULL AND
-    dealer_id::TEXT = public.current_dealer_id() AND
-    (public.is_approved_dealer() OR status IN ('DRAFT', 'ARCHIVED', 'SOLD'))
+    dealer_id::TEXT = public.current_dealer_id()::TEXT AND
+    pg_catalog.upper(COALESCE(status::TEXT, 'DRAFT')) IN ('DRAFT', 'PENDING_REVIEW', 'PUBLISHED', 'SOLD', 'ARCHIVED') AND
+    (public.is_approved_dealer() OR pg_catalog.upper(COALESCE(status::TEXT, '')) IN ('DRAFT', 'ARCHIVED', 'SOLD'))
   );
 
 CREATE POLICY "Dealers delete own cars" ON public.cars
   FOR DELETE TO authenticated
-  USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id());
+  USING (public.current_dealer_id() IS NOT NULL AND dealer_id::TEXT = public.current_dealer_id()::TEXT);
 
 -- Notifications: Strict isolation by user_id = auth.uid()
+REVOKE ALL ON public.notifications FROM PUBLIC, anon;
+GRANT SELECT, UPDATE ON public.notifications TO authenticated;
 CREATE POLICY "Users read own notifications" ON public.notifications
   FOR SELECT TO authenticated
   USING (user_id = auth.uid());
@@ -917,9 +1034,6 @@ CREATE INDEX IF NOT EXISTS idx_cars_brand_id ON public.cars(brand_id);
 CREATE INDEX IF NOT EXISTS idx_cars_dealer_id ON public.cars(dealer_id);
 CREATE INDEX IF NOT EXISTS idx_buyer_inquiries_car_id ON public.buyer_inquiries(car_id);
 CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON public.notifications(user_id);
-CREATE INDEX IF NOT EXISTS idx_dealer_addresses_dealer_id ON public.dealer_addresses(dealer_id);
-CREATE INDEX IF NOT EXISTS idx_dealer_business_profiles_dealer_id ON public.dealer_business_profiles(dealer_id);
-CREATE INDEX IF NOT EXISTS idx_dealer_accounts_user_id ON public.dealer_accounts(user_id);
 CREATE INDEX IF NOT EXISTS idx_car_media_car_id ON public.car_media(car_id);
 CREATE INDEX IF NOT EXISTS idx_car_images_car_id ON public.car_images(car_id);
 CREATE INDEX IF NOT EXISTS idx_admin_users_email ON public.admin_users(email);
@@ -937,7 +1051,7 @@ CREATE TABLE IF NOT EXISTS public.market_data_sources (
   source_type TEXT NOT NULL DEFAULT 'marketplace',
   trust_level TEXT NOT NULL DEFAULT 'unverified',
   is_active BOOLEAN DEFAULT true,
-  crawl_enabled BOOLEAN DEFAULT true,
+  crawl_enabled BOOLEAN DEFAULT false,
   crawl_frequency TEXT DEFAULT 'weekly',
   last_successful_fetch TIMESTAMPTZ,
   last_error TEXT,
@@ -1030,6 +1144,7 @@ CREATE TABLE IF NOT EXISTS public.knowledge_base (
   title TEXT NOT NULL,
   content TEXT NOT NULL,
   category TEXT DEFAULT 'market_intelligence',
+  status TEXT NOT NULL DEFAULT 'approved',
   metadata JSONB DEFAULT '{}'::jsonb,
   source_url TEXT,
   fts TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', title || ' ' || content)) STORED,
@@ -1045,21 +1160,41 @@ ALTER TABLE public.market_price_observations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.market_observation_revisions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.knowledge_base ENABLE ROW LEVEL SECURITY;
 
+REVOKE ALL ON public.market_data_sources FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON public.market_data_submissions FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON public.market_crawl_jobs FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON public.market_price_observations FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON public.market_observation_revisions FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON public.knowledge_base FROM PUBLIC, anon, authenticated;
+
+GRANT SELECT ON public.market_data_sources TO anon, authenticated;
+GRANT SELECT ON public.market_price_observations TO anon, authenticated;
+GRANT SELECT ON public.knowledge_base TO anon, authenticated;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.market_data_sources TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.market_data_submissions TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.market_crawl_jobs TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.market_price_observations TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.market_observation_revisions TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.knowledge_base TO authenticated;
+
 CREATE POLICY "Admins manage market sources" ON public.market_data_sources
-  FOR ALL USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+  FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+CREATE POLICY "Public read active sources" ON public.market_data_sources
+  FOR SELECT TO anon, authenticated USING (is_active = true);
 CREATE POLICY "Admins manage market submissions" ON public.market_data_submissions
-  FOR ALL USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+  FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
 CREATE POLICY "Admins manage market crawl jobs" ON public.market_crawl_jobs
-  FOR ALL USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+  FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
 CREATE POLICY "Admins manage market observations" ON public.market_price_observations
-  FOR ALL USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+  FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
 CREATE POLICY "Admins manage observation revisions" ON public.market_observation_revisions
-  FOR ALL USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+  FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
 CREATE POLICY "Admins manage knowledge base" ON public.knowledge_base
-  FOR ALL USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
+  FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin());
 
 CREATE POLICY "Dealers view approved observations" ON public.market_price_observations
-  FOR SELECT USING (status = 'approved');
+  FOR SELECT TO anon, authenticated USING (status = 'approved');
 CREATE POLICY "Public and dealers query knowledge base" ON public.knowledge_base
-  FOR SELECT USING (true);
+  FOR SELECT TO anon, authenticated USING (status = 'approved');
 

@@ -2144,8 +2144,8 @@ BEGIN
   FROM public.admin_users adm
   LEFT JOIN auth.users au ON au.id = adm.user_id
   WHERE adm.user_id = v_admin_uid
-    AND adm.role = 'admin'::admin_role
-    AND adm.status = 'active'::user_status
+    AND pg_catalog.lower(adm.role::TEXT) IN ('admin', 'super_admin', 'superadmin', 'administrator')
+    AND pg_catalog.lower(adm.status::TEXT) = 'active'
   LIMIT 1;
 
   IF p_action = 'suspend_account' THEN

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { DealerLayout } from '../../components/dealer/DealerLayout';
 import { useDealerAuth } from '../../context/DealerAuthContext';
 import {
@@ -6,12 +6,25 @@ import {
   DealerCarFormInput,
   DealerCarRecord,
 } from '../../services/dealerVehicleService';
+import {
+  CAR_LISTING_TOTAL_STEPS,
+  CarListingDraftPayload,
+  DraftAutosaveState,
+  cleanupCarListingDraftAfterPublish,
+  createCarListingAutosaveController,
+  getOrCreateStableDraftId,
+  loadAndReconcileListingDraft,
+} from '../../services/carListingDraftService';
+import {
+  DraftAutosaveStatusBadge,
+  DraftAutosaveStatusBar,
+} from '../../components/dealer/DraftAutosaveStatusBar';
 import { brandService } from '../../services/brandService';
 import { modelService } from '../../services/modelService';
 import { categoryService } from '../../services/categoryService';
 import { carService } from '../../services/carService';
-import { extractYouTubeVideoId, getYouTubeThumbnailUrl } from '../../utils/youtube';
-import { buildVehicleModelTitle, normalizeVehicleCondition } from '../../utils/carMedia';
+import { extractYouTubeVideoId } from '../../utils/youtube';
+import { buildVehicleModelTitle, generateUuid, normalizeVehicleCondition } from '../../utils/carMedia';
 import { DealerVideoMarketingNotice } from '../../components/dealer/DealerVideoMarketingNotice';
 import { DealerPhotoGallery } from '../../components/dealer/DealerPhotoGallery';
 import {
@@ -25,10 +38,7 @@ import {
   Send,
   Loader2,
   AlertCircle,
-  CheckCircle2,
   ArrowLeft,
-  X,
-  Info,
   ShieldAlert,
   TrendingUp,
   Lock,
@@ -45,7 +55,7 @@ interface DealerEditCarPageProps {
 }
 
 export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, navigate }) => {
-  const { dealerAccount } = useDealerAuth();
+  const { user, dealerAccount } = useDealerAuth();
   const resolvedApproval = resolveDealerApprovalState(
     dealerAccount?.accountStatus,
     dealerAccount?.isVerified,
@@ -111,11 +121,127 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
   const [image1Url, setImage1Url] = useState('');
   const [image2Url, setImage2Url] = useState('');
 
-  // Submission State
+  // Submission & Autosave State
+  const [currentStep, setCurrentStep] = useState<number>(1);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [priceCalc, setPriceCalc] = useState<CommissionCalculationResult | null>(null);
+  const [restoredNotice, setRestoredNotice] = useState<string | null>(null);
+  const [autosaveState, setAutosaveState] = useState<DraftAutosaveState>({
+    status: 'idle',
+    lastSavedAt: null,
+    errorMessage: null,
+    isOfflinePending: false,
+    pendingRetryCount: 0,
+  });
+
   const submitLockRef = useRef(false);
+  const draftIdRef = useRef<string>(
+    user?.id ? getOrCreateStableDraftId({ userId: user.id, sourceCarId: carId }) : generateUuid()
+  );
+  const hasHydratedDraftRef = useRef(false);
+  const skipNextAutoScheduleRef = useRef(true);
+  const isPublishingRef = useRef(false);
+  const sectionRefs = useRef<Record<number, HTMLDivElement | null>>({});
+  const autosaveControllerRef = useRef(
+    createCarListingAutosaveController({
+      debounceMs: 800,
+      onStateChange: (next) => setAutosaveState(next),
+    })
+  );
+
+  const buildDraftPayload = useCallback(
+    (): CarListingDraftPayload => ({
+      brandId,
+      make,
+      model,
+      trim,
+      year,
+      typeId,
+      bodyType,
+      condition,
+      mileage,
+      fuelType,
+      transmission,
+      driveType,
+      engine,
+      horsepower,
+      exteriorColor,
+      interiorColor,
+      seats,
+      doors,
+      price,
+      previousPrice,
+      location,
+      state,
+      description,
+      youtubeUrl,
+      youtubeTitle,
+      image1Url,
+      image2Url,
+    }),
+    [
+      brandId,
+      make,
+      model,
+      trim,
+      year,
+      typeId,
+      bodyType,
+      condition,
+      mileage,
+      fuelType,
+      transmission,
+      driveType,
+      engine,
+      horsepower,
+      exteriorColor,
+      interiorColor,
+      seats,
+      doors,
+      price,
+      previousPrice,
+      location,
+      state,
+      description,
+      youtubeUrl,
+      youtubeTitle,
+      image1Url,
+      image2Url,
+    ]
+  );
+
+  const latestSnapshotRef = useRef({
+    userId: user?.id || '',
+    dealerId: dealerAccount?.dealerId || null,
+    currentStep,
+    payload: buildDraftPayload(),
+  });
+
+  latestSnapshotRef.current = {
+    userId: user?.id || '',
+    dealerId: dealerAccount?.dealerId || null,
+    currentStep,
+    payload: buildDraftPayload(),
+  };
+
+  useEffect(() => {
+    const controller = autosaveControllerRef.current;
+    return () => {
+      const snap = latestSnapshotRef.current;
+      if (hasHydratedDraftRef.current && !isPublishingRef.current && snap.userId) {
+        void controller.flushNow({
+          draftId: draftIdRef.current,
+          userId: snap.userId,
+          dealerId: snap.dealerId,
+          sourceCarId: carId,
+          currentStep: snap.currentStep,
+          payload: snap.payload,
+        });
+      }
+      controller.dispose();
+    };
+  }, [carId]);
 
   useEffect(() => {
     let mounted = true;
@@ -226,42 +352,98 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
         }
 
         setOriginalCar(car);
+        hasHydratedDraftRef.current = false;
+        skipNextAutoScheduleRef.current = true;
 
-        // Prepopulate form fields
-        setBrandId(car.brand_id || '');
-        setMake(car.make);
-        setModel(car.model);
-        setTrim(car.trim || '');
-        setYear(car.year);
-        setTypeId(car.type_id || '');
-        setBodyType(car.body_type);
-        setCondition(normalizeVehicleCondition(car.condition));
-        setMileage(String(car.mileage));
-        setFuelType(car.fuel_type);
-        setTransmission(car.transmission);
-        setDriveType(car.drive_type);
-        setEngine(car.engine || '');
-        setHorsepower(car.horsepower ? String(car.horsepower) : '');
-        setExteriorColor(car.exterior_color);
-        setInteriorColor(car.interior_color);
-        setSeats(car.seats || 5);
-        setDoors(car.doors || 4);
-        setPrice(car.price ? car.price.toLocaleString() : '');
-        setPreviousPrice(car.previous_price ? car.previous_price.toLocaleString() : '');
-        setLocation(car.location);
-        setState(car.state);
-        setDescription(car.description);
-        setYoutubeUrl(car.youtube_url || '');
-        setImage1Url(car.gallery_image_1_url || '');
-        setImage2Url(car.gallery_image_2_url || '');
+        const baselinePayload: CarListingDraftPayload = {
+          brandId: car.brand_id || '',
+          make: car.make,
+          model: car.model,
+          trim: car.trim || '',
+          year: car.year,
+          typeId: car.type_id || '',
+          bodyType: car.body_type,
+          condition: normalizeVehicleCondition(car.condition),
+          mileage: String(car.mileage),
+          fuelType: car.fuel_type,
+          transmission: car.transmission,
+          driveType: car.drive_type,
+          engine: car.engine || '',
+          horsepower: car.horsepower ? String(car.horsepower) : '',
+          exteriorColor: car.exterior_color,
+          interiorColor: car.interior_color,
+          seats: car.seats || 5,
+          doors: car.doors || 4,
+          price: car.price ? car.price.toLocaleString() : '',
+          previousPrice: car.previous_price ? car.previous_price.toLocaleString() : '',
+          location: car.location,
+          state: car.state,
+          description: car.description,
+          youtubeUrl: car.youtube_url || '',
+          youtubeTitle: '',
+          image1Url: car.gallery_image_1_url || '',
+          image2Url: car.gallery_image_2_url || '',
+        };
 
-        let resolvedBrandId = car.brand_id || '';
+        const authUserId = latestSnapshotRef.current.userId || user?.id;
+        const draftResult = authUserId
+          ? await loadAndReconcileListingDraft({
+              userId: authUserId,
+              sourceCarId: carId,
+              baselineCarUpdatedAt: car.updated_at,
+            })
+          : null;
+
+        if (!mounted) return;
+
+        const restoredDraft = draftResult?.draft ?? null;
+        if (draftResult?.draftId) {
+          draftIdRef.current = draftResult.draftId;
+        }
+
+        const effectivePayload = restoredDraft ? restoredDraft.payload : baselinePayload;
+        const effectiveStep = restoredDraft ? restoredDraft.currentStep : 1;
+
+        // Populate form fields (either restored draft edits or persisted car baseline)
+        setBrandId(effectivePayload.brandId || '');
+        setMake(effectivePayload.make);
+        setModel(effectivePayload.model);
+        setTrim(effectivePayload.trim || '');
+        setYear(effectivePayload.year);
+        setTypeId(effectivePayload.typeId || '');
+        setBodyType(effectivePayload.bodyType);
+        setCondition(normalizeVehicleCondition(effectivePayload.condition));
+        setMileage(effectivePayload.mileage);
+        setFuelType(effectivePayload.fuelType);
+        setTransmission(effectivePayload.transmission);
+        setDriveType(effectivePayload.driveType);
+        setEngine(effectivePayload.engine || '');
+        setHorsepower(effectivePayload.horsepower || '');
+        setExteriorColor(effectivePayload.exteriorColor);
+        setInteriorColor(effectivePayload.interiorColor);
+        setSeats(effectivePayload.seats || 5);
+        setDoors(effectivePayload.doors || 4);
+        setPrice(effectivePayload.price);
+        setPreviousPrice(effectivePayload.previousPrice);
+        setLocation(effectivePayload.location);
+        setState(effectivePayload.state);
+        setDescription(effectivePayload.description);
+        setYoutubeUrl(effectivePayload.youtubeUrl || '');
+        setYoutubeTitle(effectivePayload.youtubeTitle || '');
+        setImage1Url(effectivePayload.image1Url || '');
+        setImage2Url(effectivePayload.image2Url || '');
+        setCurrentStep(effectiveStep);
+
+        let resolvedBrandId = effectivePayload.brandId || '';
+        const resolvedMake = effectivePayload.make || car.make;
         if (brandsResult.status === 'fulfilled') {
           const activeBrands = brandsResult.value;
           setBrands(activeBrands);
           const matchedBrand =
-            (car.brand_id ? activeBrands.find((br) => br.id === car.brand_id) : undefined) ||
-            activeBrands.find((br) => br.name.toLowerCase() === car.make.toLowerCase());
+            (effectivePayload.brandId
+              ? activeBrands.find((br) => br.id === effectivePayload.brandId)
+              : undefined) ||
+            activeBrands.find((br) => br.name.toLowerCase() === resolvedMake.toLowerCase());
           if (matchedBrand) {
             setBrandId(matchedBrand.id);
             setMake(matchedBrand.name);
@@ -277,9 +459,12 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
         if (typesResult.status === 'fulfilled') {
           const activeTypes = typesResult.value;
           setBodyTypes(activeTypes);
+          const resolvedBodyType = effectivePayload.bodyType || car.body_type;
           const matchedType =
-            (car.type_id ? activeTypes.find((ty) => ty.id === car.type_id) : undefined) ||
-            activeTypes.find((ty) => ty.name.toLowerCase() === car.body_type.toLowerCase());
+            (effectivePayload.typeId
+              ? activeTypes.find((ty) => ty.id === effectivePayload.typeId)
+              : undefined) ||
+            activeTypes.find((ty) => ty.name.toLowerCase() === resolvedBodyType.toLowerCase());
           if (matchedType) {
             setTypeId(matchedType.id);
             setBodyType(matchedType.name);
@@ -291,11 +476,35 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
         }
         setLoadingTypes(false);
 
+        if (restoredDraft && authUserId) {
+          autosaveControllerRef.current.seedSavedHash(
+            effectiveStep,
+            restoredDraft.payload,
+            draftResult?.needsBackgroundSync ? null : restoredDraft.updatedAt
+          );
+          setRestoredNotice(
+            `Unsaved edits restored (Step ${effectiveStep} of ${CAR_LISTING_TOTAL_STEPS}).`
+          );
+          if (draftResult?.needsBackgroundSync) {
+            void autosaveControllerRef.current.flushNow({
+              draftId: draftIdRef.current,
+              userId: authUserId,
+              dealerId: dealerAccount.dealerId,
+              sourceCarId: carId,
+              currentStep: effectiveStep,
+              payload: restoredDraft.payload,
+            });
+          }
+        } else {
+          autosaveControllerRef.current.seedSavedHash(1, baselinePayload, null);
+        }
+
+        hasHydratedDraftRef.current = true;
         setLoading(false);
 
-        // Load models for this make
+        // Load models for resolved make
         setLoadingModels(true);
-        const modelList = await modelService.getModelsByBrand(car.make, resolvedBrandId || undefined);
+        const modelList = await modelService.getModelsByBrand(resolvedMake, resolvedBrandId || undefined);
         if (mounted) {
           setModels(modelList);
           setLoadingModels(false);
@@ -317,6 +526,215 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
       mounted = false;
     };
   }, [carId, dealerAccount?.dealerId]);
+
+  // Debounced autosave whenever any listing field changes
+  useEffect(() => {
+    if (!hasHydratedDraftRef.current || !user?.id || isPublishingRef.current) return;
+    if (skipNextAutoScheduleRef.current) {
+      skipNextAutoScheduleRef.current = false;
+      return;
+    }
+
+    autosaveControllerRef.current.scheduleSave({
+      draftId: draftIdRef.current,
+      userId: user.id,
+      dealerId: dealerAccount?.dealerId || null,
+      sourceCarId: carId,
+      currentStep,
+      payload: buildDraftPayload(),
+    });
+  }, [user?.id, dealerAccount?.dealerId, carId, currentStep, buildDraftPayload]);
+
+  // Immediate flush when uploaded gallery URLs change after initial hydration
+  const prevMediaUrlsRef = useRef<{ hydrated: boolean; image1Url: string; image2Url: string }>({
+    hydrated: false,
+    image1Url: '',
+    image2Url: '',
+  });
+  useEffect(() => {
+    if (!hasHydratedDraftRef.current || !user?.id || isPublishingRef.current) {
+      prevMediaUrlsRef.current = { hydrated: false, image1Url, image2Url };
+      return;
+    }
+    if (!prevMediaUrlsRef.current.hydrated) {
+      prevMediaUrlsRef.current = { hydrated: true, image1Url, image2Url };
+      return;
+    }
+    if (
+      prevMediaUrlsRef.current.image1Url !== image1Url ||
+      prevMediaUrlsRef.current.image2Url !== image2Url
+    ) {
+      prevMediaUrlsRef.current = { hydrated: true, image1Url, image2Url };
+      void autosaveControllerRef.current.flushNow({
+        draftId: draftIdRef.current,
+        userId: user.id,
+        dealerId: dealerAccount?.dealerId || null,
+        sourceCarId: carId,
+        currentStep,
+        payload: buildDraftPayload(),
+      });
+    }
+  }, [image1Url, image2Url, user?.id, dealerAccount?.dealerId, carId, currentStep, buildDraftPayload]);
+
+  // Immediate save on tab switch (visibilitychange hidden), pagehide, and reconnect retry
+  useEffect(() => {
+    const flushLatest = () => {
+      const snap = latestSnapshotRef.current;
+      if (!hasHydratedDraftRef.current || isPublishingRef.current || !snap.userId) return;
+      void autosaveControllerRef.current.flushNow({
+        draftId: draftIdRef.current,
+        userId: snap.userId,
+        dealerId: snap.dealerId,
+        sourceCarId: carId,
+        currentStep: snap.currentStep,
+        payload: snap.payload,
+      });
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushLatest();
+      } else if (
+        document.visibilityState === 'visible' &&
+        autosaveControllerRef.current.getState().isOfflinePending
+      ) {
+        flushLatest();
+      }
+    };
+
+    const handlePageHide = () => {
+      flushLatest();
+    };
+
+    const handleOnline = () => {
+      if (autosaveControllerRef.current.getState().isOfflinePending) {
+        flushLatest();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [carId]);
+
+  const handleStepChange = useCallback(
+    (nextStep: number, scrollIntoView = true) => {
+      const clamped = Math.min(CAR_LISTING_TOTAL_STEPS, Math.max(1, nextStep));
+      if (scrollIntoView) {
+        sectionRefs.current[clamped]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      if (clamped === currentStep) return;
+      setCurrentStep(clamped);
+      const snap = latestSnapshotRef.current;
+      if (hasHydratedDraftRef.current && !isPublishingRef.current && snap.userId) {
+        void autosaveControllerRef.current.flushNow({
+          draftId: draftIdRef.current,
+          userId: snap.userId,
+          dealerId: snap.dealerId,
+          sourceCarId: carId,
+          currentStep: clamped,
+          payload: snap.payload,
+        });
+      }
+    },
+    [carId, currentStep]
+  );
+
+  const handleRetryAutosave = useCallback(() => {
+    const snap = latestSnapshotRef.current;
+    if (!snap.userId) return;
+    void autosaveControllerRef.current.flushNow({
+      draftId: draftIdRef.current,
+      userId: snap.userId,
+      dealerId: snap.dealerId,
+      sourceCarId: carId,
+      currentStep: snap.currentStep,
+      payload: snap.payload,
+    });
+  }, [carId]);
+
+  const handleDiscardEditDraft = useCallback(async () => {
+    if (!originalCar) return;
+    const authUserId = user?.id;
+    skipNextAutoScheduleRef.current = true;
+    if (authUserId) {
+      const cleanupRes = await cleanupCarListingDraftAfterPublish({
+        userId: authUserId,
+        draftId: draftIdRef.current,
+        sourceCarId: carId,
+      });
+      draftIdRef.current = cleanupRes.nextDraftId;
+    }
+
+    const baselinePayload: CarListingDraftPayload = {
+      brandId: originalCar.brand_id || '',
+      make: originalCar.make,
+      model: originalCar.model,
+      trim: originalCar.trim || '',
+      year: originalCar.year,
+      typeId: originalCar.type_id || '',
+      bodyType: originalCar.body_type,
+      condition: normalizeVehicleCondition(originalCar.condition),
+      mileage: String(originalCar.mileage),
+      fuelType: originalCar.fuel_type,
+      transmission: originalCar.transmission,
+      driveType: originalCar.drive_type,
+      engine: originalCar.engine || '',
+      horsepower: originalCar.horsepower ? String(originalCar.horsepower) : '',
+      exteriorColor: originalCar.exterior_color,
+      interiorColor: originalCar.interior_color,
+      seats: originalCar.seats || 5,
+      doors: originalCar.doors || 4,
+      price: originalCar.price ? originalCar.price.toLocaleString() : '',
+      previousPrice: originalCar.previous_price ? originalCar.previous_price.toLocaleString() : '',
+      location: originalCar.location,
+      state: originalCar.state,
+      description: originalCar.description,
+      youtubeUrl: originalCar.youtube_url || '',
+      youtubeTitle: '',
+      image1Url: originalCar.gallery_image_1_url || '',
+      image2Url: originalCar.gallery_image_2_url || '',
+    };
+
+    autosaveControllerRef.current.reset();
+    autosaveControllerRef.current.seedSavedHash(1, baselinePayload, null);
+
+    setBrandId(baselinePayload.brandId);
+    setMake(baselinePayload.make);
+    setModel(baselinePayload.model);
+    setTrim(baselinePayload.trim);
+    setYear(baselinePayload.year);
+    setTypeId(baselinePayload.typeId);
+    setBodyType(baselinePayload.bodyType);
+    setCondition(baselinePayload.condition);
+    setMileage(baselinePayload.mileage);
+    setFuelType(baselinePayload.fuelType);
+    setTransmission(baselinePayload.transmission);
+    setDriveType(baselinePayload.driveType);
+    setEngine(baselinePayload.engine);
+    setHorsepower(baselinePayload.horsepower);
+    setExteriorColor(baselinePayload.exteriorColor);
+    setInteriorColor(baselinePayload.interiorColor);
+    setSeats(baselinePayload.seats);
+    setDoors(baselinePayload.doors);
+    setPrice(baselinePayload.price);
+    setPreviousPrice(baselinePayload.previousPrice);
+    setLocation(baselinePayload.location);
+    setState(baselinePayload.state);
+    setDescription(baselinePayload.description);
+    setYoutubeUrl(baselinePayload.youtubeUrl);
+    setYoutubeTitle('');
+    setImage1Url(baselinePayload.image1Url);
+    setImage2Url(baselinePayload.image2Url);
+    setCurrentStep(1);
+    setRestoredNotice(null);
+  }, [carId, originalCar, user?.id]);
 
   // Derive YouTube video ID in real-time
   useEffect(() => {
@@ -469,6 +887,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
     }
 
     submitLockRef.current = true;
+    isPublishingRef.current = true;
     setSubmitting(true);
     setSubmitError(null);
 
@@ -477,8 +896,17 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
       const res = await dealerVehicleService.updateDealerCar(carId, payload, dealerAccount.dealerId, isDraft);
 
       if (res.error || !res.car?.id) {
+        isPublishingRef.current = false;
         setSubmitError(res.error || 'Unable to save vehicle changes. Please try again.');
       } else {
+        if (user?.id) {
+          const cleanupRes = await cleanupCarListingDraftAfterPublish({
+            userId: user.id,
+            draftId: draftIdRef.current,
+            sourceCarId: carId,
+          });
+          draftIdRef.current = cleanupRes.nextDraftId;
+        }
         if (!isDraft) {
           void carService.getCars().catch(() => {});
         }
@@ -493,6 +921,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
         navigate(`/dealer/cars?${params.toString()}`);
       }
     } catch (err) {
+      isPublishingRef.current = false;
       console.error('[DealerEditCarPage] Update vehicle exception:', err);
       setSubmitError('Failed to update vehicle. Please try again.');
     } finally {
@@ -562,7 +991,19 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
               Modify permitted vehicle specifications, update pricing, or refresh video walkarounds.
             </p>
           </div>
+          <DraftAutosaveStatusBadge autosaveState={autosaveState} onRetrySave={handleRetryAutosave} />
         </div>
+
+        <DraftAutosaveStatusBar
+          autosaveState={autosaveState}
+          currentStep={currentStep}
+          onSelectStep={(step) => handleStepChange(step, true)}
+          onRetrySave={handleRetryAutosave}
+          restoredNotice={restoredNotice}
+          onDismissRestoredNotice={() => setRestoredNotice(null)}
+          onDiscardDraft={() => void handleDiscardEditDraft()}
+          discardLabel="Reset to Saved Vehicle"
+        />
 
         {!isApproved && (
           <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex items-start gap-3">
@@ -592,7 +1033,15 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
         {/* FORM BLOCKS */}
         <div className="space-y-6">
           {/* SECTION 1: VEHICLE DETAILS */}
-          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm space-y-5">
+          <div
+            ref={(el) => {
+              sectionRefs.current[1] = el;
+            }}
+            onFocusCapture={() => handleStepChange(1, false)}
+            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-5 transition ${
+              currentStep === 1 ? 'border-[#071A2B]/30' : 'border-gray-200'
+            }`}
+          >
             <div className="flex items-center gap-2 border-b border-gray-100 pb-3">
               <CarFront className="w-5 h-5 text-[#EF233C]" />
               <h2 className="text-sm font-bold uppercase tracking-wider text-gray-900">
@@ -877,7 +1326,15 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
           </div>
 
           {/* SECTION 2: PRICING */}
-          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm space-y-4">
+          <div
+            ref={(el) => {
+              sectionRefs.current[2] = el;
+            }}
+            onFocusCapture={() => handleStepChange(2, false)}
+            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-4 transition ${
+              currentStep === 2 ? 'border-[#071A2B]/30' : 'border-gray-200'
+            }`}
+          >
             <div className="flex items-center gap-2 border-b border-gray-100 pb-3">
               <DollarSign className="w-5 h-5 text-[#EF233C]" />
               <h2 className="text-sm font-bold uppercase tracking-wider text-gray-900">
@@ -973,7 +1430,15 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
           </div>
 
           {/* SECTION 3: LOCATION */}
-          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm space-y-4">
+          <div
+            ref={(el) => {
+              sectionRefs.current[3] = el;
+            }}
+            onFocusCapture={() => handleStepChange(3, false)}
+            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-4 transition ${
+              currentStep === 3 ? 'border-[#071A2B]/30' : 'border-gray-200'
+            }`}
+          >
             <div className="flex items-center gap-2 border-b border-gray-100 pb-3">
               <MapPin className="w-5 h-5 text-[#EF233C]" />
               <h2 className="text-sm font-bold uppercase tracking-wider text-gray-900">
@@ -1014,7 +1479,15 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
           </div>
 
           {/* SECTION 4: DESCRIPTION */}
-          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm space-y-4">
+          <div
+            ref={(el) => {
+              sectionRefs.current[4] = el;
+            }}
+            onFocusCapture={() => handleStepChange(4, false)}
+            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-4 transition ${
+              currentStep === 4 ? 'border-[#071A2B]/30' : 'border-gray-200'
+            }`}
+          >
             <div className="flex items-center gap-2 border-b border-gray-100 pb-3">
               <FileText className="w-5 h-5 text-[#EF233C]" />
               <h2 className="text-sm font-bold uppercase tracking-wider text-gray-900">
@@ -1057,7 +1530,15 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
           </div>
 
           {/* SECTION 5: VIDEO-FIRST (OPTIONAL) */}
-          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm space-y-5">
+          <div
+            ref={(el) => {
+              sectionRefs.current[5] = el;
+            }}
+            onFocusCapture={() => handleStepChange(5, false)}
+            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-5 transition ${
+              currentStep === 5 ? 'border-[#071A2B]/30' : 'border-gray-200'
+            }`}
+          >
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-3">
               <div className="flex items-center gap-2">
                 <Video className="w-5 h-5 text-[#EF233C]" />
@@ -1102,7 +1583,15 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
           </div>
 
           {/* SECTION 6: TWO IMAGE GALLERY */}
-          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm space-y-4">
+          <div
+            ref={(el) => {
+              sectionRefs.current[6] = el;
+            }}
+            onFocusCapture={() => handleStepChange(6, false)}
+            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-4 transition ${
+              currentStep === 6 ? 'border-[#071A2B]/30' : 'border-gray-200'
+            }`}
+          >
             <div className="flex items-center justify-between border-b border-gray-100 pb-3">
               <div className="flex items-center gap-2">
                 <ImageIcon className="w-5 h-5 text-[#EF233C]" />
@@ -1126,9 +1615,12 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
 
           {/* ACTIONS */}
           <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-4">
-            <p className="text-xs text-gray-500">
-              Save Changes keeps drafts private. Publish Vehicle makes your listing live on MANIFOLD immediately.
-            </p>
+            <div className="space-y-1.5">
+              <DraftAutosaveStatusBadge autosaveState={autosaveState} onRetrySave={handleRetryAutosave} />
+              <p className="text-xs text-gray-500">
+                Save Changes keeps drafts private. Publish Vehicle makes your listing live on MANIFOLD immediately.
+              </p>
+            </div>
 
             <div className="flex items-center gap-3 w-full sm:w-auto">
               <button

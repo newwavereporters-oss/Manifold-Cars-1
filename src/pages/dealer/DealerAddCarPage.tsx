@@ -1,10 +1,23 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { DealerLayout } from '../../components/dealer/DealerLayout';
 import { useDealerAuth } from '../../context/DealerAuthContext';
 import {
   dealerVehicleService,
   DealerCarFormInput,
 } from '../../services/dealerVehicleService';
+import {
+  CAR_LISTING_TOTAL_STEPS,
+  CarListingDraftPayload,
+  DraftAutosaveState,
+  cleanupCarListingDraftAfterPublish,
+  createCarListingAutosaveController,
+  getOrCreateStableDraftId,
+  loadAndReconcileListingDraft,
+} from '../../services/carListingDraftService';
+import {
+  DraftAutosaveStatusBadge,
+  DraftAutosaveStatusBar,
+} from '../../components/dealer/DraftAutosaveStatusBar';
 import { brandService } from '../../services/brandService';
 import { modelService } from '../../services/modelService';
 import { categoryService } from '../../services/categoryService';
@@ -53,7 +66,7 @@ interface DealerAddCarPageProps {
 }
 
 export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) => {
-  const { dealerAccount } = useDealerAuth();
+  const { user, dealerAccount } = useDealerAuth();
   const resolvedApproval = resolveDealerApprovalState(
     dealerAccount?.accountStatus,
     dealerAccount?.isVerified,
@@ -115,12 +128,129 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
   const [image2Url, setImage2Url] = useState('');
 
   // UI States
+  const [currentStep, setCurrentStep] = useState<number>(1);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [showReviewModal, setShowReviewModal] = useState(false);
   const [priceCalc, setPriceCalc] = useState<CommissionCalculationResult | null>(null);
+  const [restoredNotice, setRestoredNotice] = useState<string | null>(null);
+  const [autosaveState, setAutosaveState] = useState<DraftAutosaveState>({
+    status: 'idle',
+    lastSavedAt: null,
+    errorMessage: null,
+    isOfflinePending: false,
+    pendingRetryCount: 0,
+  });
+
   const submitLockRef = useRef(false);
   const submissionAttemptIdRef = useRef<string>(generateUuid());
+  const draftIdRef = useRef<string>(
+    user?.id ? getOrCreateStableDraftId({ userId: user.id, sourceCarId: null }) : generateUuid()
+  );
+  const hasHydratedDraftRef = useRef(false);
+  const skipNextAutoScheduleRef = useRef(true);
+  const isPublishingRef = useRef(false);
+  const sectionRefs = useRef<Record<number, HTMLDivElement | null>>({});
+  const autosaveControllerRef = useRef(
+    createCarListingAutosaveController({
+      debounceMs: 800,
+      onStateChange: (next) => setAutosaveState(next),
+    })
+  );
+
+  const buildDraftPayload = useCallback(
+    (): CarListingDraftPayload => ({
+      submissionId: submissionAttemptIdRef.current,
+      brandId,
+      make,
+      model,
+      trim,
+      year,
+      typeId,
+      bodyType,
+      condition,
+      mileage,
+      fuelType,
+      transmission,
+      driveType,
+      engine,
+      horsepower,
+      exteriorColor,
+      interiorColor,
+      seats,
+      doors,
+      price,
+      previousPrice,
+      location,
+      state,
+      description,
+      youtubeUrl,
+      youtubeTitle,
+      image1Url,
+      image2Url,
+    }),
+    [
+      brandId,
+      make,
+      model,
+      trim,
+      year,
+      typeId,
+      bodyType,
+      condition,
+      mileage,
+      fuelType,
+      transmission,
+      driveType,
+      engine,
+      horsepower,
+      exteriorColor,
+      interiorColor,
+      seats,
+      doors,
+      price,
+      previousPrice,
+      location,
+      state,
+      description,
+      youtubeUrl,
+      youtubeTitle,
+      image1Url,
+      image2Url,
+    ]
+  );
+
+  const latestSnapshotRef = useRef({
+    userId: user?.id || '',
+    dealerId: dealerAccount?.dealerId || null,
+    currentStep,
+    payload: buildDraftPayload(),
+  });
+
+  latestSnapshotRef.current = {
+    userId: user?.id || '',
+    dealerId: dealerAccount?.dealerId || null,
+    currentStep,
+    payload: buildDraftPayload(),
+  };
+
+  useEffect(() => {
+    const controller = autosaveControllerRef.current;
+    return () => {
+      const snap = latestSnapshotRef.current;
+      if (hasHydratedDraftRef.current && !isPublishingRef.current && snap.userId) {
+        void controller.flushNow({
+          draftId: draftIdRef.current,
+          userId: snap.userId,
+          dealerId: snap.dealerId,
+          sourceCarId: null,
+          currentStep: snap.currentStep,
+          payload: snap.payload,
+        });
+      }
+      controller.dispose();
+    };
+  }, []);
 
   // Live Dealer Pricing Intelligence calculation
   useEffect(() => {
@@ -187,6 +317,255 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
     };
   }, [loadDropdownOptions]);
 
+  // Hydrate saved draft from Supabase / timestamp-reconciled cache on mount
+  useEffect(() => {
+    let mounted = true;
+    const authUserId = user?.id;
+    if (!authUserId) return;
+
+    async function hydrateDraft(resolvedUserId: string) {
+      hasHydratedDraftRef.current = false;
+      skipNextAutoScheduleRef.current = true;
+      const result = await loadAndReconcileListingDraft({
+        userId: resolvedUserId,
+        sourceCarId: null,
+      });
+
+      if (!mounted) return;
+      draftIdRef.current = result.draftId;
+
+      if (result.draft) {
+        const p = result.draft.payload;
+        if (p.submissionId) {
+          submissionAttemptIdRef.current = p.submissionId;
+        }
+        setBrandId(p.brandId || '');
+        setMake(p.make || '');
+        setModel(p.model || '');
+        setTrim(p.trim || '');
+        setYear(p.year || 2021);
+        setTypeId(p.typeId || '');
+        setBodyType(p.bodyType || '');
+        setCondition(p.condition || 'Foreign Used');
+        setMileage(p.mileage ?? '45000');
+        setFuelType(p.fuelType || 'Petrol');
+        setTransmission(p.transmission || 'Automatic');
+        setDriveType(p.driveType || 'AWD');
+        setEngine(p.engine ?? '3.5L V6');
+        setHorsepower(p.horsepower || '');
+        setExteriorColor(p.exteriorColor ?? 'Metallic Black');
+        setInteriorColor(p.interiorColor ?? 'Black Leather');
+        setSeats(p.seats || 5);
+        setDoors(p.doors || 4);
+        setPrice(p.price || '');
+        setPreviousPrice(p.previousPrice || '');
+        setLocation(p.location ?? 'Lekki Phase 1');
+        setState(p.state || 'Lagos');
+        setDescription(p.description || '');
+        setYoutubeUrl(p.youtubeUrl || '');
+        setYoutubeTitle(p.youtubeTitle || '');
+        setImage1Url(p.image1Url || '');
+        setImage2Url(p.image2Url || '');
+        setCurrentStep(result.draft.currentStep || 1);
+
+        autosaveControllerRef.current.seedSavedHash(
+          result.draft.currentStep,
+          result.draft.payload,
+          result.needsBackgroundSync ? null : result.draft.updatedAt
+        );
+        setRestoredNotice(
+          `Saved draft restored (Step ${result.draft.currentStep} of ${CAR_LISTING_TOTAL_STEPS}). Continue where you left off.`
+        );
+
+        if (result.needsBackgroundSync) {
+          void autosaveControllerRef.current.flushNow({
+            draftId: result.draftId,
+            userId: resolvedUserId,
+            dealerId: dealerAccount?.dealerId || null,
+            sourceCarId: null,
+            currentStep: result.draft.currentStep,
+            payload: result.draft.payload,
+          });
+        }
+      }
+
+      hasHydratedDraftRef.current = true;
+    }
+
+    void hydrateDraft(authUserId);
+    return () => {
+      mounted = false;
+    };
+  }, [user?.id]);
+
+  // Debounced autosave whenever any listing field changes
+  useEffect(() => {
+    if (!hasHydratedDraftRef.current || !user?.id || isPublishingRef.current) return;
+    if (skipNextAutoScheduleRef.current) {
+      skipNextAutoScheduleRef.current = false;
+      return;
+    }
+
+    autosaveControllerRef.current.scheduleSave({
+      draftId: draftIdRef.current,
+      userId: user.id,
+      dealerId: dealerAccount?.dealerId || null,
+      sourceCarId: null,
+      currentStep,
+      payload: buildDraftPayload(),
+    });
+  }, [user?.id, dealerAccount?.dealerId, currentStep, buildDraftPayload]);
+
+  // Immediate flush when uploaded gallery URLs change so Storage URLs never get lost
+  const prevMediaUrlsRef = useRef({ image1Url: '', image2Url: '' });
+  useEffect(() => {
+    if (!hasHydratedDraftRef.current || !user?.id || isPublishingRef.current) {
+      prevMediaUrlsRef.current = { image1Url, image2Url };
+      return;
+    }
+    if (
+      prevMediaUrlsRef.current.image1Url !== image1Url ||
+      prevMediaUrlsRef.current.image2Url !== image2Url
+    ) {
+      prevMediaUrlsRef.current = { image1Url, image2Url };
+      void autosaveControllerRef.current.flushNow({
+        draftId: draftIdRef.current,
+        userId: user.id,
+        dealerId: dealerAccount?.dealerId || null,
+        sourceCarId: null,
+        currentStep,
+        payload: buildDraftPayload(),
+      });
+    }
+  }, [image1Url, image2Url, user?.id, dealerAccount?.dealerId, currentStep, buildDraftPayload]);
+
+  // Immediate save on tab switch (visibilitychange hidden), pagehide, and reconnect retry
+  useEffect(() => {
+    const flushLatest = () => {
+      const snap = latestSnapshotRef.current;
+      if (!hasHydratedDraftRef.current || isPublishingRef.current || !snap.userId) return;
+      void autosaveControllerRef.current.flushNow({
+        draftId: draftIdRef.current,
+        userId: snap.userId,
+        dealerId: snap.dealerId,
+        sourceCarId: null,
+        currentStep: snap.currentStep,
+        payload: snap.payload,
+      });
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushLatest();
+      } else if (
+        document.visibilityState === 'visible' &&
+        autosaveControllerRef.current.getState().isOfflinePending
+      ) {
+        flushLatest();
+      }
+    };
+
+    const handlePageHide = () => {
+      flushLatest();
+    };
+
+    const handleOnline = () => {
+      if (autosaveControllerRef.current.getState().isOfflinePending) {
+        flushLatest();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, []);
+
+  const handleStepChange = useCallback(
+    (nextStep: number, scrollIntoView = true) => {
+      const clamped = Math.min(CAR_LISTING_TOTAL_STEPS, Math.max(1, nextStep));
+      if (scrollIntoView) {
+        sectionRefs.current[clamped]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      if (clamped === currentStep) return;
+      setCurrentStep(clamped);
+      const snap = latestSnapshotRef.current;
+      if (hasHydratedDraftRef.current && !isPublishingRef.current && snap.userId) {
+        void autosaveControllerRef.current.flushNow({
+          draftId: draftIdRef.current,
+          userId: snap.userId,
+          dealerId: snap.dealerId,
+          sourceCarId: null,
+          currentStep: clamped,
+          payload: snap.payload,
+        });
+      }
+    },
+    [currentStep]
+  );
+
+  const handleRetryAutosave = useCallback(() => {
+    const snap = latestSnapshotRef.current;
+    if (!snap.userId) return;
+    void autosaveControllerRef.current.flushNow({
+      draftId: draftIdRef.current,
+      userId: snap.userId,
+      dealerId: snap.dealerId,
+      sourceCarId: null,
+      currentStep: snap.currentStep,
+      payload: snap.payload,
+    });
+  }, []);
+
+  const handleDiscardRestoredDraft = useCallback(async () => {
+    const authUserId = user?.id;
+    skipNextAutoScheduleRef.current = true;
+    if (authUserId) {
+      const cleanupRes = await cleanupCarListingDraftAfterPublish({
+        userId: authUserId,
+        draftId: draftIdRef.current,
+        sourceCarId: null,
+      });
+      draftIdRef.current = cleanupRes.nextDraftId;
+    }
+    submissionAttemptIdRef.current = generateUuid();
+    autosaveControllerRef.current.reset();
+    setBrandId('');
+    setMake('');
+    setModel('');
+    setTrim('');
+    setYear(2021);
+    setTypeId('');
+    setBodyType('');
+    setCondition('Foreign Used');
+    setMileage('45000');
+    setFuelType('Petrol');
+    setTransmission('Automatic');
+    setDriveType('AWD');
+    setEngine('3.5L V6');
+    setHorsepower('');
+    setExteriorColor('Metallic Black');
+    setInteriorColor('Black Leather');
+    setSeats(5);
+    setDoors(4);
+    setPrice('');
+    setPreviousPrice('');
+    setLocation('Lekki Phase 1');
+    setState('Lagos');
+    setDescription('');
+    setYoutubeUrl('');
+    setYoutubeTitle('');
+    setImage1Url('');
+    setImage2Url('');
+    setCurrentStep(1);
+    setRestoredNotice(null);
+  }, [user?.id]);
+
   // When Brand / Make changes, dynamically load Models from car_models
   useEffect(() => {
     let mounted = true;
@@ -202,13 +581,15 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
         const modelList = await modelService.getModelsByBrand(make, brandId || undefined);
         if (mounted) {
           setModels(modelList);
-          setModel(modelList.length > 0 ? modelList[0] : '');
+          setModel((prev) => {
+            if (prev && prev.trim()) return prev;
+            return modelList.length > 0 ? modelList[0] : '';
+          });
         }
       } catch (err) {
         console.error('[DealerAddCarPage] Error loading models for brand:', { make, brandId, err });
         if (mounted) {
           setModels([]);
-          setModel('');
         }
       } finally {
         if (mounted) setLoadingModels(false);
@@ -316,6 +697,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
     }
 
     submitLockRef.current = true;
+    isPublishingRef.current = true;
     setSubmitting(true);
     setSubmitError(null);
 
@@ -324,8 +706,17 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
       const res = await dealerVehicleService.createDealerCar(payload, dealerAccount.dealerId, true);
 
       if (res.error || !res.car?.id) {
+        isPublishingRef.current = false;
         setSubmitError(res.error || 'Unable to save vehicle draft. Please try again.');
       } else {
+        if (user?.id) {
+          const cleanupRes = await cleanupCarListingDraftAfterPublish({
+            userId: user.id,
+            draftId: draftIdRef.current,
+            sourceCarId: null,
+          });
+          draftIdRef.current = cleanupRes.nextDraftId;
+        }
         submissionAttemptIdRef.current = generateUuid();
         const params = new URLSearchParams({
           created: res.car.id,
@@ -338,6 +729,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
         navigate(`/dealer/cars?${params.toString()}`);
       }
     } catch (err) {
+      isPublishingRef.current = false;
       console.error('[DealerAddCarPage] Save draft exception:', err);
       setSubmitError('Failed to save vehicle draft. Please try again.');
     } finally {
@@ -400,6 +792,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
     }
 
     submitLockRef.current = true;
+    isPublishingRef.current = true;
     setSubmitting(true);
     setSubmitError(null);
 
@@ -408,9 +801,18 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
       const res = await dealerVehicleService.createDealerCar(payload, dealerAccount.dealerId, false);
 
       if (res.error || !res.car?.id) {
+        isPublishingRef.current = false;
         setSubmitError(res.error || 'Unable to publish vehicle. Please try again.');
         setShowReviewModal(false);
       } else {
+        if (user?.id) {
+          const cleanupRes = await cleanupCarListingDraftAfterPublish({
+            userId: user.id,
+            draftId: draftIdRef.current,
+            sourceCarId: null,
+          });
+          draftIdRef.current = cleanupRes.nextDraftId;
+        }
         submissionAttemptIdRef.current = generateUuid();
         setShowReviewModal(false);
         void carService.getCars().catch(() => {});
@@ -425,6 +827,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
         navigate(`/dealer/cars?${params.toString()}`);
       }
     } catch (err) {
+      isPublishingRef.current = false;
       console.error('[DealerAddCarPage] Publish vehicle exception:', err);
       setSubmitError('Failed to publish vehicle. Please try again.');
       setShowReviewModal(false);
@@ -543,19 +946,32 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
         </button>
 
         {/* Section 12 Title & Supporting text */}
-        <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm">
-          <div className="flex items-center gap-2 mb-2">
-            <span className="text-[11px] font-bold uppercase tracking-widest text-[#EF233C] bg-red-50 border border-red-200 px-2.5 py-0.5 rounded-full">
-              Automotive Listing Engine
-            </span>
+        <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2 mb-2">
+              <span className="text-[11px] font-bold uppercase tracking-widest text-[#EF233C] bg-red-50 border border-red-200 px-2.5 py-0.5 rounded-full">
+                Automotive Listing Engine
+              </span>
+            </div>
+            <h1 className="text-2xl sm:text-3xl font-extrabold text-[#071A2B] tracking-tight">
+              List a Vehicle
+            </h1>
+            <p className="mt-1 text-xs sm:text-sm text-gray-500">
+              Present your vehicle professionally to serious buyers on MANIFOLD.
+            </p>
           </div>
-          <h1 className="text-2xl sm:text-3xl font-extrabold text-[#071A2B] tracking-tight">
-            List a Vehicle
-          </h1>
-          <p className="mt-1 text-xs sm:text-sm text-gray-500">
-            Present your vehicle professionally to serious buyers on MANIFOLD.
-          </p>
+          <DraftAutosaveStatusBadge autosaveState={autosaveState} onRetrySave={handleRetryAutosave} />
         </div>
+
+        <DraftAutosaveStatusBar
+          autosaveState={autosaveState}
+          currentStep={currentStep}
+          onSelectStep={(step) => handleStepChange(step, true)}
+          onRetrySave={handleRetryAutosave}
+          restoredNotice={restoredNotice}
+          onDismissRestoredNotice={() => setRestoredNotice(null)}
+          onDiscardDraft={() => void handleDiscardRestoredDraft()}
+        />
 
         {submitError && (
           <div className="p-4 rounded-2xl bg-red-50 border border-red-200 flex items-start gap-3 animate-in fade-in">
@@ -569,7 +985,15 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
         {/* FORM CONTAINER */}
         <div className="space-y-6">
           {/* SECTION 1: VEHICLE DETAILS */}
-          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm space-y-5">
+          <div
+            ref={(el) => {
+              sectionRefs.current[1] = el;
+            }}
+            onFocusCapture={() => handleStepChange(1, false)}
+            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-5 transition ${
+              currentStep === 1 ? 'border-[#071A2B]/30' : 'border-gray-200'
+            }`}
+          >
             <div className="flex items-center gap-2 border-b border-gray-100 pb-3">
               <CarFront className="w-5 h-5 text-[#EF233C]" />
               <h2 className="text-sm font-bold uppercase tracking-wider text-gray-900">
@@ -905,7 +1329,15 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
           </div>
 
           {/* SECTION 2: PRICING (Section 14) */}
-          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm space-y-4">
+          <div
+            ref={(el) => {
+              sectionRefs.current[2] = el;
+            }}
+            onFocusCapture={() => handleStepChange(2, false)}
+            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-4 transition ${
+              currentStep === 2 ? 'border-[#071A2B]/30' : 'border-gray-200'
+            }`}
+          >
             <div className="flex items-center gap-2 border-b border-gray-100 pb-3">
               <DollarSign className="w-5 h-5 text-[#EF233C]" />
               <h2 className="text-sm font-bold uppercase tracking-wider text-gray-900">
@@ -1009,7 +1441,15 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
           </div>
 
           {/* SECTION 3: LOCATION (Section 15) */}
-          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm space-y-4">
+          <div
+            ref={(el) => {
+              sectionRefs.current[3] = el;
+            }}
+            onFocusCapture={() => handleStepChange(3, false)}
+            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-4 transition ${
+              currentStep === 3 ? 'border-[#071A2B]/30' : 'border-gray-200'
+            }`}
+          >
             <div className="flex items-center gap-2 border-b border-gray-100 pb-3">
               <MapPin className="w-5 h-5 text-[#EF233C]" />
               <h2 className="text-sm font-bold uppercase tracking-wider text-gray-900">
@@ -1052,7 +1492,15 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
           </div>
 
           {/* SECTION 4: DESCRIPTION (Section 16) */}
-          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm space-y-4">
+          <div
+            ref={(el) => {
+              sectionRefs.current[4] = el;
+            }}
+            onFocusCapture={() => handleStepChange(4, false)}
+            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-4 transition ${
+              currentStep === 4 ? 'border-[#071A2B]/30' : 'border-gray-200'
+            }`}
+          >
             <div className="flex items-center gap-2 border-b border-gray-100 pb-3">
               <FileText className="w-5 h-5 text-[#EF233C]" />
               <h2 className="text-sm font-bold uppercase tracking-wider text-gray-900">
@@ -1103,7 +1551,15 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
           </div>
 
           {/* SECTION 5: VIDEO-FIRST LISTING (OPTIONAL ON SUBMISSION) */}
-          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm space-y-5">
+          <div
+            ref={(el) => {
+              sectionRefs.current[5] = el;
+            }}
+            onFocusCapture={() => handleStepChange(5, false)}
+            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-5 transition ${
+              currentStep === 5 ? 'border-[#071A2B]/30' : 'border-gray-200'
+            }`}
+          >
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-3">
               <div className="flex items-center gap-2">
                 <Video className="w-5 h-5 text-[#EF233C]" />
@@ -1174,7 +1630,15 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
           </div>
 
           {/* SECTION 6: TWO IMAGE GALLERY (Section 18) */}
-          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm space-y-4">
+          <div
+            ref={(el) => {
+              sectionRefs.current[6] = el;
+            }}
+            onFocusCapture={() => handleStepChange(6, false)}
+            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-4 transition ${
+              currentStep === 6 ? 'border-[#071A2B]/30' : 'border-gray-200'
+            }`}
+          >
             <div className="flex items-center justify-between border-b border-gray-100 pb-3">
               <div className="flex items-center gap-2">
                 <ImageIcon className="w-5 h-5 text-[#EF233C]" />
@@ -1201,12 +1665,15 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
 
           {/* ACTIONS: SAVE DRAFT vs PUBLISH VEHICLE */}
           <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-4">
-            <div>
-              <h4 className="text-xs font-bold uppercase text-gray-900 tracking-wider">
-                Publishing Options
-              </h4>
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <h4 className="text-xs font-bold uppercase text-gray-900 tracking-wider">
+                  Publishing Options
+                </h4>
+                <DraftAutosaveStatusBadge autosaveState={autosaveState} onRetrySave={handleRetryAutosave} />
+              </div>
               <p className="text-xs text-gray-500 mt-0.5">
-                Drafts remain private to your dealership. Publishing makes your vehicle live on MANIFOLD immediately.
+                Progress autosaves continuously. Drafts remain private to your dealership until you publish.
               </p>
             </div>
 
