@@ -129,7 +129,7 @@ class CommissionService {
         commission_percentage: Number(row.commission_percentage),
         fixed_fee: Number(row.fixed_fee) || 0,
         currency: row.currency || 'NGN',
-        is_active: Boolean(row.is_active),
+        is_active: Boolean(row.is_active ?? row.active ?? true),
         effective_from: row.effective_from || new Date().toISOString(),
         effective_until: row.effective_until || null,
         created_at: row.created_at,
@@ -267,7 +267,25 @@ class CommissionService {
         effective_until: ruleData.effective_until || null,
       };
 
-      const { data, error } = await supabase.from('commission_rules').insert(payload).select().single();
+      let { data, error } = await supabase.from('commission_rules').insert(payload).select().single();
+
+      // Compatibility retry when live DB uses commission_rules.active instead of is_active
+      if (
+        error &&
+        (error.code === '42703' ||
+          error.code === 'PGRST204' ||
+          /is_active/i.test(error.message || ''))
+      ) {
+        const { is_active, ...rest } = payload;
+        const retryRes = await supabase
+          .from('commission_rules')
+          .insert({ ...rest, active: is_active })
+          .select()
+          .single();
+        data = retryRes.data;
+        error = retryRes.error;
+      }
+
       if (error) {
         // If table does not exist yet in Supabase, update memory safely
         this.inMemoryRules.push(payload as any);
@@ -276,7 +294,12 @@ class CommissionService {
       }
 
       await this.getRules(true);
-      return { data: data as any, error: null };
+      return {
+        data: data
+          ? { ...(data as any), is_active: Boolean((data as any).is_active ?? (data as any).active ?? payload.is_active) }
+          : null,
+        error: null,
+      };
     } catch (err: any) {
       return { data: null, error: err.message || 'Failed to create commission rule.' };
     }
@@ -304,12 +327,31 @@ class CommissionService {
     }
 
     try {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('commission_rules')
         .update(cleanUpdates)
         .eq('id', id)
         .select()
         .single();
+
+      // Compatibility retry when live DB uses commission_rules.active instead of is_active
+      if (
+        error &&
+        cleanUpdates.is_active !== undefined &&
+        (error.code === '42703' ||
+          error.code === 'PGRST204' ||
+          /is_active/i.test(error.message || ''))
+      ) {
+        const { is_active, ...rest } = cleanUpdates;
+        const retryRes = await supabase
+          .from('commission_rules')
+          .update({ ...rest, active: is_active })
+          .eq('id', id)
+          .select()
+          .single();
+        data = retryRes.data;
+        error = retryRes.error;
+      }
 
       if (error) {
         this.inMemoryRules = this.inMemoryRules.map((r) => (r.id === id ? { ...r, ...cleanUpdates } : r));
@@ -317,7 +359,12 @@ class CommissionService {
       }
 
       await this.getRules(true);
-      return { data: data as any, error: null };
+      return {
+        data: data
+          ? { ...(data as any), is_active: Boolean((data as any).is_active ?? (data as any).active ?? true) }
+          : null,
+        error: null,
+      };
     } catch (err: any) {
       return { data: null, error: err.message || 'Failed to update commission rule.' };
     }

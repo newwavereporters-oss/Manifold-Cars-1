@@ -96,6 +96,10 @@ ALTER TABLE public.market_data_sources ADD COLUMN IF NOT EXISTS notes TEXT;
 ALTER TABLE public.market_data_sources ADD COLUMN IF NOT EXISTS settings JSONB DEFAULT '{}'::jsonb;
 ALTER TABLE public.market_data_sources ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
 ALTER TABLE public.market_data_sources ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+ALTER TABLE public.market_data_sources ADD COLUMN IF NOT EXISTS crawl_frequency_hours INTEGER;
+ALTER TABLE public.market_data_sources ADD COLUMN IF NOT EXISTS fetch_settings JSONB DEFAULT '{}'::jsonb;
+ALTER TABLE public.market_data_sources ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES auth.users(id) ON DELETE SET NULL;
+ALTER TABLE public.market_data_sources ADD COLUMN IF NOT EXISTS updated_by UUID REFERENCES auth.users(id) ON DELETE SET NULL;
 
 -- Synchronize existing records bidirectionally between name and source_name
 UPDATE public.market_data_sources
@@ -517,6 +521,170 @@ GRANT ALL ON public.market_observation_revisions TO service_role;
 GRANT ALL ON public.knowledge_base TO service_role;
 
 -- ==============================================================================
+-- 11B. RECONCILE source_type & trust_level CHECK CONSTRAINTS ON market_data_sources
+-- Preserves all existing permitted/stored constraint values while ensuring canonical
+-- MANIFOLD source_type ('marketplace', 'classifieds', 'dealer_site', 'auction',
+-- 'report', 'other') and trust_level values are permitted without dropping checks.
+-- ==============================================================================
+DO $$
+DECLARE
+  v_con RECORD;
+  v_source_type_udt TEXT;
+  v_source_type_data_type TEXT;
+  v_allowed_source_types TEXT[];
+  v_allowed_trust_levels TEXT[];
+  v_canonical_source_types TEXT[] := ARRAY['marketplace', 'classifieds', 'dealer_site', 'auction', 'report', 'other'];
+  v_canonical_trust_levels TEXT[] := ARRAY['unverified', 'verified', 'partner', 'official'];
+  v_val TEXT;
+  v_in_list TEXT;
+BEGIN
+  IF pg_catalog.to_regclass('public.market_data_sources') IS NULL THEN
+    RETURN;
+  END IF;
+
+  SELECT c.data_type, c.udt_name
+  INTO v_source_type_data_type, v_source_type_udt
+  FROM information_schema.columns c
+  WHERE c.table_schema = 'public'
+    AND c.table_name = 'market_data_sources'
+    AND c.column_name = 'source_type';
+
+  IF v_source_type_data_type = 'USER-DEFINED' AND v_source_type_udt IS NOT NULL THEN
+    FOREACH v_val IN ARRAY v_canonical_source_types
+    LOOP
+      BEGIN
+        EXECUTE pg_catalog.format('ALTER TYPE public.%I ADD VALUE IF NOT EXISTS %L', v_source_type_udt, v_val);
+      EXCEPTION WHEN OTHERS THEN
+        RAISE WARNING 'Could not extend enum type % with % automatically: %', v_source_type_udt, v_val, SQLERRM;
+      END;
+    END LOOP;
+  END IF;
+
+  -- Reconcile source_type CHECK constraints (preserve existing permitted + stored values)
+  v_allowed_source_types := v_canonical_source_types;
+
+  FOR v_con IN
+    SELECT con.oid, con.conname, pg_catalog.pg_get_constraintdef(con.oid) AS def
+    FROM pg_catalog.pg_constraint con
+    WHERE con.conrelid = 'public.market_data_sources'::regclass
+      AND con.contype = 'c'
+      AND (
+        con.conname = 'market_data_sources_source_type_check'
+        OR pg_catalog.pg_get_constraintdef(con.oid) ILIKE '%source_type%'
+      )
+  LOOP
+    FOR v_val IN
+      SELECT (pg_catalog.regexp_matches(v_con.def, '''([^'''']+)''', 'g'))[1]
+    LOOP
+      IF NULLIF(pg_catalog.btrim(v_val), '') IS NOT NULL
+         AND NOT (v_val = ANY(v_allowed_source_types)) THEN
+        v_allowed_source_types := array_append(v_allowed_source_types, v_val);
+      END IF;
+    END LOOP;
+  END LOOP;
+
+  FOR v_val IN
+    SELECT DISTINCT s.source_type::TEXT
+    FROM public.market_data_sources s
+    WHERE s.source_type IS NOT NULL
+      AND NULLIF(pg_catalog.btrim(s.source_type::TEXT), '') IS NOT NULL
+  LOOP
+    IF NOT (v_val = ANY(v_allowed_source_types)) THEN
+      v_allowed_source_types := array_append(v_allowed_source_types, v_val);
+    END IF;
+  END LOOP;
+
+  FOR v_con IN
+    SELECT con.conname
+    FROM pg_catalog.pg_constraint con
+    WHERE con.conrelid = 'public.market_data_sources'::regclass
+      AND con.contype = 'c'
+      AND (
+        con.conname = 'market_data_sources_source_type_check'
+        OR pg_catalog.pg_get_constraintdef(con.oid) ILIKE '%source_type%'
+      )
+  LOOP
+    EXECUTE pg_catalog.format('ALTER TABLE public.market_data_sources DROP CONSTRAINT IF EXISTS %I', v_con.conname);
+  END LOOP;
+
+  SELECT pg_catalog.string_agg(pg_catalog.quote_literal(x), ', ' ORDER BY x)
+  INTO v_in_list
+  FROM pg_catalog.unnest(v_allowed_source_types) AS x;
+
+  EXECUTE pg_catalog.format(
+    'ALTER TABLE public.market_data_sources ADD CONSTRAINT market_data_sources_source_type_check CHECK (source_type::TEXT IN (%s))',
+    v_in_list
+  );
+
+  -- Reconcile trust_level CHECK constraints if any exist on live table
+  IF EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_constraint con
+    WHERE con.conrelid = 'public.market_data_sources'::regclass
+      AND con.contype = 'c'
+      AND (
+        con.conname = 'market_data_sources_trust_level_check'
+        OR pg_catalog.pg_get_constraintdef(con.oid) ILIKE '%trust_level%'
+      )
+  ) THEN
+    v_allowed_trust_levels := v_canonical_trust_levels;
+
+    FOR v_con IN
+      SELECT con.oid, con.conname, pg_catalog.pg_get_constraintdef(con.oid) AS def
+      FROM pg_catalog.pg_constraint con
+      WHERE con.conrelid = 'public.market_data_sources'::regclass
+        AND con.contype = 'c'
+        AND (
+          con.conname = 'market_data_sources_trust_level_check'
+          OR pg_catalog.pg_get_constraintdef(con.oid) ILIKE '%trust_level%'
+        )
+    LOOP
+      FOR v_val IN
+        SELECT (pg_catalog.regexp_matches(v_con.def, '''([^'''']+)''', 'g'))[1]
+      LOOP
+        IF NULLIF(pg_catalog.btrim(v_val), '') IS NOT NULL
+           AND NOT (v_val = ANY(v_allowed_trust_levels)) THEN
+          v_allowed_trust_levels := array_append(v_allowed_trust_levels, v_val);
+        END IF;
+      END LOOP;
+    END LOOP;
+
+    FOR v_val IN
+      SELECT DISTINCT s.trust_level::TEXT
+      FROM public.market_data_sources s
+      WHERE s.trust_level IS NOT NULL
+        AND NULLIF(pg_catalog.btrim(s.trust_level::TEXT), '') IS NOT NULL
+    LOOP
+      IF NOT (v_val = ANY(v_allowed_trust_levels)) THEN
+        v_allowed_trust_levels := array_append(v_allowed_trust_levels, v_val);
+      END IF;
+    END LOOP;
+
+    FOR v_con IN
+      SELECT con.conname
+      FROM pg_catalog.pg_constraint con
+      WHERE con.conrelid = 'public.market_data_sources'::regclass
+        AND con.contype = 'c'
+        AND (
+          con.conname = 'market_data_sources_trust_level_check'
+          OR pg_catalog.pg_get_constraintdef(con.oid) ILIKE '%trust_level%'
+        )
+    LOOP
+      EXECUTE pg_catalog.format('ALTER TABLE public.market_data_sources DROP CONSTRAINT IF EXISTS %I', v_con.conname);
+    END LOOP;
+
+    SELECT pg_catalog.string_agg(pg_catalog.quote_literal(x), ', ' ORDER BY x)
+    INTO v_in_list
+    FROM pg_catalog.unnest(v_allowed_trust_levels) AS x;
+
+    EXECUTE pg_catalog.format(
+      'ALTER TABLE public.market_data_sources ADD CONSTRAINT market_data_sources_trust_level_check CHECK (trust_level::TEXT IN (%s))',
+      v_in_list
+    );
+  END IF;
+END $$;
+
+-- ==============================================================================
 -- 12. INITIAL SOURCE SEEDING (Safely Repeatable & Unverified by Default)
 -- Both 'name' and 'source_name' are populated to satisfy all existing constraints.
 -- Sources start as 'unverified' with crawl_enabled = FALSE.
@@ -597,9 +765,9 @@ BEGIN
   LOOP
     IF NOT EXISTS (
       SELECT 1 FROM public.market_data_sources
-      WHERE name = src.name
-         OR source_name = src.source_name
-         OR (base_url IS NOT NULL AND base_url = src.base_url)
+      WHERE (name IS NOT NULL AND pg_catalog.lower(pg_catalog.btrim(name)) = pg_catalog.lower(pg_catalog.btrim(src.name)))
+         OR (source_name IS NOT NULL AND pg_catalog.lower(pg_catalog.btrim(source_name)) = pg_catalog.lower(pg_catalog.btrim(src.source_name)))
+         OR (base_url IS NOT NULL AND pg_catalog.lower(pg_catalog.btrim(base_url)) = pg_catalog.lower(pg_catalog.btrim(src.base_url)))
     ) THEN
       INSERT INTO public.market_data_sources (
         name,
@@ -632,8 +800,12 @@ BEGIN
         source_type = COALESCE(source_type, src.source_type),
         notes = COALESCE(notes, src.notes),
         updated_at = NOW()
-      WHERE (name = src.name OR source_name = src.source_name OR (base_url IS NOT NULL AND base_url = src.base_url))
-        AND (name IS NULL OR source_name IS NULL OR base_url IS NULL);
+      WHERE (
+        (name IS NOT NULL AND pg_catalog.lower(pg_catalog.btrim(name)) = pg_catalog.lower(pg_catalog.btrim(src.name)))
+        OR (source_name IS NOT NULL AND pg_catalog.lower(pg_catalog.btrim(source_name)) = pg_catalog.lower(pg_catalog.btrim(src.source_name)))
+        OR (base_url IS NOT NULL AND pg_catalog.lower(pg_catalog.btrim(base_url)) = pg_catalog.lower(pg_catalog.btrim(src.base_url)))
+      )
+        AND (name IS NULL OR source_name IS NULL OR base_url IS NULL OR source_type IS NULL OR notes IS NULL);
     END IF;
   END LOOP;
 END $$;

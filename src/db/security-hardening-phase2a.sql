@@ -56,17 +56,33 @@ BEGIN
   IF v_has_email_col THEN
     -- Ensure matching public.profiles rows exist when admin_users.user_id references public.profiles(id)
     IF pg_catalog.to_regclass('public.profiles') IS NOT NULL THEN
-      INSERT INTO public.profiles (id, email)
-      SELECT DISTINCT ON (u.id)
-        u.id,
-        COALESCE(u.email, '')
-      FROM auth.users u
-      JOIN public.admin_users au
-        ON au.user_id IS NULL
-       AND au.email IS NOT NULL
-       AND u.email IS NOT NULL
-       AND pg_catalog.lower(au.email) = pg_catalog.lower(u.email)
-      ON CONFLICT (id) DO NOTHING;
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns c
+        WHERE c.table_schema = 'public' AND c.table_name = 'profiles' AND c.column_name = 'email'
+      ) THEN
+        INSERT INTO public.profiles (id, email)
+        SELECT DISTINCT ON (u.id)
+          u.id,
+          COALESCE(u.email, '')
+        FROM auth.users u
+        JOIN public.admin_users au
+          ON au.user_id IS NULL
+         AND au.email IS NOT NULL
+         AND u.email IS NOT NULL
+         AND pg_catalog.lower(au.email) = pg_catalog.lower(u.email)
+        ON CONFLICT (id) DO NOTHING;
+      ELSE
+        INSERT INTO public.profiles (id)
+        SELECT DISTINCT ON (u.id)
+          u.id
+        FROM auth.users u
+        JOIN public.admin_users au
+          ON au.user_id IS NULL
+         AND au.email IS NOT NULL
+         AND u.email IS NOT NULL
+         AND pg_catalog.lower(au.email) = pg_catalog.lower(u.email)
+        ON CONFLICT (id) DO NOTHING;
+      END IF;
     END IF;
 
     -- Link unlinked admin_users rows to their matching auth.users UUID safely
@@ -163,6 +179,144 @@ GRANT EXECUTE ON FUNCTION public.is_active_admin() TO authenticated, service_rol
 
 REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated, service_role;
+
+-- Ensure dealer helper functions exist with hardened search_path & least-privilege execute grants
+-- (guards against partial prerequisite execution where helper creation was skipped).
+-- CRITICAL: Preserve existing return type (UUID vs TEXT) of public.current_dealer_id() so
+-- all existing RLS policies depending on current_dealer_id() remain intact without DROP FUNCTION.
+DO $$
+DECLARE
+  v_existing_ret TEXT;
+  v_col_type TEXT;
+BEGIN
+  SELECT pg_catalog.format_type(p.prorettype, NULL)
+  INTO v_existing_ret
+  FROM pg_catalog.pg_proc p
+  JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+  WHERE n.nspname = 'public'
+    AND p.proname = 'current_dealer_id'
+    AND p.pronargs = 0
+  LIMIT 1;
+
+  IF v_existing_ret IS NULL AND pg_catalog.to_regclass('public.dealer_accounts') IS NOT NULL THEN
+    SELECT c.data_type
+    INTO v_col_type
+    FROM information_schema.columns c
+    WHERE c.table_schema = 'public'
+      AND c.table_name = 'dealer_accounts'
+      AND c.column_name = 'dealer_id'
+    LIMIT 1;
+    v_existing_ret := CASE WHEN v_col_type = 'uuid' THEN 'uuid' ELSE 'text' END;
+  END IF;
+
+  IF v_existing_ret = 'uuid' THEN
+    EXECUTE $fn$
+      CREATE OR REPLACE FUNCTION public.current_dealer_id()
+      RETURNS uuid
+      LANGUAGE plpgsql
+      STABLE
+      SECURITY DEFINER
+      SET search_path = ''
+      AS $body$
+      BEGIN
+        IF pg_catalog.to_regclass('public.dealer_accounts') IS NULL THEN
+          RETURN NULL;
+        END IF;
+        RETURN (
+          SELECT da.dealer_id::UUID
+          FROM public.dealer_accounts da
+          WHERE da.user_id = auth.uid()
+            AND COALESCE(pg_catalog.lower(pg_catalog.to_jsonb(da)->>'account_status'), 'active') <> 'suspended'
+          LIMIT 1
+        );
+      END;
+      $body$;
+    $fn$;
+  ELSE
+    EXECUTE $fn$
+      CREATE OR REPLACE FUNCTION public.current_dealer_id()
+      RETURNS text
+      LANGUAGE plpgsql
+      STABLE
+      SECURITY DEFINER
+      SET search_path = ''
+      AS $body$
+      BEGIN
+        IF pg_catalog.to_regclass('public.dealer_accounts') IS NULL THEN
+          RETURN NULL;
+        END IF;
+        RETURN (
+          SELECT da.dealer_id::TEXT
+          FROM public.dealer_accounts da
+          WHERE da.user_id = auth.uid()
+            AND COALESCE(pg_catalog.lower(pg_catalog.to_jsonb(da)->>'account_status'), 'active') <> 'suspended'
+          LIMIT 1
+        );
+      END;
+      $body$;
+    $fn$;
+  END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION public.is_active_dealer()
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  IF pg_catalog.to_regclass('public.dealer_accounts') IS NULL THEN
+    RETURN false;
+  END IF;
+  RETURN EXISTS (
+    SELECT 1
+    FROM public.dealer_accounts da
+    WHERE da.user_id = auth.uid()
+      AND COALESCE(pg_catalog.lower(pg_catalog.to_jsonb(da)->>'account_status'), 'active') <> 'suspended'
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_approved_dealer()
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  IF pg_catalog.to_regclass('public.dealer_accounts') IS NULL THEN
+    RETURN false;
+  END IF;
+  RETURN EXISTS (
+    SELECT 1
+    FROM public.dealer_accounts da
+    LEFT JOIN public.dealers d ON d.id::TEXT = da.dealer_id::TEXT
+    WHERE da.user_id = auth.uid()
+      AND COALESCE(pg_catalog.lower(pg_catalog.to_jsonb(da)->>'account_status'), 'active') = 'active'
+      AND COALESCE(
+        (pg_catalog.to_jsonb(d)->>'is_verified')::BOOLEAN,
+        (pg_catalog.to_jsonb(d)->>'verified_partner')::BOOLEAN,
+        true
+      ) = true
+      AND COALESCE(
+        NULLIF(pg_catalog.lower(pg_catalog.btrim(pg_catalog.to_jsonb(d)->>'dealer_status')), ''),
+        NULLIF(pg_catalog.lower(pg_catalog.btrim(pg_catalog.to_jsonb(d)->>'status')), ''),
+        'approved'
+      ) = 'approved'
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.current_dealer_id() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.current_dealer_id() TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.is_active_dealer() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_active_dealer() TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.is_approved_dealer() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_approved_dealer() TO authenticated, service_role;
 
 DO $$
 DECLARE
@@ -378,7 +532,11 @@ BEGIN
     USING (public.is_active_admin())
     WITH CHECK (public.is_active_admin());
 
-  IF pg_catalog.to_regproc('public.current_dealer_id()') IS NOT NULL THEN
+  IF pg_catalog.to_regproc('public.current_dealer_id()') IS NOT NULL
+     AND EXISTS (
+       SELECT 1 FROM information_schema.columns c
+       WHERE c.table_schema = 'public' AND c.table_name = 'vehicle_verifications' AND c.column_name = 'car_id'
+     ) THEN
     CREATE POLICY "Dealers read own vehicle verifications" ON public.vehicle_verifications
       FOR SELECT
       TO authenticated
@@ -421,7 +579,11 @@ BEGIN
     USING (public.is_active_admin())
     WITH CHECK (public.is_active_admin());
 
-  IF pg_catalog.to_regproc('public.current_dealer_id()') IS NOT NULL THEN
+  IF pg_catalog.to_regproc('public.current_dealer_id()') IS NOT NULL
+     AND EXISTS (
+       SELECT 1 FROM information_schema.columns c
+       WHERE c.table_schema = 'public' AND c.table_name = 'vehicle_inspections' AND c.column_name = 'car_id'
+     ) THEN
     CREATE POLICY "Dealers read own vehicle inspections" ON public.vehicle_inspections
       FOR SELECT
       TO authenticated
@@ -464,7 +626,11 @@ BEGIN
     USING (public.is_active_admin())
     WITH CHECK (public.is_active_admin());
 
-  IF pg_catalog.to_regproc('public.current_dealer_id()') IS NOT NULL THEN
+  IF pg_catalog.to_regproc('public.current_dealer_id()') IS NOT NULL
+     AND EXISTS (
+       SELECT 1 FROM information_schema.columns c
+       WHERE c.table_schema = 'public' AND c.table_name = 'viewings' AND c.column_name = 'car_id'
+     ) THEN
     CREATE POLICY "Dealers view own car viewings" ON public.viewings
       FOR SELECT
       TO authenticated
@@ -501,11 +667,16 @@ BEGIN
   REVOKE ALL ON public.favorites FROM PUBLIC, anon;
   GRANT SELECT, INSERT, DELETE ON public.favorites TO authenticated;
 
-  CREATE POLICY "Users manage own favorites" ON public.favorites
-    FOR ALL
-    TO authenticated
-    USING (user_id = auth.uid())
-    WITH CHECK (user_id = auth.uid());
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns c
+    WHERE c.table_schema = 'public' AND c.table_name = 'favorites' AND c.column_name = 'user_id'
+  ) THEN
+    CREATE POLICY "Users manage own favorites" ON public.favorites
+      FOR ALL
+      TO authenticated
+      USING (user_id = auth.uid())
+      WITH CHECK (user_id = auth.uid());
+  END IF;
 
   CREATE POLICY "Admins read favorites" ON public.favorites
     FOR SELECT
@@ -534,11 +705,16 @@ BEGIN
   REVOKE ALL ON public.saved_searches FROM PUBLIC, anon;
   GRANT SELECT, INSERT, UPDATE, DELETE ON public.saved_searches TO authenticated;
 
-  CREATE POLICY "Users manage own saved searches" ON public.saved_searches
-    FOR ALL
-    TO authenticated
-    USING (user_id = auth.uid())
-    WITH CHECK (user_id = auth.uid());
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns c
+    WHERE c.table_schema = 'public' AND c.table_name = 'saved_searches' AND c.column_name = 'user_id'
+  ) THEN
+    CREATE POLICY "Users manage own saved searches" ON public.saved_searches
+      FOR ALL
+      TO authenticated
+      USING (user_id = auth.uid())
+      WITH CHECK (user_id = auth.uid());
+  END IF;
 
   CREATE POLICY "Admins read saved searches" ON public.saved_searches
     FOR SELECT
@@ -612,12 +788,17 @@ BEGIN
       FOR ALL TO authenticated
       USING (public.is_active_admin())
       WITH CHECK (public.is_active_admin());
-    CREATE POLICY "Dealers read own agreement" ON public.commission_agreements
-      FOR SELECT TO authenticated
-      USING (
-        public.current_dealer_id() IS NOT NULL
-        AND dealer_id::TEXT = public.current_dealer_id()::TEXT
-      );
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns c
+      WHERE c.table_schema = 'public' AND c.table_name = 'commission_agreements' AND c.column_name = 'dealer_id'
+    ) THEN
+      CREATE POLICY "Dealers read own agreement" ON public.commission_agreements
+        FOR SELECT TO authenticated
+        USING (
+          public.current_dealer_id() IS NOT NULL
+          AND dealer_id::TEXT = public.current_dealer_id()::TEXT
+        );
+    END IF;
   END IF;
 
   IF pg_catalog.to_regclass('public.dealer_business_profiles') IS NOT NULL
@@ -634,16 +815,21 @@ BEGIN
       FOR ALL TO authenticated
       USING (public.is_active_admin())
       WITH CHECK (public.is_active_admin());
-    CREATE POLICY "Dealers manage own business profile" ON public.dealer_business_profiles
-      FOR ALL TO authenticated
-      USING (
-        public.current_dealer_id() IS NOT NULL
-        AND dealer_id::TEXT = public.current_dealer_id()::TEXT
-      )
-      WITH CHECK (
-        public.current_dealer_id() IS NOT NULL
-        AND dealer_id::TEXT = public.current_dealer_id()::TEXT
-      );
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns c
+      WHERE c.table_schema = 'public' AND c.table_name = 'dealer_business_profiles' AND c.column_name = 'dealer_id'
+    ) THEN
+      CREATE POLICY "Dealers manage own business profile" ON public.dealer_business_profiles
+        FOR ALL TO authenticated
+        USING (
+          public.current_dealer_id() IS NOT NULL
+          AND dealer_id::TEXT = public.current_dealer_id()::TEXT
+        )
+        WITH CHECK (
+          public.current_dealer_id() IS NOT NULL
+          AND dealer_id::TEXT = public.current_dealer_id()::TEXT
+        );
+    END IF;
   END IF;
 
   IF pg_catalog.to_regclass('public.dealer_addresses') IS NOT NULL
@@ -660,16 +846,21 @@ BEGIN
       FOR ALL TO authenticated
       USING (public.is_active_admin())
       WITH CHECK (public.is_active_admin());
-    CREATE POLICY "Dealers manage own address" ON public.dealer_addresses
-      FOR ALL TO authenticated
-      USING (
-        public.current_dealer_id() IS NOT NULL
-        AND dealer_id::TEXT = public.current_dealer_id()::TEXT
-      )
-      WITH CHECK (
-        public.current_dealer_id() IS NOT NULL
-        AND dealer_id::TEXT = public.current_dealer_id()::TEXT
-      );
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns c
+      WHERE c.table_schema = 'public' AND c.table_name = 'dealer_addresses' AND c.column_name = 'dealer_id'
+    ) THEN
+      CREATE POLICY "Dealers manage own address" ON public.dealer_addresses
+        FOR ALL TO authenticated
+        USING (
+          public.current_dealer_id() IS NOT NULL
+          AND dealer_id::TEXT = public.current_dealer_id()::TEXT
+        )
+        WITH CHECK (
+          public.current_dealer_id() IS NOT NULL
+          AND dealer_id::TEXT = public.current_dealer_id()::TEXT
+        );
+    END IF;
   END IF;
 
   IF pg_catalog.to_regclass('public.dealer_accounts') IS NOT NULL THEN
@@ -707,13 +898,18 @@ BEGIN
     LOOP
       EXECUTE format('DROP POLICY IF EXISTS %I ON public.notifications', v_pol.policyname);
     END LOOP;
-    CREATE POLICY "Users read own notifications" ON public.notifications
-      FOR SELECT TO authenticated
-      USING (user_id = auth.uid());
-    CREATE POLICY "Users update own notifications" ON public.notifications
-      FOR UPDATE TO authenticated
-      USING (user_id = auth.uid())
-      WITH CHECK (user_id = auth.uid());
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns c
+      WHERE c.table_schema = 'public' AND c.table_name = 'notifications' AND c.column_name = 'user_id'
+    ) THEN
+      CREATE POLICY "Users read own notifications" ON public.notifications
+        FOR SELECT TO authenticated
+        USING (user_id = auth.uid());
+      CREATE POLICY "Users update own notifications" ON public.notifications
+        FOR UPDATE TO authenticated
+        USING (user_id = auth.uid())
+        WITH CHECK (user_id = auth.uid());
+    END IF;
   END IF;
 
   IF pg_catalog.to_regclass('public.buyer_inquiries') IS NOT NULL THEN
@@ -736,7 +932,11 @@ BEGIN
       USING (public.is_active_admin())
       WITH CHECK (public.is_active_admin());
 
-    IF pg_catalog.to_regproc('public.current_dealer_id()') IS NOT NULL THEN
+    IF pg_catalog.to_regproc('public.current_dealer_id()') IS NOT NULL
+       AND EXISTS (
+         SELECT 1 FROM information_schema.columns c
+         WHERE c.table_schema = 'public' AND c.table_name = 'buyer_inquiries' AND c.column_name = 'car_id'
+       ) THEN
       CREATE POLICY "Dealers view inquiries for own cars" ON public.buyer_inquiries
         FOR SELECT TO authenticated
         USING (
@@ -793,7 +993,11 @@ BEGIN
     ALTER TABLE public.sales ENABLE ROW LEVEL SECURITY;
     REVOKE ALL ON public.sales FROM PUBLIC, anon;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.sales TO authenticated;
-    DROP POLICY IF EXISTS "Admins full access sales" ON public.sales;
+    FOR v_pol IN
+      SELECT policyname FROM pg_policies WHERE schemaname = 'public' AND tablename = 'sales'
+    LOOP
+      EXECUTE format('DROP POLICY IF EXISTS %I ON public.sales', v_pol.policyname);
+    END LOOP;
     CREATE POLICY "Admins full access sales" ON public.sales
       FOR ALL TO authenticated
       USING (public.is_active_admin())
@@ -804,7 +1008,11 @@ BEGIN
     ALTER TABLE public.commissions ENABLE ROW LEVEL SECURITY;
     REVOKE ALL ON public.commissions FROM PUBLIC, anon;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.commissions TO authenticated;
-    DROP POLICY IF EXISTS "Admins full access commissions" ON public.commissions;
+    FOR v_pol IN
+      SELECT policyname FROM pg_policies WHERE schemaname = 'public' AND tablename = 'commissions'
+    LOOP
+      EXECUTE format('DROP POLICY IF EXISTS %I ON public.commissions', v_pol.policyname);
+    END LOOP;
     CREATE POLICY "Admins full access commissions" ON public.commissions
       FOR ALL TO authenticated
       USING (public.is_active_admin())
@@ -816,15 +1024,30 @@ BEGIN
     REVOKE ALL ON public.commission_rules FROM PUBLIC, anon;
     GRANT SELECT ON public.commission_rules TO anon, authenticated;
     GRANT INSERT, UPDATE, DELETE ON public.commission_rules TO authenticated;
-    DROP POLICY IF EXISTS "Admins manage commission rules" ON public.commission_rules;
+    FOR v_pol IN
+      SELECT policyname FROM pg_policies WHERE schemaname = 'public' AND tablename = 'commission_rules'
+    LOOP
+      EXECUTE format('DROP POLICY IF EXISTS %I ON public.commission_rules', v_pol.policyname);
+    END LOOP;
     CREATE POLICY "Admins manage commission rules" ON public.commission_rules
       FOR ALL TO authenticated
       USING (public.is_active_admin())
       WITH CHECK (public.is_active_admin());
-    DROP POLICY IF EXISTS "Public read active commission rules" ON public.commission_rules;
-    CREATE POLICY "Public read active commission rules" ON public.commission_rules
-      FOR SELECT TO anon, authenticated
-      USING (is_active = true);
+
+    -- Live production schema uses commission_rules.active; fresh installs may use is_active.
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns c
+      WHERE c.table_schema = 'public' AND c.table_name = 'commission_rules' AND c.column_name = 'active'
+    ) THEN
+      EXECUTE 'CREATE POLICY "Public read active commission rules" ON public.commission_rules FOR SELECT TO anon, authenticated USING (active = true)';
+    ELSIF EXISTS (
+      SELECT 1 FROM information_schema.columns c
+      WHERE c.table_schema = 'public' AND c.table_name = 'commission_rules' AND c.column_name = 'is_active'
+    ) THEN
+      EXECUTE 'CREATE POLICY "Public read active commission rules" ON public.commission_rules FOR SELECT TO anon, authenticated USING (is_active = true)';
+    ELSE
+      RAISE WARNING 'Skipped public read policy on public.commission_rules: neither active nor is_active column was found.';
+    END IF;
   END IF;
 
   IF pg_catalog.to_regclass('public.knowledge_base') IS NOT NULL THEN
@@ -833,12 +1056,15 @@ BEGIN
     REVOKE ALL ON public.knowledge_base FROM PUBLIC, anon;
     GRANT SELECT ON public.knowledge_base TO anon, authenticated;
     GRANT INSERT, UPDATE, DELETE ON public.knowledge_base TO authenticated;
-    DROP POLICY IF EXISTS "Admins manage knowledge base" ON public.knowledge_base;
+    FOR v_pol IN
+      SELECT policyname FROM pg_policies WHERE schemaname = 'public' AND tablename = 'knowledge_base'
+    LOOP
+      EXECUTE format('DROP POLICY IF EXISTS %I ON public.knowledge_base', v_pol.policyname);
+    END LOOP;
     CREATE POLICY "Admins manage knowledge base" ON public.knowledge_base
       FOR ALL TO authenticated
       USING (public.is_active_admin())
       WITH CHECK (public.is_active_admin());
-    DROP POLICY IF EXISTS "Public and dealers query knowledge base" ON public.knowledge_base;
     CREATE POLICY "Public and dealers query knowledge base" ON public.knowledge_base
       FOR SELECT TO anon, authenticated
       USING (status = 'approved');

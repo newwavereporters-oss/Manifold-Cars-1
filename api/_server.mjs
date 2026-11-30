@@ -148,7 +148,6 @@ function evaluateAdminRow(row) {
 async function verifyActiveAdmin(supabase, user) {
   const adminClient = getSupabaseAdminClient();
   const lookupClient = adminClient ?? supabase;
-  const verifiedEmail = typeof user.email === "string" && user.email.trim().length > 0 ? user.email.trim().toLowerCase() : null;
   const diagnosticReasons = [];
   try {
     const uidLookup = await lookupClient.from("admin_users").select("*").eq("user_id", user.id).limit(10);
@@ -167,37 +166,6 @@ async function verifyActiveAdmin(supabase, user) {
       }
     } else {
       diagnosticReasons.push("uid_not_found");
-    }
-    if (verifiedEmail) {
-      const emailLookup = await lookupClient.from("admin_users").select("*").ilike("email", verifiedEmail).limit(10);
-      if (emailLookup.error) {
-        diagnosticReasons.push(`email_query_err:${emailLookup.error.code || emailLookup.error.message}`);
-      } else if (Array.isArray(emailLookup.data) && emailLookup.data.length > 0) {
-        for (const row of emailLookup.data) {
-          if (row.user_id && String(row.user_id) !== user.id) {
-            diagnosticReasons.push("email_row_user_id_mismatch");
-            continue;
-          }
-          const evalRes = evaluateAdminRow(row);
-          if (!evalRes.isAuthorized) {
-            if (evalRes.rejectReason) {
-              diagnosticReasons.push(`email_row_${evalRes.rejectReason}`);
-            }
-            continue;
-          }
-          if (!row.user_id && row.id) {
-            try {
-              await lookupClient.from("admin_users").update({ user_id: user.id }).eq("id", row.id).is("user_id", null);
-            } catch {
-            }
-          }
-          return { isAdmin: true, role: evalRes.role };
-        }
-      } else {
-        diagnosticReasons.push("email_not_found");
-      }
-    } else {
-      diagnosticReasons.push("no_verified_email");
     }
     try {
       const activeRpc = await supabase.rpc("is_active_admin");

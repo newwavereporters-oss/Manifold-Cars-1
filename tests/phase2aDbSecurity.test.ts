@@ -280,7 +280,7 @@ function testPhase2aMigrationPolicyReconciliationMediaStorageAndForceRls() {
     'PERSONA 3: authenticated approved dealer A',
     'PERSONA 4: authenticated approved dealer B',
     'PERSONA 5: editor & inspector',
-    'PERSONA 6: unlinked email attacker',
+    'PERSONA 6: suspended admin & non-admin privilege escalation denial',
     'PERSONA 7: authenticated active admin',
     'PERSONA 8: service_role',
     'pg_policies',
@@ -290,6 +290,19 @@ function testPhase2aMigrationPolicyReconciliationMediaStorageAndForceRls() {
       `phase2a_rls_verification.sql must include section/check: ${expectedSection}`
     );
   }
+  assert.equal(
+    /VALUES\s*\(\s*NULL\b/i.test(pgTestSql),
+    false,
+    'phase2a_rls_verification.sql must NEVER insert NULL user_id into admin_users'
+  );
+  assert.ok(
+    pgTestSql.includes('v_suspended_admin_uid') &&
+      pgTestSql.includes('v_non_admin_uid') &&
+      pgTestSql.includes('INSERT INTO public.admin_users') &&
+      pgTestSql.includes('UPDATE public.admin_users') &&
+      pgTestSql.includes('DELETE FROM public.admin_users'),
+    'phase2a_rls_verification.sql must test non-admin mutation denial and suspended/spoofed UUID checks using valid UUIDs'
+  );
 
   // 7. Verify fresh-install baseline & companion migration fixes from 6-file review
   assert.ok(
@@ -564,10 +577,198 @@ async function testRuntimePublicDealersAndCarsCallers() {
   }
 }
 
+async function testSchemaDriftMigrationResilienceAndCommissionCompatibility() {
+  const schemaSql = readProjectFile('src/db/supabase-schema.sql');
+  const adminFixSql = readProjectFile('src/db/admin-auth-fix.sql');
+  const marketSql = readProjectFile('src/db/market-intelligence-migration.sql');
+  const phase2aSql = readProjectFile('src/db/security-hardening-phase2a.sql');
+  const preflightSql = readProjectFile('src/db/tests/phase2a_schema_preflight_inspect.sql');
+
+  // 1. admin_users must NEVER unconditionally assume email column or ON CONFLICT (email)
+  for (const [name, sql] of [
+    ['src/db/supabase-schema.sql', schemaSql],
+    ['src/db/admin-auth-fix.sql', adminFixSql],
+  ] as const) {
+    assert.equal(
+      sql.includes('INSERT INTO public.admin_users (email,'),
+      false,
+      `${name} must NOT unconditionally INSERT INTO public.admin_users (email, ...)`
+    );
+    assert.equal(
+      sql.includes('ON CONFLICT (email)'),
+      false,
+      `${name} must NOT rely on ON CONFLICT (email) on public.admin_users`
+    );
+    assert.ok(
+      sql.includes('FROM auth.users') && sql.includes('newwavereporters@gmail.com'),
+      `${name} must resolve lead administrator UUID from auth.users`
+    );
+    assert.ok(
+      sql.includes("column_name = 'email'"),
+      `${name} must inspect information_schema.columns before referencing admin_users.email`
+    );
+  }
+
+  assert.equal(
+    schemaSql.includes('\nCREATE INDEX IF NOT EXISTS idx_admin_users_email'),
+    false,
+    'supabase-schema.sql must guard idx_admin_users_email with column existence check'
+  );
+
+  // 2. market_data_sources CHECK constraint preservation & canonical source_type reconciliation
+  assert.ok(
+    marketSql.includes('market_data_sources_source_type_check') &&
+      marketSql.includes("pg_catalog.regexp_matches(v_con.def") &&
+      marketSql.includes("'marketplace'") &&
+      marketSql.includes("'classifieds'") &&
+      marketSql.includes("'dealer_site'") &&
+      marketSql.includes('ADD CONSTRAINT market_data_sources_source_type_check'),
+    'market-intelligence-migration.sql must preserve existing constraint values and recreate market_data_sources_source_type_check'
+  );
+  assert.ok(
+    marketSql.includes('crawl_frequency_hours') &&
+      marketSql.includes('fetch_settings') &&
+      marketSql.includes('created_by') &&
+      marketSql.includes('updated_by'),
+    'market-intelligence-migration.sql must ensure expected market_data_sources columns exist'
+  );
+
+  // 3. commission_rules.active vs is_active + helper existence + dynamic drops in Phase 2A
+  for (const [name, sql] of [
+    ['src/db/security-hardening-phase2a.sql', phase2aSql],
+    ['src/db/supabase-schema.sql', schemaSql],
+  ] as const) {
+    assert.equal(
+      /\n\s*USING\s*\(\s*is_active\s*=\s*true\s*\)/.test(sql),
+      false,
+      `${name} must NOT hardcode unguarded USING (is_active = true) on commission_rules`
+    );
+    assert.ok(
+      sql.includes("column_name = 'active'") &&
+        sql.includes('USING (active = true)') &&
+        sql.includes('USING (is_active = true)'),
+      `${name} must support both commission_rules.active and commission_rules.is_active`
+    );
+  }
+
+  for (const [name, sql] of [
+    ['src/db/security-hardening-phase2a.sql', phase2aSql],
+    ['src/db/supabase-schema.sql', schemaSql],
+  ] as const) {
+    assert.ok(
+      sql.includes('CREATE OR REPLACE FUNCTION public.current_dealer_id()') &&
+        sql.includes('pg_catalog.format_type(p.prorettype, NULL)') &&
+        sql.includes('RETURNS uuid') &&
+        sql.includes('REVOKE ALL ON FUNCTION public.current_dealer_id() FROM PUBLIC, anon'),
+      `${name} must inspect existing current_dealer_id() return type and preserve RETURNS uuid without dropping`
+    );
+    assert.equal(
+      /DROP\s+FUNCTION\s+(IF\s+EXISTS\s+)?public\.current_dealer_id/i.test(sql),
+      false,
+      `${name} must NOT drop public.current_dealer_id() (or use CASCADE)`
+    );
+  }
+
+  assert.ok(
+    phase2aSql.includes('CREATE OR REPLACE FUNCTION public.is_approved_dealer()'),
+    'security-hardening-phase2a.sql must ensure dealer helper functions exist before conditional policies'
+  );
+
+  for (const tbl of ['sales', 'commissions', 'commission_rules', 'knowledge_base']) {
+    assert.ok(
+      phase2aSql.includes(`tablename = '${tbl}'`) &&
+        phase2aSql.includes(`DROP POLICY IF EXISTS %I ON public.${tbl}`),
+      `security-hardening-phase2a.sql must dynamically drop ALL pg_policies on public.${tbl}`
+    );
+  }
+
+  // 4. Read-only preflight inspection script contains zero write statements & covers current_dealer_id / admin_users
+  assert.equal(
+    /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE)\b/i.test(preflightSql),
+    false,
+    'phase2a_schema_preflight_inspect.sql must be strictly read-only'
+  );
+  assert.ok(
+    preflightSql.includes('pg_catalog.format_type(p.prorettype, NULL)') &&
+      preflightSql.includes('pg_catalog.pg_depend') &&
+      preflightSql.includes('c.is_nullable'),
+    'phase2a_schema_preflight_inspect.sql must inspect current_dealer_id return type, dependencies, and admin_users.user_id nullability'
+  );
+
+  // 5. CommissionService runtime compatibility when DB returns active instead of is_active
+  const prevUrl = process.env.VITE_SUPABASE_URL;
+  const prevKey = process.env.VITE_SUPABASE_ANON_KEY;
+  process.env.VITE_SUPABASE_URL = 'https://demo-commission.supabase.co';
+  process.env.VITE_SUPABASE_ANON_KEY = 'anon-demo-key';
+
+  try {
+    const { supabase } = await import('../src/lib/supabase');
+    const { commissionService } = await import('../src/services/commissionService');
+    const originalFrom = supabase.from.bind(supabase);
+    try {
+      (supabase as any).from = (table: string) => {
+        assert.equal(table, 'commission_rules');
+        return {
+          select: () => ({
+            order: async () => ({
+              data: [
+                {
+                  id: 'crule-live-1',
+                  name: 'Live Active Tier',
+                  min_price: 5000000,
+                  max_price: 20000000,
+                  commission_percentage: 2.0,
+                  fixed_fee: 0,
+                  currency: 'NGN',
+                  active: true,
+                  effective_from: '2024-01-01T00:00:00Z',
+                  effective_until: null,
+                },
+                {
+                  id: 'crule-live-2',
+                  name: 'Live Inactive Tier',
+                  min_price: 20000001,
+                  max_price: null,
+                  commission_percentage: 1.0,
+                  fixed_fee: 0,
+                  currency: 'NGN',
+                  active: false,
+                  effective_from: '2024-01-01T00:00:00Z',
+                  effective_until: null,
+                },
+              ],
+              error: null,
+            }),
+          }),
+        };
+      };
+
+      const allRules = await commissionService.getRules(true);
+      assert.equal(allRules.length, 2);
+      assert.equal(allRules[0].is_active, true, 'row.active=true must map to is_active=true');
+      assert.equal(allRules[1].is_active, false, 'row.active=false must map to is_active=false');
+
+      const activeRules = await commissionService.getActiveRules('NGN');
+      assert.equal(activeRules.length, 1);
+      assert.equal(activeRules[0].id, 'crule-live-1');
+    } finally {
+      (supabase as any).from = originalFrom;
+    }
+  } finally {
+    if (prevUrl === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.VITE_SUPABASE_ANON_KEY;
+    else process.env.VITE_SUPABASE_ANON_KEY = prevKey;
+  }
+
+  console.log('✓ Schema-drift migration resilience & commission_rules.active compatibility checks passed');
+}
+
 async function main() {
   testHardenedUuidOnlyAdminAuthAcrossSqlAndTs();
   testPhase2aMigrationPolicyReconciliationMediaStorageAndForceRls();
   await testRuntimePublicDealersAndCarsCallers();
+  await testSchemaDriftMigrationResilienceAndCommissionCompatibility();
   console.log('\nALL PHASE 2A DATABASE SECURITY REGRESSION TESTS PASSED.');
 }
 
