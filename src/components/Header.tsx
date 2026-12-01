@@ -100,6 +100,8 @@ export const Header: React.FC<HeaderProps> = ({
     { label: 'Marketplace', route: '/car-marketplace' },
     { label: '3D World', route: '/3d-world' },
     { label: 'Dealers', route: '/dealers' },
+    { label: 'About', route: '/about' },
+    { label: 'Partners', route: '/partners' },
   ];
 
   const exploreMenuLinks = [
@@ -113,7 +115,9 @@ export const Header: React.FC<HeaderProps> = ({
     { label: 'Car Hunt', route: '/car-hunt' },
     { label: 'Reviews', route: '/reviews' },
     { label: 'Sell a Car', route: '/sell-a-car' },
+    { label: 'Services', route: '/services' },
     { label: 'About', route: '/about' },
+    { label: 'Partners', route: '/partners' },
   ];
 
   const isRouteActive = (route: string) =>
@@ -195,7 +199,7 @@ export const Header: React.FC<HeaderProps> = ({
 
             {/* Zone 2: Clean Desktop Primary Destinations */}
             <nav
-              className="hidden lg:flex items-center gap-7"
+              className="hidden lg:flex items-center gap-5 xl:gap-7"
               aria-label="Primary Navigation"
             >
               {primaryDesktopLinks.map((item) => {

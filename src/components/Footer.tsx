@@ -195,6 +195,22 @@ export const Footer: React.FC<FooterProps> = ({ navigate, onFilterBrand, onOpenA
               </li>
               <li>
                 <button
+                  onClick={() => handleNav('/about')}
+                  className="hover:text-white transition-colors"
+                >
+                  About MANIFOLD
+                </button>
+              </li>
+              <li>
+                <button
+                  onClick={() => handleNav('/partners')}
+                  className="hover:text-white transition-colors text-gray-200 font-medium"
+                >
+                  Partnerships
+                </button>
+              </li>
+              <li>
+                <button
                   onClick={() => handleNav('/reviews')}
                   className="hover:text-white transition-colors"
                 >
@@ -302,6 +318,12 @@ export const Footer: React.FC<FooterProps> = ({ navigate, onFilterBrand, onOpenA
               className="hover:text-white transition-colors"
             >
               About Us
+            </button>
+            <button
+              onClick={() => handleNav('/partners')}
+              className="hover:text-white transition-colors"
+            >
+              Partners
             </button>
             {!isGamePlayer && (
               <>

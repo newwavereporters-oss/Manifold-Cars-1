@@ -12,6 +12,7 @@ import { ReviewsPage } from './pages/ReviewsPage';
 import { SellCarPage } from './pages/SellCarPage';
 import { ServicesPage } from './pages/ServicesPage';
 import { AboutPage } from './pages/AboutPage';
+import { PartnersPage } from './pages/PartnersPage';
 import { AdminLoginPage } from './pages/admin/AdminLoginPage';
 import { AdminDashboardPage } from './pages/admin/AdminDashboardPage';
 import { AdminEditCarPage } from './pages/admin/AdminEditCarPage';
@@ -523,6 +524,10 @@ export function App() {
 
         {routeState.isKnownRoute && currentRoute === '/about' && (
           <AboutPage navigate={navigate} onOpenInquiry={() => handleOpenInquiry()} />
+        )}
+
+        {routeState.isKnownRoute && currentRoute === '/partners' && (
+          <PartnersPage navigate={navigate} />
         )}
       </main>
 

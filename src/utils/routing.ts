@@ -25,6 +25,7 @@ const KNOWN_PUBLIC_EXACT = new Set([
   '/sell-a-car',
   '/services',
   '/about',
+  '/partners',
 ]);
 
 const RESERVED_ROOT_SEGMENTS = new Set([
@@ -43,6 +44,7 @@ const RESERVED_ROOT_SEGMENTS = new Set([
   'sell-a-car',
   'services',
   'about',
+  'partners',
   'favicon.ico',
   'robots.txt',
   'sitemap.xml',

@@ -1,95 +1,216 @@
 import React from 'react';
-import { ShieldCheck, Video, Users, CheckCircle2, PhoneCall } from 'lucide-react';
+import { ArrowRight, ArrowUpRight, Link2, Smartphone, Gamepad2 } from 'lucide-react';
+import heroDealershipBanner from '../assets/images/hero_manifold_dealership_1791137893826.jpg';
+import { EcosystemGrid } from '../components/EcosystemGrid';
+import { PARTNERSHIP_WHATSAPP_URL } from '../constants/ecosystem';
+import { usePageSeo } from '../utils/seo';
 
 interface AboutPageProps {
   navigate: (route: string) => void;
-  onOpenInquiry: () => void;
+  onOpenInquiry?: () => void;
 }
 
-export const AboutPage: React.FC<AboutPageProps> = ({ navigate, onOpenInquiry }) => {
+const APPROACH_PRINCIPLES = [
+  {
+    icon: Link2,
+    title: 'Connectivity',
+    description:
+      'Bringing together vehicle discovery, service networks, security integration, and interactive engagement so drivers and industry partners do not have to rely on disconnected tools.',
+  },
+  {
+    icon: Smartphone,
+    title: 'Accessibility',
+    description:
+      'Designing clear mobile-first browsing, structured vehicle details, and straightforward enquiry flows built for everyday buyers, dealers, and service providers.',
+  },
+  {
+    icon: Gamepad2,
+    title: 'Engagement',
+    description:
+      'Using video walkarounds and interactive 3D driving experiences to keep automotive discovery engaging, memorable, and informative beyond a standard listing page.',
+  },
+];
+
+export const AboutPage: React.FC<AboutPageProps> = ({ navigate }) => {
+  usePageSeo({
+    title: 'About MANIFOLD | A Connected Automotive Ecosystem',
+    description:
+      'Discover MANIFOLD Auto Ecosystem and our vision to connect vehicle buyers, sellers, automotive service providers, vehicle security, and interactive driving experiences.',
+  });
+
   return (
-    <div className="min-h-screen bg-[#F7F8FA] pt-24 pb-20">
-      <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 space-y-12">
-        <div className="flex items-center gap-2 text-xs text-gray-500 mb-2">
-          <button onClick={() => navigate('/')} className="hover:text-gray-900">
-            Home
-          </button>
-          <span>/</span>
-          <span className="text-gray-900 font-medium">About MANIFOLD</span>
+    <div className="min-h-screen bg-[#F7F8FA] text-[#111827]">
+      {/* Section A: About MANIFOLD */}
+      <section className="relative bg-[#071A2B] text-white pt-28 pb-16 sm:pt-32 sm:pb-20 overflow-hidden border-b border-white/10">
+        <div className="absolute inset-0 z-0">
+          <img
+            src={heroDealershipBanner}
+            alt="MANIFOLD Automotive Showroom"
+            className="w-full h-full object-cover object-center brightness-40"
+          />
+          <div className="absolute inset-0 bg-gradient-to-r from-[#071A2B] via-[#071A2B]/90 to-[#071A2B]/75" />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#071A2B] via-transparent to-[#071A2B]/45" />
         </div>
 
-        {/* Hero */}
-        <div className="bg-[#071A2B] text-white rounded-2xl p-8 sm:p-12 border border-white/10 shadow-xl space-y-4">
-          <span className="text-xs font-extrabold uppercase tracking-[0.25em] text-[#EF233C]">
-            FIND · VERIFY · DRIVE
-          </span>
-          <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight font-display">
-            The Story Behind MANIFOLD
-          </h1>
-          <p className="text-sm sm:text-base text-gray-300 leading-relaxed max-w-2xl">
-            Buying a car in Nigeria has historically been riddled with guesswork, hidden accident
-            damage, forged customs declarations, and high-pressure unvetted dealers. MANIFOLD was
-            founded to transform automotive discovery through real video reviews, physical
-            verifications, and an obsessive concierge buying model.
-          </p>
-        </div>
-
-        {/* Core Pillars */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-          <div className="bg-white p-6 rounded-xl border border-gray-200 shadow-sm space-y-2">
-            <Video className="w-6 h-6 text-[#EF233C]" />
-            <h3 className="text-sm font-bold uppercase text-[#071A2B]">Video-First Media</h3>
-            <p className="text-xs text-gray-600 leading-relaxed">
-              We never rely on misleading Photoshop stills. Every listed vehicle undergoes a video
-              inspection walkaround with engine sound and cold start.
-            </p>
-          </div>
-
-          <div className="bg-white p-6 rounded-xl border border-gray-200 shadow-sm space-y-2">
-            <ShieldCheck className="w-6 h-6 text-[#EF233C]" />
-            <h3 className="text-sm font-bold uppercase text-[#071A2B]">Physical Verification</h3>
-            <p className="text-xs text-gray-600 leading-relaxed">
-              We visit physical car dealerships in Lagos and Abuja, check chassis VINs, test paint
-              thickness, and audit customs single-goods declarations.
-            </p>
-          </div>
-
-          <div className="bg-white p-6 rounded-xl border border-gray-200 shadow-sm space-y-2">
-            <Users className="w-6 h-6 text-[#EF233C]" />
-            <h3 className="text-sm font-bold uppercase text-[#071A2B]">The Buyer Belongs to Us</h3>
-            <p className="text-xs text-gray-600 leading-relaxed">
-              We never post raw dealer numbers. MANIFOLD acts as your personal concierge, arranging
-              viewings, negotiating fair pricing, and ensuring peaceful handover.
-            </p>
-          </div>
-        </div>
-
-        {/* Contact info card */}
-        <div className="bg-white rounded-xl border border-gray-200 p-8 shadow-sm space-y-4">
-          <h2 className="text-lg font-bold text-[#071A2B] font-display uppercase">
-            Get In Touch With MANIFOLD
-          </h2>
-          <p className="text-xs sm:text-sm text-gray-600">
-            For vehicle enquiries, dealer partnerships, or media inquiries:
-          </p>
-          <div className="text-xs text-gray-700 space-y-2">
-            <p><strong>Headquarters:</strong> Lekki Phase 1, Lagos, Nigeria</p>
-            <p><strong>Abuja Branch:</strong> Maitama District, Abuja, FCT</p>
-            <p><strong>Email:</strong> concierge@manifold.ng</p>
-            <p><strong>YouTube:</strong> youtube.com/@manifoldcars</p>
-          </div>
-
-          <div className="pt-4 border-t border-gray-100">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 relative z-10 space-y-6">
+          <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-xs text-gray-400">
             <button
-              onClick={onOpenInquiry}
-              className="px-6 py-3 bg-[#EF233C] hover:bg-[#d91b32] text-white text-xs font-bold uppercase tracking-wider rounded shadow transition flex items-center gap-2"
+              type="button"
+              onClick={() => navigate('/car-marketplace')}
+              className="hover:text-white transition-colors cursor-pointer"
             >
-              <PhoneCall className="w-4 h-4" />
-              <span>Talk to MANIFOLD</span>
+              Home
             </button>
+            <span>/</span>
+            <span className="text-gray-200 font-medium">About MANIFOLD</span>
+          </nav>
+
+          <div className="max-w-3xl space-y-5">
+            <p className="text-xs font-extrabold uppercase tracking-[0.22em] text-[#EF233C]">
+              About MANIFOLD · Find · Verify · Drive
+            </p>
+            <h1 className="text-3xl sm:text-5xl font-extrabold tracking-tight leading-[1.08] font-display text-balance">
+              A Connected Automotive Ecosystem Built for the Way We Move
+            </h1>
+            <p className="text-base sm:text-lg text-gray-200 leading-relaxed">
+              Car ownership and automotive trade involve far more than a single listing. MANIFOLD is
+              focused on connecting vehicle buyers, sellers, dealerships, service providers, and
+              interactive automotive experiences inside one cohesive platform tailored for Nigeria.
+            </p>
           </div>
         </div>
-      </div>
+      </section>
+
+      {/* Section B: Our Vision */}
+      <section className="py-16 sm:py-20 bg-white border-b border-gray-200">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-start">
+            <div className="lg:col-span-4 space-y-2">
+              <p className="text-xs font-extrabold uppercase tracking-[0.22em] text-[#EF233C]">
+                Long-Term Direction
+              </p>
+              <h2 className="text-2xl sm:text-4xl font-extrabold text-[#071A2B] tracking-tight font-display">
+                Our Vision
+              </h2>
+            </div>
+
+            <div className="lg:col-span-8 space-y-4">
+              <p className="text-base sm:text-lg text-[#071A2B] font-medium leading-relaxed">
+                To make automotive discovery, maintenance coordination, vehicle protection, and brand
+                engagement more connected, transparent, and dependable across Nigeria.
+              </p>
+              <p className="text-sm sm:text-base text-gray-600 leading-relaxed">
+                From the moment someone explores a vehicle to everyday ownership support and future
+                upgrades, our goal is to replace fragmented guesswork with a structured digital
+                ecosystem where buyers, drivers, dealerships, and automotive partners all thrive.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Section C: What We Are Building */}
+      <section className="py-16 sm:py-20 bg-[#F7F8FA] border-b border-gray-200">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-10">
+          <div className="max-w-3xl space-y-3">
+            <p className="text-xs font-extrabold uppercase tracking-[0.22em] text-[#EF233C]">
+              Ecosystem Pillars
+            </p>
+            <h2 className="text-2xl sm:text-4xl font-extrabold text-[#071A2B] tracking-tight font-display">
+              What We Are Building
+            </h2>
+            <p className="text-sm sm:text-base text-gray-600 leading-relaxed">
+              Four core pillars anchor the MANIFOLD Auto Ecosystem, designed to work together across
+              discovery, ownership support, security, and interactive engagement.
+            </p>
+          </div>
+
+          <EcosystemGrid navigate={navigate} />
+        </div>
+      </section>
+
+      {/* Section D: Our Approach */}
+      <section className="py-16 sm:py-20 bg-white border-b border-gray-200">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-10">
+          <div className="max-w-3xl space-y-3">
+            <p className="text-xs font-extrabold uppercase tracking-[0.22em] text-[#EF233C]">
+              Operating Principles
+            </p>
+            <h2 className="text-2xl sm:text-4xl font-extrabold text-[#071A2B] tracking-tight font-display">
+              Our Approach
+            </h2>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+            {APPROACH_PRINCIPLES.map((principle) => {
+              const Icon = principle.icon;
+              return (
+                <article
+                  key={principle.title}
+                  className="bg-[#F7F8FA] rounded-xl border border-gray-200 p-6 sm:p-8 space-y-4"
+                >
+                  <div className="w-11 h-11 rounded-lg bg-white border border-gray-200 text-[#EF233C] flex items-center justify-center">
+                    <Icon className="w-5 h-5" />
+                  </div>
+                  <h3 className="text-lg font-extrabold text-[#071A2B] font-display">
+                    {principle.title}
+                  </h3>
+                  <p className="text-sm text-gray-600 leading-relaxed">{principle.description}</p>
+                </article>
+              );
+            })}
+          </div>
+        </div>
+      </section>
+
+      {/* Section E: Closing CTA */}
+      <section className="py-16 sm:py-20 bg-[#071A2B] text-white">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="rounded-2xl border border-white/15 bg-[#0B2239]/80 p-8 sm:p-12 flex flex-col lg:flex-row lg:items-center justify-between gap-8">
+            <div className="space-y-3 max-w-xl">
+              <p className="text-xs font-extrabold uppercase tracking-[0.22em] text-[#EF233C]">
+                Next Step
+              </p>
+              <h2 className="text-2xl sm:text-4xl font-extrabold tracking-tight font-display text-balance">
+                Explore the MANIFOLD Ecosystem
+              </h2>
+              <p className="text-sm sm:text-base text-gray-300 leading-relaxed">
+                Discover partnership opportunities, browse vehicles on the marketplace, or explore
+                our automotive services and 3D world experience.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => navigate('/partners')}
+                className="inline-flex items-center justify-center gap-2 bg-[#EF233C] hover:bg-[#d91b32] text-white text-xs sm:text-sm font-bold uppercase tracking-wider px-6 py-3.5 rounded-lg shadow-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <span>Explore Partnerships</span>
+                <ArrowRight className="w-4 h-4 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => navigate('/car-marketplace')}
+                className="inline-flex items-center justify-center gap-2 bg-white/10 hover:bg-white/15 text-white border border-white/20 text-xs sm:text-sm font-bold uppercase tracking-wider px-5 py-3.5 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <span>Browse Marketplace</span>
+              </button>
+
+              <a
+                href={PARTNERSHIP_WHATSAPP_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-1.5 text-xs font-bold uppercase tracking-wider text-gray-200 hover:text-white px-2 py-2 transition-colors whitespace-nowrap shrink-0"
+              >
+                <span>Book Partnership Meeting</span>
+                <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
   );
 };
