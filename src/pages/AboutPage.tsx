@@ -165,44 +165,46 @@ export const AboutPage: React.FC<AboutPageProps> = ({ navigate }) => {
 
       {/* Section E: Closing CTA */}
       <section className="py-16 sm:py-20 bg-[#071A2B] text-white">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="rounded-2xl border border-white/15 bg-[#0B2239]/80 p-8 sm:p-12 flex flex-col lg:flex-row lg:items-center justify-between gap-8">
-            <div className="space-y-3 max-w-xl">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="rounded-2xl border border-white/15 bg-[#0B2239]/80 p-6 sm:p-10 xl:p-12 grid grid-cols-1 lg:grid-cols-[minmax(0,45%)_minmax(0,1fr)] gap-8 lg:gap-10 xl:gap-12 items-center">
+            <div className="min-w-0 space-y-3.5">
               <p className="text-xs font-extrabold uppercase tracking-[0.22em] text-[#EF233C]">
                 Next Step
               </p>
-              <h2 className="text-2xl sm:text-4xl font-extrabold tracking-tight font-display text-balance">
+              <h2 className="text-2xl sm:text-4xl font-extrabold tracking-tight leading-[1.12] font-display text-balance max-w-[550px]">
                 Explore the MANIFOLD Ecosystem
               </h2>
-              <p className="text-sm sm:text-base text-gray-300 leading-relaxed">
+              <p className="text-sm sm:text-base text-gray-300 leading-relaxed max-w-[460px]">
                 Discover partnership opportunities, browse vehicles on the marketplace, or explore
                 our automotive services and 3D world experience.
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 shrink-0">
-              <button
-                type="button"
-                onClick={() => navigate('/partners')}
-                className="inline-flex items-center justify-center gap-2 bg-[#EF233C] hover:bg-[#d91b32] text-white text-xs sm:text-sm font-bold uppercase tracking-wider px-6 py-3.5 rounded-lg shadow-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <span>Explore Partnerships</span>
-                <ArrowRight className="w-4 h-4 shrink-0" />
-              </button>
+            <div className="min-w-0 flex flex-col items-stretch sm:items-start lg:items-end gap-4">
+              <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center lg:justify-end gap-3 w-full">
+                <button
+                  type="button"
+                  onClick={() => navigate('/partners')}
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 bg-[#EF233C] hover:bg-[#d91b32] text-white text-xs sm:text-sm font-bold uppercase tracking-wider px-6 py-3.5 rounded-lg shadow-lg transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <span>Explore Partnerships</span>
+                  <ArrowRight className="w-4 h-4 shrink-0" />
+                </button>
 
-              <button
-                type="button"
-                onClick={() => navigate('/car-marketplace')}
-                className="inline-flex items-center justify-center gap-2 bg-white/10 hover:bg-white/15 text-white border border-white/20 text-xs sm:text-sm font-bold uppercase tracking-wider px-5 py-3.5 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <span>Browse Marketplace</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => navigate('/car-marketplace')}
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 bg-white/10 hover:bg-white/15 text-white border border-white/20 text-xs sm:text-sm font-bold uppercase tracking-wider px-5 py-3.5 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <span>Browse Marketplace</span>
+                </button>
+              </div>
 
               <a
                 href={PARTNERSHIP_WHATSAPP_URL}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center justify-center gap-1.5 text-xs font-bold uppercase tracking-wider text-gray-200 hover:text-white px-2 py-2 transition-colors whitespace-nowrap shrink-0"
+                className="w-full sm:w-auto inline-flex items-center justify-center sm:justify-start gap-1.5 text-xs font-bold uppercase tracking-wider text-gray-200 hover:text-white px-2 py-2 transition-colors whitespace-nowrap"
               >
                 <span>Book Partnership Meeting</span>
                 <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
