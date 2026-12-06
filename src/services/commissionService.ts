@@ -1,4 +1,4 @@
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { supabase, checkIsSupabaseConfigured } from '../lib/supabase';
 
 export interface CommissionRule {
   id: string;
@@ -27,8 +27,7 @@ export interface CommissionCalculationResult {
   message?: string;
 }
 
-// Configurable default fallback rules matching Section 5 specifications
-// Used if database is currently unreachable or before table is initialized
+// Read-only fallback reference brackets when database is unconfigured in local preview
 const DEFAULT_COMMISSION_RULES: CommissionRule[] = [
   {
     id: 'crule-tier-1',
@@ -92,23 +91,37 @@ const DEFAULT_COMMISSION_RULES: CommissionRule[] = [
   },
 ];
 
+async function getBearerHeaders(includeJson = false): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  if (includeJson) headers['Content-Type'] = 'application/json';
+  try {
+    const { data } = await supabase.auth.getSession();
+    const token = data?.session?.access_token;
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  } catch {
+    // ignore
+  }
+  return headers;
+}
+
 class CommissionService {
-  private inMemoryRules: CommissionRule[] = [...DEFAULT_COMMISSION_RULES];
+  private cachedRules: CommissionRule[] = [...DEFAULT_COMMISSION_RULES];
   private lastFetchTime = 0;
-  private readonly CACHE_TTL = 30000; // 30 seconds
+  private readonly CACHE_TTL = 30000;
 
   /**
    * Fetches all commission rules from public.commission_rules
-   * Authoritative source of truth is Supabase database
    */
   public async getRules(forceRefresh = false): Promise<CommissionRule[]> {
     const now = Date.now();
-    if (!forceRefresh && this.inMemoryRules.length > 0 && now - this.lastFetchTime < this.CACHE_TTL) {
-      return this.inMemoryRules;
+    if (!forceRefresh && this.cachedRules.length > 0 && now - this.lastFetchTime < this.CACHE_TTL) {
+      return this.cachedRules;
     }
 
-    if (!isSupabaseConfigured) {
-      return this.inMemoryRules;
+    if (!checkIsSupabaseConfigured()) {
+      return this.cachedRules;
     }
 
     try {
@@ -118,7 +131,7 @@ class CommissionService {
         .order('min_price', { ascending: true });
 
       if (error || !data || data.length === 0) {
-        return this.inMemoryRules;
+        return this.cachedRules;
       }
 
       const mapped: CommissionRule[] = data.map((row: any) => ({
@@ -126,7 +139,7 @@ class CommissionService {
         name: row.name || 'Standard Tier',
         min_price: Number(row.min_price) || 0,
         max_price: row.max_price !== null && row.max_price !== undefined ? Number(row.max_price) : null,
-        commission_percentage: Number(row.commission_percentage),
+        commission_percentage: Number(row.commission_percentage ?? 0),
         fixed_fee: Number(row.fixed_fee) || 0,
         currency: row.currency || 'NGN',
         is_active: Boolean(row.is_active ?? row.active ?? true),
@@ -136,18 +149,15 @@ class CommissionService {
         updated_at: row.updated_at,
       }));
 
-      this.inMemoryRules = mapped;
+      this.cachedRules = mapped;
       this.lastFetchTime = now;
       return mapped;
     } catch (err) {
-      console.warn('Failed to fetch commission rules from database, using fallback:', err);
-      return this.inMemoryRules;
+      console.warn('Failed to fetch commission rules from database, using cached rules:', err);
+      return this.cachedRules;
     }
   }
 
-  /**
-   * Retrieves active, currently effective rules
-   */
   public async getActiveRules(currency = 'NGN'): Promise<CommissionRule[]> {
     const all = await this.getRules();
     const now = new Date();
@@ -169,12 +179,7 @@ class CommissionService {
   }
 
   /**
-   * Single authoritative commission calculator
-   * Used by BOTH the Admin Commission Calculator and Dealer Vehicle Pricing Panel
-   *
-   * Formula per Section 6:
-   * commission amount = (vehicle price × applicable commission percentage / 100) + fixed fee
-   * proceeds = vehicle price - commission amount
+   * Read-only UI estimation calculator (authoritative sale calculation executes server-side).
    */
   public async calculateCommission(
     price: number,
@@ -194,7 +199,6 @@ class CommissionService {
 
     const activeRules = await this.getActiveRules(currency);
 
-    // Find the matching rule where price >= min_price AND (max_price IS NULL OR price <= max_price)
     const matchingRule = activeRules.find((rule) => {
       if (price < rule.min_price) return false;
       if (rule.max_price !== null && price > rule.max_price) return false;
@@ -230,174 +234,129 @@ class CommissionService {
   }
 
   /**
-   * Admin Only: Create new commission rule
+   * Admin Only: Create new commission rule via authenticated backend endpoint.
+   * Never returns fake success on database failure.
    */
-  public async createRule(ruleData: Partial<CommissionRule>): Promise<{ data: CommissionRule | null; error: string | null }> {
-    if (!isSupabaseConfigured) {
-      const newRule: CommissionRule = {
-        id: `crule-${Date.now()}`,
-        name: ruleData.name || 'New Tier',
-        min_price: Number(ruleData.min_price) || 0,
-        max_price: ruleData.max_price !== null && ruleData.max_price !== undefined ? Number(ruleData.max_price) : null,
-        commission_percentage: Number(ruleData.commission_percentage) || 1.5,
-        fixed_fee: Number(ruleData.fixed_fee) || 0,
-        currency: ruleData.currency || 'NGN',
-        is_active: ruleData.is_active ?? true,
-        effective_from: ruleData.effective_from || new Date().toISOString(),
-        effective_until: ruleData.effective_until || null,
-        created_at: new Date().toISOString(),
+  public async createRule(
+    ruleData: Partial<CommissionRule>
+  ): Promise<{ data: CommissionRule | null; error: string | null }> {
+    const headers = await getBearerHeaders(true);
+    if (!headers.Authorization) {
+      return {
+        data: null,
+        error: 'Administrator authentication session is required to create commission rules.',
       };
-      this.inMemoryRules.push(newRule);
-      this.inMemoryRules.sort((a, b) => a.min_price - b.min_price);
-      return { data: newRule, error: null };
     }
 
     try {
-      const id = `crule-${Date.now()}`;
-      const payload = {
-        id,
-        name: ruleData.name?.trim() || 'New Tier',
-        min_price: Number(ruleData.min_price) || 0,
-        max_price: ruleData.max_price !== null && ruleData.max_price !== undefined ? Number(ruleData.max_price) : null,
-        commission_percentage: Number(ruleData.commission_percentage),
-        fixed_fee: Number(ruleData.fixed_fee) || 0,
-        currency: ruleData.currency || 'NGN',
-        is_active: ruleData.is_active ?? true,
-        effective_from: ruleData.effective_from || new Date().toISOString(),
-        effective_until: ruleData.effective_until || null,
-      };
+      const res = await fetch('/api/sales/commission-rules', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          name: ruleData.name?.trim() || 'New Tier',
+          min_price: Number(ruleData.min_price) || 0,
+          max_price:
+            ruleData.max_price !== null && ruleData.max_price !== undefined
+              ? Number(ruleData.max_price)
+              : null,
+          commission_percentage: Number(ruleData.commission_percentage ?? 0),
+          fixed_fee: Number(ruleData.fixed_fee) || 0,
+          currency: ruleData.currency || 'NGN',
+          is_active: ruleData.is_active ?? true,
+          effective_from: ruleData.effective_from || new Date().toISOString(),
+          effective_until: ruleData.effective_until || null,
+        }),
+      });
 
-      let { data, error } = await supabase.from('commission_rules').insert(payload).select().single();
-
-      // Compatibility retry when live DB uses commission_rules.active instead of is_active
-      if (
-        error &&
-        (error.code === '42703' ||
-          error.code === 'PGRST204' ||
-          /is_active/i.test(error.message || ''))
-      ) {
-        const { is_active, ...rest } = payload;
-        const retryRes = await supabase
-          .from('commission_rules')
-          .insert({ ...rest, active: is_active })
-          .select()
-          .single();
-        data = retryRes.data;
-        error = retryRes.error;
-      }
-
-      if (error) {
-        // If table does not exist yet in Supabase, update memory safely
-        this.inMemoryRules.push(payload as any);
-        this.inMemoryRules.sort((a, b) => a.min_price - b.min_price);
-        return { data: payload as any, error: null };
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          data: null,
+          error: payload?.error || `Failed to create commission rule (${res.status}).`,
+        };
       }
 
       await this.getRules(true);
-      return {
-        data: data
-          ? { ...(data as any), is_active: Boolean((data as any).is_active ?? (data as any).active ?? payload.is_active) }
-          : null,
-        error: null,
-      };
+      return { data: payload.rule || null, error: null };
     } catch (err: any) {
-      return { data: null, error: err.message || 'Failed to create commission rule.' };
+      return { data: null, error: err?.message || 'Failed to create commission rule.' };
     }
   }
 
   /**
-   * Admin Only: Update an existing commission rule
+   * Admin Only: Update an existing commission rule via authenticated backend endpoint.
+   * Never returns fake success on database failure.
    */
   public async updateRule(
     id: string,
     updates: Partial<CommissionRule>
   ): Promise<{ data: CommissionRule | null; error: string | null }> {
-    const cleanUpdates: any = {
-      ...updates,
-      updated_at: new Date().toISOString(),
-    };
-    if (updates.min_price !== undefined) cleanUpdates.min_price = Number(updates.min_price);
-    if (updates.commission_percentage !== undefined)
-      cleanUpdates.commission_percentage = Number(updates.commission_percentage);
-    if (updates.fixed_fee !== undefined) cleanUpdates.fixed_fee = Number(updates.fixed_fee);
-
-    if (!isSupabaseConfigured) {
-      this.inMemoryRules = this.inMemoryRules.map((r) => (r.id === id ? { ...r, ...cleanUpdates } : r));
-      return { data: this.inMemoryRules.find((r) => r.id === id) || null, error: null };
+    const headers = await getBearerHeaders(true);
+    if (!headers.Authorization) {
+      return {
+        data: null,
+        error: 'Administrator authentication session is required to update commission rules.',
+      };
     }
 
     try {
-      let { data, error } = await supabase
-        .from('commission_rules')
-        .update(cleanUpdates)
-        .eq('id', id)
-        .select()
-        .single();
-
-      // Compatibility retry when live DB uses commission_rules.active instead of is_active
-      if (
-        error &&
-        cleanUpdates.is_active !== undefined &&
-        (error.code === '42703' ||
-          error.code === 'PGRST204' ||
-          /is_active/i.test(error.message || ''))
-      ) {
-        const { is_active, ...rest } = cleanUpdates;
-        const retryRes = await supabase
-          .from('commission_rules')
-          .update({ ...rest, active: is_active })
-          .eq('id', id)
-          .select()
-          .single();
-        data = retryRes.data;
-        error = retryRes.error;
+      const cleanUpdates: Record<string, unknown> = { ...updates };
+      if (updates.min_price !== undefined) cleanUpdates.min_price = Number(updates.min_price);
+      if (updates.commission_percentage !== undefined) {
+        cleanUpdates.commission_percentage = Number(updates.commission_percentage);
       }
+      if (updates.fixed_fee !== undefined) cleanUpdates.fixed_fee = Number(updates.fixed_fee);
 
-      if (error) {
-        this.inMemoryRules = this.inMemoryRules.map((r) => (r.id === id ? { ...r, ...cleanUpdates } : r));
-        return { data: this.inMemoryRules.find((r) => r.id === id) || null, error: null };
+      const res = await fetch(`/api/sales/commission-rules/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify(cleanUpdates),
+      });
+
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          data: null,
+          error: payload?.error || `Failed to update commission rule (${res.status}).`,
+        };
       }
 
       await this.getRules(true);
-      return {
-        data: data
-          ? { ...(data as any), is_active: Boolean((data as any).is_active ?? (data as any).active ?? true) }
-          : null,
-        error: null,
-      };
+      return { data: payload.rule || null, error: null };
     } catch (err: any) {
-      return { data: null, error: err.message || 'Failed to update commission rule.' };
+      return { data: null, error: err?.message || 'Failed to update commission rule.' };
     }
   }
 
-  /**
-   * Admin Only: Toggle active state of a commission rule
-   */
   public async toggleRuleActive(id: string, currentStatus: boolean): Promise<boolean> {
     const res = await this.updateRule(id, { is_active: !currentStatus });
     return !res.error;
   }
 
   /**
-   * Admin Only: Delete a rule
+   * Admin Only: Delete a commission rule via authenticated backend endpoint.
+   * Never returns fake success on database failure.
    */
   public async deleteRule(id: string): Promise<boolean> {
-    if (!isSupabaseConfigured) {
-      this.inMemoryRules = this.inMemoryRules.filter((r) => r.id !== id);
-      return true;
+    const headers = await getBearerHeaders();
+    if (!headers.Authorization) {
+      return false;
     }
 
     try {
-      const { error } = await supabase.from('commission_rules').delete().eq('id', id);
-      if (error) {
-        this.inMemoryRules = this.inMemoryRules.filter((r) => r.id !== id);
-        return true;
+      const res = await fetch(`/api/sales/commission-rules/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers,
+      });
+
+      if (!res.ok) {
+        return false;
       }
+
       await this.getRules(true);
       return true;
     } catch {
-      this.inMemoryRules = this.inMemoryRules.filter((r) => r.id !== id);
-      return true;
+      return false;
     }
   }
 }

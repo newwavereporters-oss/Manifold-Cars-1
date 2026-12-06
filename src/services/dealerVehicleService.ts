@@ -1,4 +1,4 @@
-import { supabase, isSupabaseConfigured, getSupabaseConfig } from '../lib/supabase';
+import { supabase, checkIsSupabaseConfigured, getSupabaseConfig } from '../lib/supabase';
 import { extractYouTubeVideoId, getYouTubeThumbnailUrl } from '../utils/youtube';
 import {
   buildVehicleModelTitle,
@@ -261,9 +261,23 @@ class DealerVehicleService {
    * Database RLS and application filter guarantee dealer isolation
    */
   public async getDealerCars(dealerId: string): Promise<DealerCarRecord[]> {
-    if (!isSupabaseConfigured || !dealerId) return [];
+    if (!checkIsSupabaseConfigured() || !dealerId) return [];
 
     try {
+      const { data: sessionResult } = await supabase.auth.getSession();
+      const accessToken = sessionResult?.session?.access_token;
+      if (accessToken && typeof window !== 'undefined') {
+        const res = await fetch('/api/dealer/cars', {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (res.ok) {
+          const payload = await res.json().catch(() => ({}));
+          if (Array.isArray(payload?.cars)) {
+            return payload.cars.map((row: any) => this.mapRowToRecord(row));
+          }
+        }
+      }
+
       const { data, error } = await supabase
         .from('cars')
         .select(`
@@ -296,9 +310,25 @@ class DealerVehicleService {
    * Fetches a specific vehicle for editing, verifying dealer ownership
    */
   public async getDealerCarById(carId: string, dealerId: string): Promise<DealerCarRecord | null> {
-    if (!isSupabaseConfigured || !carId || !dealerId) return null;
+    if (!checkIsSupabaseConfigured() || !carId || !dealerId) return null;
 
     try {
+      const { data: sessionResult } = await supabase.auth.getSession();
+      const accessToken = sessionResult?.session?.access_token;
+      if (accessToken && typeof window !== 'undefined') {
+        const res = await fetch(`/api/dealer/cars/${encodeURIComponent(carId)}`, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (res.ok) {
+          const payload = await res.json().catch(() => ({}));
+          if (payload?.car) {
+            return this.mapRowToRecord(payload.car);
+          }
+        } else if (res.status === 403 || res.status === 404) {
+          return null;
+        }
+      }
+
       const { data, error } = await supabase
         .from('cars')
         .select(`
@@ -339,7 +369,7 @@ class DealerVehicleService {
     dealerId: string,
     isDraft: boolean
   ): Promise<DealerVehicleMutationResult> {
-    if (!isSupabaseConfigured) {
+    if (!checkIsSupabaseConfigured()) {
       return {
         car: null,
         error: 'Vehicle listing service is currently unavailable. Please try again later.',
@@ -363,6 +393,41 @@ class DealerVehicleService {
         return {
           car: null,
           error: 'Authentication session expired or missing. Please sign in again to list vehicles.',
+        };
+      }
+
+      const accessToken = sessionResult?.session?.access_token;
+      if (accessToken && typeof window !== 'undefined') {
+        const [resolvedBrandId, resolvedTypeId] = await Promise.all([
+          this.resolveBrandUuid(input.brand_id, (input.make || '').trim()),
+          categoryService.resolveTypeId(input.type_id, input.body_type),
+        ]);
+        const apiRes = await fetch('/api/dealer/cars', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`,
+          },
+          body: JSON.stringify({
+            ...input,
+            brand_id: resolvedBrandId,
+            type_id: resolvedTypeId,
+            isDraft,
+          }),
+        });
+        const payload = await apiRes.json().catch(() => ({}));
+        if (!apiRes.ok) {
+          return {
+            car: null,
+            error: payload?.error || `Unable to save vehicle (${apiRes.status}).`,
+          };
+        }
+        const confirmed = payload?.car ? this.mapRowToRecord(payload.car) : null;
+        return {
+          car: confirmed,
+          createdCarId: confirmed?.id || null,
+          error: null,
+          partialMediaError: payload?.partialMediaError || null,
         };
       }
 
@@ -713,7 +778,7 @@ class DealerVehicleService {
     dealerId: string,
     isDraft: boolean
   ): Promise<DealerVehicleMutationResult> {
-    if (!isSupabaseConfigured) {
+    if (!checkIsSupabaseConfigured()) {
       return {
         car: null,
         error: 'Vehicle listing service is currently unavailable. Please try again later.',
@@ -734,6 +799,40 @@ class DealerVehicleService {
 
       if (!authUser) {
         return { car: null, error: 'Authentication required. Please sign in again.' };
+      }
+
+      const accessToken = sessionResult?.session?.access_token;
+      if (accessToken && typeof window !== 'undefined') {
+        const [resolvedBrandId, resolvedTypeId] = await Promise.all([
+          this.resolveBrandUuid(input.brand_id, (input.make || '').trim()),
+          categoryService.resolveTypeId(input.type_id, input.body_type),
+        ]);
+        const apiRes = await fetch(`/api/dealer/cars/${encodeURIComponent(carId)}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`,
+          },
+          body: JSON.stringify({
+            ...input,
+            brand_id: resolvedBrandId,
+            type_id: resolvedTypeId,
+            isDraft,
+          }),
+        });
+        const payload = await apiRes.json().catch(() => ({}));
+        if (!apiRes.ok) {
+          return {
+            car: null,
+            error: payload?.error || `Unable to update vehicle (${apiRes.status}).`,
+          };
+        }
+        const confirmed = payload?.car ? this.mapRowToRecord(payload.car) : null;
+        return {
+          car: confirmed,
+          createdCarId: confirmed?.id || null,
+          error: null,
+        };
       }
 
       const { data: dealerAcc, error: dealerAccErr } = await supabase

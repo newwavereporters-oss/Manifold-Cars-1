@@ -29,6 +29,7 @@ import {
   AdminDealerApprovalAction,
   dealerService,
 } from '../../services/dealerService';
+import { supabase } from '../../lib/supabase';
 
 interface AdminDealersViewProps {
   accounts: AdminDealerAccountRecord[];
@@ -97,7 +98,11 @@ export const AdminDealersView: React.FC<AdminDealersViewProps> = ({
 
   const handleCopyMigrationSql = async () => {
     try {
-      const res = await fetch('/api/dealers/migration-sql');
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData?.session?.access_token;
+      const res = await fetch('/api/dealers/migration-sql', {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
       if (!res.ok) throw new Error('Unable to load SQL file');
       const sql = await res.text();
       await navigator.clipboard.writeText(sql);

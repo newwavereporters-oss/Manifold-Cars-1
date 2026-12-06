@@ -1,4 +1,4 @@
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { supabase, checkIsSupabaseConfigured } from '../lib/supabase';
 
 export interface SaleRecord {
   id: string;
@@ -27,15 +27,40 @@ export interface CommissionRecord {
   created_at: string;
 }
 
+async function getBearerHeaders(includeJson = false): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  if (includeJson) headers['Content-Type'] = 'application/json';
+  try {
+    const { data } = await supabase.auth.getSession();
+    const token = data?.session?.access_token;
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  } catch {
+    // ignore
+  }
+  return headers;
+}
+
 class SalesService {
   public async getSales(): Promise<SaleRecord[]> {
-    if (!isSupabaseConfigured) {
+    const headers = await getBearerHeaders();
+    if (headers.Authorization) {
+      const res = await fetch('/api/sales', { headers });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(payload?.error || `Failed to load sales (${res.status}).`);
+      }
+      return Array.isArray(payload?.sales) ? payload.sales : [];
+    }
+
+    if (!checkIsSupabaseConfigured()) {
       throw new Error('Supabase is not configured.');
     }
 
     const { data, error } = await supabase
       .from('sales')
-      .select('*, cars (title), dealers (name)')
+      .select('id, car_id, dealer_id, buyer_name, buyer_phone, buyer_email, sale_price, status, sale_date, created_at, cars (title), dealers (name)')
       .order('sale_date', { ascending: false });
 
     if (error) {
@@ -58,13 +83,23 @@ class SalesService {
   }
 
   public async getCommissions(): Promise<CommissionRecord[]> {
-    if (!isSupabaseConfigured) {
+    const headers = await getBearerHeaders();
+    if (headers.Authorization) {
+      const res = await fetch('/api/sales/commissions', { headers });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(payload?.error || `Failed to load commissions (${res.status}).`);
+      }
+      return Array.isArray(payload?.commissions) ? payload.commissions : [];
+    }
+
+    if (!checkIsSupabaseConfigured()) {
       throw new Error('Supabase is not configured.');
     }
 
     const { data, error } = await supabase
       .from('commissions')
-      .select('*')
+      .select('id, sale_id, dealer_id, commission_type, commission_rate, commission_amount, currency, status, paid_at, created_at')
       .order('created_at', { ascending: false });
 
     if (error) {
@@ -76,8 +111,8 @@ class SalesService {
       sale_id: row.sale_id,
       dealer_id: row.dealer_id,
       commission_type: row.commission_type || 'percentage',
-      commission_rate: Number(row.commission_rate) || 2.5,
-      commission_amount: Number(row.commission_amount) || 0,
+      commission_rate: Number(row.commission_rate ?? 0),
+      commission_amount: Number(row.commission_amount ?? 0),
       currency: row.currency || 'NGN',
       status: row.status || 'pending',
       paid_at: row.paid_at,
@@ -86,60 +121,31 @@ class SalesService {
   }
 
   public async createSale(sale: Partial<SaleRecord>): Promise<SaleRecord> {
-    if (!isSupabaseConfigured) {
-      throw new Error('Supabase is not configured.');
+    const headers = await getBearerHeaders(true);
+    if (!headers.Authorization) {
+      throw new Error('Administrator authentication session is required to record a sale.');
     }
 
-    const saleId = sale.id || `sale-${Date.now()}`;
-    const salePrice = Number(sale.sale_price) || 0;
-
-    // 1. Insert into public.sales
-    const { error: saleErr } = await supabase.from('sales').insert({
-      id: saleId,
-      car_id: sale.car_id,
-      dealer_id: sale.dealer_id || null,
-      buyer_name: sale.buyer_name || 'Anonymous Buyer',
-      buyer_phone: sale.buyer_phone || '',
-      buyer_email: sale.buyer_email || '',
-      sale_price: salePrice,
-      status: sale.status || 'completed',
-      sale_date: new Date().toISOString(),
+    const res = await fetch('/api/sales', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: sale.id,
+        car_id: sale.car_id,
+        buyer_name: sale.buyer_name || 'MANIFOLD Buyer',
+        buyer_phone: sale.buyer_phone || '',
+        buyer_email: sale.buyer_email || '',
+        sale_price: Number(sale.sale_price) || 0,
+        status: sale.status || 'completed',
+      }),
     });
 
-    if (saleErr) {
-      throw new Error(`Failed to record sale in Supabase: ${saleErr.message}`);
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(payload?.error || `Failed to record sale (${res.status}).`);
     }
 
-    // 2. Section 20: Persist commission record (e.g. 2.5% MANIFOLD brokerage commission)
-    const commissionAmount = Math.round(salePrice * 0.025);
-    await supabase.from('commissions').insert({
-      id: `comm-${saleId}`,
-      sale_id: saleId,
-      dealer_id: sale.dealer_id || null,
-      commission_type: 'percentage',
-      commission_rate: 2.5,
-      commission_amount: commissionAmount,
-      currency: 'NGN',
-      status: 'pending',
-    });
-
-    // 3. Update car status to 'SOLD'
-    if (sale.car_id) {
-      await supabase.from('cars').update({ status: 'SOLD' }).eq('id', sale.car_id);
-    }
-
-    return {
-      id: saleId,
-      car_id: sale.car_id || '',
-      dealer_id: sale.dealer_id,
-      buyer_name: sale.buyer_name || '',
-      buyer_phone: sale.buyer_phone,
-      buyer_email: sale.buyer_email,
-      sale_price: salePrice,
-      status: sale.status || 'completed',
-      sale_date: new Date().toISOString(),
-      created_at: new Date().toISOString(),
-    };
+    return payload.sale as SaleRecord;
   }
 }
 

@@ -1343,7 +1343,8 @@ export const pricingAgentService = {
   getStatus: () => agentFetchJson<PricingAgentStatusResponse>('/api/market-intelligence/agent/status'),
 
   getMigrationSql: async (): Promise<string> => {
-    const res = await fetch('/api/market-intelligence/agent/migration-sql');
+    const headers = await getAgentAuthHeaders();
+    const res = await fetch('/api/market-intelligence/agent/migration-sql', { headers });
     return res.ok ? await res.text() : '';
   },
 

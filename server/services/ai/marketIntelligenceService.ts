@@ -1,6 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { runStructuredJsonResponse } from '../../lib/openai.js';
-import { getSupabaseClient } from '../../lib/supabaseServer.js';
+import { getSupabaseAdminClient, getSupabaseClient } from '../../lib/supabaseServer.js';
 
 const MARKET_INSIGHTS_SCHEMA = {
   type: 'object',
@@ -31,6 +31,24 @@ function topN<T extends string>(items: T[], limit = 6): Array<{ name: T; count: 
     .map(([name, count]) => ({ name, count }));
 }
 
+function topNWeighted(
+  rows: Array<{ key: string | null | undefined; weight: number }>,
+  limit = 6
+): Array<{ name: string; count: number }> {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    const name = String(row.key || '').trim();
+    if (!name) continue;
+    const w = Number(row.weight || 0);
+    if (w <= 0) continue;
+    counts.set(name, (counts.get(name) || 0) + w);
+  }
+  return Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([name, count]) => ({ name, count }));
+}
+
 export async function generateMarketIntelligenceInsights(params: {
   role: 'admin' | 'dealer';
   dealerId?: string;
@@ -41,12 +59,13 @@ export async function generateMarketIntelligenceInsights(params: {
   modelOverride?: string | null;
   maxOutputTokens?: number;
 }) {
-  const supabase = params.supabase ?? getSupabaseClient();
+  const isAdmin = params.role === 'admin';
+  const supabase = isAdmin
+    ? (getSupabaseAdminClient() ?? params.supabase ?? getSupabaseClient())
+    : (params.supabase ?? getSupabaseClient());
   if (!supabase) {
     throw new Error('Database connection unavailable for Market Intelligence synthesis.');
   }
-
-  const isAdmin = params.role === 'admin';
 
   // 1. Internal MANIFOLD Data
   let carsQuery = supabase
@@ -67,11 +86,15 @@ export async function generateMarketIntelligenceInsights(params: {
       .eq('status', 'approved')
       .order('created_at', { ascending: false })
       .limit(120),
-    supabase
-      .from('ai_search_analytics')
-      .select('query_text, parsed_make, parsed_model, parsed_body_type, parsed_location, budget_max, zero_results, created_at')
-      .order('created_at', { ascending: false })
-      .limit(200),
+    isAdmin
+      ? supabase
+          .from('ai_search_analytics')
+          .select('query_text, parsed_make, parsed_model, parsed_body_type, parsed_location, budget_max, zero_results, created_at')
+          .order('created_at', { ascending: false })
+          .limit(200)
+      : typeof (supabase as any).rpc === 'function'
+      ? (supabase as any).rpc('get_dealer_search_analytics_summary')
+      : Promise.resolve({ data: [], error: null }),
     isAdmin
       ? supabase
           .from('buyer_inquiries')
@@ -119,7 +142,43 @@ export async function generateMarketIntelligenceInsights(params: {
     else budgetBuckets.over90M += 1;
   }
 
-  const zeroResultRows = searchRows.filter((r: any) => r.zero_results);
+  let searchVolumeTracked = 0;
+  let topSearchedMakes: Array<{ name: string; count: number }> = [];
+  let topSearchedBodyTypes: Array<{ name: string; count: number }> = [];
+  let topSearchedLocations: Array<{ name: string; count: number }> = [];
+  let zeroResultSearchCount = 0;
+  let topUnmetQueries: Array<{ name: string; count: number }> = [];
+
+  if (isAdmin) {
+    const zeroResultRows = searchRows.filter((r: any) => r.zero_results);
+    searchVolumeTracked = searchRows.length;
+    topSearchedMakes = topN(searchRows.map((r: any) => String(r.parsed_make || '')).filter(Boolean));
+    topSearchedBodyTypes = topN(
+      searchRows.map((r: any) => String(r.parsed_body_type || '')).filter(Boolean)
+    );
+    topSearchedLocations = topN(
+      searchRows.map((r: any) => String(r.parsed_location || '')).filter(Boolean)
+    );
+    zeroResultSearchCount = zeroResultRows.length;
+    topUnmetQueries = topN(zeroResultRows.map((r: any) => String(r.query_text || '')), 5);
+  } else {
+    // Dealers receive strictly grouped aggregate counts from get_dealer_search_analytics_summary() — never raw query_text
+    searchVolumeTracked = searchRows.reduce((sum: number, r: any) => sum + Number(r.search_count || 0), 0);
+    zeroResultSearchCount = searchRows.reduce(
+      (sum: number, r: any) => sum + Number(r.zero_result_count || 0),
+      0
+    );
+    topSearchedMakes = topNWeighted(
+      searchRows.map((r: any) => ({ key: r.parsed_make, weight: Number(r.search_count || 0) }))
+    );
+    topSearchedBodyTypes = topNWeighted(
+      searchRows.map((r: any) => ({ key: r.parsed_body_type, weight: Number(r.search_count || 0) }))
+    );
+    topSearchedLocations = topNWeighted(
+      searchRows.map((r: any) => ({ key: r.parsed_location, weight: Number(r.search_count || 0) }))
+    );
+    topUnmetQueries = [];
+  }
 
   const internalPlatformData = {
     scope: isAdmin ? 'platform_wide' : `dealer_only:${params.dealerBusinessName || params.dealerId}`,
@@ -128,16 +187,12 @@ export async function generateMarketIntelligenceInsights(params: {
     topBodyTypesInInventory: topN(publishedCars.map((c: any) => String(c.body_type || ''))),
     topLocationsInInventory: topN(publishedCars.map((c: any) => String(c.state || c.location || ''))),
     budgetBrackets: budgetBuckets,
-    searchVolumeTracked: searchRows.length,
-    topSearchedMakes: topN(searchRows.map((r: any) => String(r.parsed_make || '')).filter(Boolean)),
-    topSearchedBodyTypes: topN(
-      searchRows.map((r: any) => String(r.parsed_body_type || '')).filter(Boolean)
-    ),
-    topSearchedLocations: topN(
-      searchRows.map((r: any) => String(r.parsed_location || '')).filter(Boolean)
-    ),
-    zeroResultSearchCount: zeroResultRows.length,
-    topUnmetQueries: topN(zeroResultRows.map((r: any) => String(r.query_text || '')), 5),
+    searchVolumeTracked,
+    topSearchedMakes,
+    topSearchedBodyTypes,
+    topSearchedLocations,
+    zeroResultSearchCount,
+    topUnmetQueries,
     ...(isAdmin
       ? {
           totalRecentInquiries: inquiries.length,

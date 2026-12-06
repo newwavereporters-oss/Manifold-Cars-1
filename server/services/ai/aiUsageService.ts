@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { getSupabaseClient } from '../../lib/supabaseServer.js';
+import { getSupabaseAdminClient, getSupabaseClient } from '../../lib/supabaseServer.js';
 
 export type AiFeatureModuleKey =
   | 'listing_copy'
@@ -146,43 +146,72 @@ export function estimateOpenAiCostUsd(model: string, inputTokens: number, output
 
 export async function getModuleSetting(
   moduleKey: AiFeatureModuleKey,
-  supabaseClient?: SupabaseClient | null
+  supabaseClient?: SupabaseClient | null,
+  options?: { isAdmin?: boolean }
 ): Promise<AiFeatureSetting> {
   const fallback: AiFeatureSetting = {
     ...DEFAULT_SETTINGS[moduleKey],
     ...(memorySettingsOverrides.get(moduleKey) || {}),
   };
 
-  const client = supabaseClient ?? getSupabaseClient();
-  if (!client) return fallback;
+  const adminClient = getSupabaseAdminClient();
+  const privilegedClient = adminClient ?? (options?.isAdmin ? supabaseClient : null);
 
-  try {
-    const { data, error } = await client
-      .from('ai_feature_settings')
-      .select('*')
-      .eq('module_key', moduleKey)
-      .maybeSingle();
+  if (privilegedClient) {
+    try {
+      const { data, error } = await privilegedClient
+        .from('ai_feature_settings')
+        .select('*')
+        .eq('module_key', moduleKey)
+        .maybeSingle();
 
-    if (error || !data) return fallback;
-
-    return {
-      module_key: moduleKey,
-      display_name: data.display_name || fallback.display_name,
-      description: data.description || fallback.description,
-      enabled: typeof data.enabled === 'boolean' ? data.enabled : fallback.enabled,
-      model_override: data.model_override || null,
-      max_requests_per_min: Number(data.max_requests_per_min || fallback.max_requests_per_min),
-      max_output_tokens: Number(data.max_output_tokens || fallback.max_output_tokens),
-      monthly_budget_usd: Number(data.monthly_budget_usd || fallback.monthly_budget_usd),
-      updated_at: data.updated_at,
-    };
-  } catch {
-    return fallback;
+      if (!error && data) {
+        return {
+          module_key: moduleKey,
+          display_name: data.display_name || fallback.display_name,
+          description: data.description || fallback.description,
+          enabled: typeof data.enabled === 'boolean' ? data.enabled : fallback.enabled,
+          model_override: data.model_override || null,
+          max_requests_per_min: Number(data.max_requests_per_min || fallback.max_requests_per_min),
+          max_output_tokens: Number(data.max_output_tokens || fallback.max_output_tokens),
+          monthly_budget_usd: Number(data.monthly_budget_usd || fallback.monthly_budget_usd),
+          updated_at: data.updated_at,
+        };
+      }
+    } catch {
+      return fallback;
+    }
   }
+
+  // Non-admin fallback without service_role: query sanitized public flags RPC only (no monthly_budget_usd / model_override exposure)
+  const publicClient = supabaseClient ?? getSupabaseClient();
+  if (publicClient && typeof (publicClient as any).rpc === 'function') {
+    try {
+      const { data, error } = await (publicClient as any).rpc('get_public_ai_feature_flags');
+      if (!error && Array.isArray(data)) {
+        const flagRow = data.find((r: any) => r?.module_key === moduleKey);
+        if (flagRow) {
+          return {
+            ...fallback,
+            display_name: flagRow.display_name || fallback.display_name,
+            description: flagRow.description || fallback.description,
+            enabled: typeof flagRow.enabled === 'boolean' ? flagRow.enabled : fallback.enabled,
+            model_override: null,
+            monthly_budget_usd: 0,
+          };
+        }
+      }
+    } catch {
+      // fall through to safe fallback
+    }
+  }
+
+  return fallback;
 }
 
 export async function getAllModuleSettings(
-  supabaseClient?: SupabaseClient | null
+  supabaseClient?: SupabaseClient | null,
+  options?: { isAdmin?: boolean }
 ): Promise<AiFeatureSetting[]> {
   const keys: AiFeatureModuleKey[] = [
     'listing_copy',
@@ -193,10 +222,12 @@ export async function getAllModuleSettings(
     'assistant',
   ];
 
-  const client = supabaseClient ?? getSupabaseClient();
-  if (client) {
+  const adminClient = getSupabaseAdminClient();
+  const privilegedClient = adminClient ?? (options?.isAdmin ? supabaseClient : null);
+
+  if (privilegedClient) {
     try {
-      const { data, error } = await client
+      const { data, error } = await privilegedClient
         .from('ai_feature_settings')
         .select('*')
         .order('module_key', { ascending: true });
@@ -221,6 +252,34 @@ export async function getAllModuleSettings(
         });
       }
     } catch {
+      // fall through to public RPC / defaults
+    }
+  }
+
+  const publicClient = supabaseClient ?? getSupabaseClient();
+  if (publicClient && typeof (publicClient as any).rpc === 'function') {
+    try {
+      const { data, error } = await (publicClient as any).rpc('get_public_ai_feature_flags');
+      if (!error && Array.isArray(data) && data.length > 0) {
+        const byKey = new Map<string, any>(data.map((row: any) => [row.module_key, row]));
+        return keys.map((key) => {
+          const row = byKey.get(key);
+          const def = {
+            ...DEFAULT_SETTINGS[key],
+            ...(memorySettingsOverrides.get(key) || {}),
+            model_override: null,
+            monthly_budget_usd: 0,
+          };
+          if (!row) return def;
+          return {
+            ...def,
+            display_name: row.display_name || def.display_name,
+            description: row.description || def.description,
+            enabled: typeof row.enabled === 'boolean' ? row.enabled : def.enabled,
+          };
+        });
+      }
+    } catch {
       // fall through to defaults
     }
   }
@@ -238,7 +297,7 @@ export async function updateModuleSetting(params: {
   maxOutputTokens?: number;
   monthlyBudgetUsd?: number;
 }): Promise<{ setting: AiFeatureSetting; persistedToDb: boolean; warning?: string }> {
-  const current = await getModuleSetting(params.moduleKey, params.supabase);
+  const current = await getModuleSetting(params.moduleKey, params.supabase, { isAdmin: true });
   const next: AiFeatureSetting = {
     ...current,
     enabled: params.enabled !== undefined ? params.enabled : current.enabled,
@@ -296,8 +355,8 @@ export async function updateModuleSetting(params: {
 
 export async function recordAiUsage(
   entry: AiUsageLogEntry,
-  supabaseClient?: SupabaseClient | null
-): Promise<void> {
+  _supabaseClient?: SupabaseClient | null
+): Promise<{ recorded: boolean; error?: string }> {
   const estimatedCost =
     entry.estimated_cost_usd !== undefined
       ? entry.estimated_cost_usd
@@ -315,11 +374,15 @@ export async function recordAiUsage(
     memoryUsageRing.length = MAX_MEMORY_LOGS;
   }
 
-  const client = supabaseClient ?? getSupabaseClient();
-  if (!client) return;
+  // Strictly require server service_role client; never fall back to anon/user clients for audit writes.
+  const adminClient = getSupabaseAdminClient();
+  if (!adminClient) {
+    console.warn('[aiUsage] SUPABASE_SERVICE_ROLE_KEY not configured; ai_usage_logs insert skipped.');
+    return { recorded: false, error: 'SUPABASE_SERVICE_ROLE_KEY_MISSING' };
+  }
 
   try {
-    await client.from('ai_usage_logs').insert({
+    const { error } = await adminClient.from('ai_usage_logs').insert({
       request_id: enriched.request_id,
       user_id: enriched.user_id || null,
       user_role: enriched.user_role,
@@ -337,8 +400,14 @@ export async function recordAiUsage(
       error_message: enriched.error_message ? enriched.error_message.slice(0, 400) : null,
       metadata: enriched.metadata || {},
     });
-  } catch {
-    // Non-blocking: AI telemetry never crashes primary user workflows if migration is pending
+    if (error) {
+      console.error('[aiUsage] Failed to persist ai_usage_logs row:', error.message);
+      return { recorded: false, error: error.message };
+    }
+    return { recorded: true };
+  } catch (err: any) {
+    console.error('[aiUsage] Exception persisting ai_usage_logs row:', err?.message || err);
+    return { recorded: false, error: err?.message || 'INSERT_EXCEPTION' };
   }
 }
 
@@ -380,9 +449,10 @@ export async function checkAiDatabaseStatus(supabaseClient: SupabaseClient): Pro
 }
 
 export async function getAdminAiOverview(supabaseClient: SupabaseClient) {
+  const client = getSupabaseAdminClient() ?? supabaseClient;
   const [settings, dbStatus] = await Promise.all([
-    getAllModuleSettings(supabaseClient),
-    checkAiDatabaseStatus(supabaseClient),
+    getAllModuleSettings(client, { isAdmin: true }),
+    checkAiDatabaseStatus(client),
   ]);
 
   let logs: AiUsageLogEntry[] = [];

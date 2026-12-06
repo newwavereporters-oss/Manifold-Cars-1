@@ -165,7 +165,7 @@ router.get('/db-status', requireAdmin, standardApiLimiter, async (req: Request, 
   });
 });
 
-router.get('/migration-sql', standardApiLimiter, (_req: Request, res: Response) => {
+router.get('/migration-sql', requireAdmin, standardApiLimiter, (_req: Request, res: Response) => {
   sendMigrationSqlFile('dealer-approval-migration.sql', '-- Dealer approval migration SQL not found.', res);
 });
 

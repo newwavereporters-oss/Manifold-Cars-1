@@ -48,6 +48,11 @@ interface MockSupabaseConfig {
 }
 
 function installMockDealerSupabase(config: MockSupabaseConfig) {
+  const prevUrl = process.env.VITE_SUPABASE_URL;
+  const prevKey = process.env.VITE_SUPABASE_ANON_KEY;
+  process.env.VITE_SUPABASE_URL = 'https://test-project.supabase.co';
+  process.env.VITE_SUPABASE_ANON_KEY = 'test-anon-key';
+
   const client = supabase as any;
   const originalAuth = client.auth;
   const originalFrom = client.from.bind(client);
@@ -123,11 +128,19 @@ function installMockDealerSupabase(config: MockSupabaseConfig) {
         }
         return { data: null, error: null };
       },
-      insert: async (payload: any) => {
+      insert: (payload: any) => {
         if (table === 'cars' && config.onCarsInsert) {
           config.onCarsInsert(payload);
         }
-        return { error: null };
+        const insertedRow = { id: payload?.id || 'car-new-1', ...payload };
+        const result = { data: insertedRow, error: null, status: 201 };
+        return {
+          error: null,
+          select: () => ({
+            single: async () => result,
+          }),
+          then: (resolve: any, reject: any) => Promise.resolve({ error: null }).then(resolve, reject),
+        };
       },
       update: (payload: any) => {
         if (table === 'cars' && config.onCarsUpdate) {
@@ -151,6 +164,10 @@ function installMockDealerSupabase(config: MockSupabaseConfig) {
   return () => {
     client.auth = originalAuth;
     client.from = originalFrom;
+    if (prevUrl === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.VITE_SUPABASE_ANON_KEY;
+    else process.env.VITE_SUPABASE_ANON_KEY = prevKey;
   };
 }
 
@@ -314,7 +331,7 @@ async function runTests() {
       const res = await dealerVehicleService.createDealerCar(SAMPLE_CAR_INPUT, 'dealer-uuid-1', false);
       assertEqual(res.error, null, 'approved dealer insert succeeds');
       assert(insertedPayload !== null, 'cars.insert executed for approved dealer');
-      assertEqual(insertedPayload.status, 'PENDING_REVIEW', 'new submitted car enters PENDING_REVIEW');
+      assertEqual(insertedPayload.status, 'PUBLISHED', 'approved dealer submitted car publishes as PUBLISHED');
       assertEqual(insertedPayload.is_verified, false, 'dealer cannot self-verify car');
     } finally {
       restoreApproved();

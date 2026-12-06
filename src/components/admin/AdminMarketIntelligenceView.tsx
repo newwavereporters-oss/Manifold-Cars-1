@@ -44,6 +44,7 @@ import {
   Bot,
 } from 'lucide-react';
 import { PricingAgentPanel } from './PricingAgentPanel';
+import { supabase } from '../../lib/supabase';
 
 export const AdminMarketIntelligenceView: React.FC = () => {
   const [activeSubTab, setActiveSubTab] = useState<'overview' | 'submit' | 'sources' | 'review' | 'agent'>('overview');
@@ -546,7 +547,11 @@ export const AdminMarketIntelligenceView: React.FC = () => {
 
   const handleCopyMigrationSql = async () => {
     try {
-      const res = await fetch('/api/market-intelligence/migration-sql');
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData?.session?.access_token;
+      const res = await fetch('/api/market-intelligence/migration-sql', {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
       const sqlText = res.ok ? await res.text() : '';
       if (sqlText && sqlText.length > 50) {
         await navigator.clipboard.writeText(sqlText);

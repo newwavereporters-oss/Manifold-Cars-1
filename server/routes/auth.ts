@@ -7,7 +7,7 @@ import {
   requirePlayer,
   type AuthenticatedRequest,
 } from '../middleware/auth.js';
-import { standardApiLimiter } from '../middleware/rateLimit.js';
+import { authRateLimiter } from '../middleware/rateLimit.js';
 
 const router = Router();
 
@@ -15,7 +15,7 @@ const router = Router();
  * GET /api/auth/me
  * Authoritative database-verified role inspection for the current Bearer session.
  */
-router.get('/me', standardApiLimiter, requireAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get('/me', authRateLimiter, requireAuth, (req: AuthenticatedRequest, res: Response) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.setHeader('Pragma', 'no-cache');
 
@@ -39,7 +39,7 @@ router.get('/me', standardApiLimiter, requireAuth, (req: AuthenticatedRequest, r
  * GET /api/auth/admin-check
  * Server-side authorization gate for Admin routes. Rejects Game Players and Dealers with 403.
  */
-router.get('/admin-check', standardApiLimiter, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+router.get('/admin-check', authRateLimiter, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   return res.json({
     authorized: true,
@@ -53,7 +53,7 @@ router.get('/admin-check', standardApiLimiter, requireAdmin, (req: Authenticated
  * GET /api/auth/dealer-check
  * Server-side authorization gate for Dealer routes. Rejects Game Players and Admins with 403.
  */
-router.get('/dealer-check', standardApiLimiter, requireDealer, (req: AuthenticatedRequest, res: Response) => {
+router.get('/dealer-check', authRateLimiter, requireDealer, (req: AuthenticatedRequest, res: Response) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   return res.json({
     authorized: true,
@@ -70,7 +70,7 @@ router.get('/dealer-check', standardApiLimiter, requireDealer, (req: Authenticat
  * GET /api/auth/player-check
  * Server-side authorization gate for Game Player routes. Rejects non-players with 403.
  */
-router.get('/player-check', standardApiLimiter, requirePlayer, (req: AuthenticatedRequest, res: Response) => {
+router.get('/player-check', authRateLimiter, requirePlayer, (req: AuthenticatedRequest, res: Response) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   return res.json({
     authorized: true,

@@ -40,6 +40,7 @@ import {
   type AdminPlayersDirectoryResponse,
   type WorldDbStatus,
 } from '../../services/playerService';
+import { supabase } from '../../lib/supabase';
 
 interface PendingActionModalState {
   playerId: string;
@@ -121,7 +122,11 @@ export const AdminGamePlayersView: React.FC = () => {
 
   const handleCopyMigrationSql = async () => {
     try {
-      const res = await fetch('/api/world/migration-sql');
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData?.session?.access_token;
+      const res = await fetch('/api/world/migration-sql', {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
       if (res.ok) {
         const sql = await res.text();
         await navigator.clipboard.writeText(sql);

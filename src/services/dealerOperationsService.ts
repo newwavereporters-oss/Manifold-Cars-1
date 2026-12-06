@@ -1,4 +1,4 @@
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { supabase, checkIsSupabaseConfigured } from '../lib/supabase';
 import { dealerVehicleService, DealerCarRecord } from './dealerVehicleService';
 
 export interface DealerDashboardOverview {
@@ -59,7 +59,7 @@ class DealerOperationsService {
    * Database RLS guarantees user context isolation
    */
   public async getAuthenticatedDealerId(): Promise<string | null> {
-    if (!isSupabaseConfigured) return null;
+    if (!checkIsSupabaseConfigured()) return null;
 
     try {
       const { data: { session } } = await supabase.auth.getSession();
@@ -93,11 +93,14 @@ class DealerOperationsService {
       cars: [],
     };
 
-    if (!isSupabaseConfigured || !dealerId) return emptyOverview;
+    if (!checkIsSupabaseConfigured() || !dealerId) return emptyOverview;
 
     try {
-      // 1. Fetch real dealer vehicles
-      const cars = await dealerVehicleService.getDealerCars(dealerId);
+      // 1. Fetch real dealer vehicles and server-filtered released buyer enquiries
+      const [cars, enquiries] = await Promise.all([
+        dealerVehicleService.getDealerCars(dealerId),
+        this.getDealerEnquiries(dealerId),
+      ]);
 
       const totalVehicles = cars.length;
       const publishedVehicles = cars.filter(
@@ -112,39 +115,6 @@ class DealerOperationsService {
       const draftVehicles = cars.filter(
         (c) => c.status === 'DRAFT' || (c.status as any) === 'draft'
       ).length;
-
-      // 2. Fetch buyer inquiries for the dealer's vehicles
-      const carIds = cars.map((c) => c.id).filter(Boolean);
-      let enquiries: DealerEnquiryRecord[] = [];
-
-      if (carIds.length > 0) {
-        const { data: inqRows, error: inqErr } = await supabase
-          .from('buyer_inquiries')
-          .select('*')
-          .in('car_id', carIds)
-          .order('created_at', { ascending: false });
-
-        if (!inqErr && inqRows) {
-          const carMap = new Map(cars.map((c) => [c.id, c]));
-          enquiries = inqRows.map((row: any) => {
-            const car = carMap.get(row.car_id);
-            return {
-              id: row.id,
-              car_id: row.car_id,
-              car_title: car ? car.title : row.car_title || 'Vehicle Enquiry',
-              car_price: car ? car.price : undefined,
-              customer_name: row.customer_name || 'Interested Buyer',
-              customer_phone: row.customer_phone || 'Private Number',
-              customer_email: row.customer_email || undefined,
-              message: row.message || row.notes || 'Buyer is requesting vehicle availability and inspection.',
-              source: row.source || 'MANIFOLD Marketplace',
-              status: row.status || 'new',
-              created_at: row.created_at || new Date().toISOString(),
-              updated_at: row.updated_at,
-            };
-          });
-        }
-      }
 
       const newEnquiriesCount = enquiries.filter((e) => e.status === 'new').length;
       const recentEnquiries = enquiries.slice(0, 5);
@@ -165,59 +135,35 @@ class DealerOperationsService {
   }
 
   /**
-   * Retrieves all buyer inquiries for cars belonging to the authenticated dealer
-   * Supports filtering by real database status enum
+   * Retrieves released buyer inquiries for cars belonging to the authenticated dealer via backend API.
    */
   public async getDealerEnquiries(
     dealerId: string,
     statusFilter?: string
   ): Promise<DealerEnquiryRecord[]> {
-    if (!isSupabaseConfigured || !dealerId) return [];
+    if (!checkIsSupabaseConfigured() || !dealerId) return [];
 
     try {
-      const cars = await dealerVehicleService.getDealerCars(dealerId);
-      const carIds = cars.map((c) => c.id).filter(Boolean);
-      if (carIds.length === 0) return [];
+      const { data: { session } } = await supabase.auth.getSession();
+      const token = session?.access_token;
+      if (!token) return [];
 
-      let query = supabase
-        .from('buyer_inquiries')
-        .select('*')
-        .in('car_id', carIds)
-        .order('created_at', { ascending: false });
+      const qs =
+        statusFilter && statusFilter !== 'ALL'
+          ? `?status=${encodeURIComponent(statusFilter)}`
+          : '';
+      const res = await fetch(`/api/dealer/enquiries${qs}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
 
-      if (statusFilter && statusFilter !== 'ALL') {
-        if (statusFilter === 'viewing') {
-          query = query.in('status', ['qualified', 'viewing_scheduled']);
-        } else {
-          query = query.eq('status', statusFilter);
-        }
-      }
-
-      const { data, error } = await query;
-      if (error) {
-        console.error('Error fetching dealer enquiries:', error);
+      if (!res.ok) {
         return [];
       }
 
-      const carMap = new Map(cars.map((c) => [c.id, c]));
-
-      return (data || []).map((row: any) => {
-        const car = carMap.get(row.car_id);
-        return {
-          id: row.id,
-          car_id: row.car_id,
-          car_title: car ? car.title : 'MANIFOLD Vehicle',
-          car_price: car ? car.price : undefined,
-          customer_name: row.customer_name || 'Interested Buyer',
-          customer_phone: row.customer_phone || 'Private Number',
-          customer_email: row.customer_email || undefined,
-          message: row.message || row.notes || 'Buyer is interested in viewing this vehicle.',
-          source: row.source || 'MANIFOLD Marketplace',
-          status: row.status || 'new',
-          created_at: row.created_at || new Date().toISOString(),
-          updated_at: row.updated_at,
-        };
-      });
+      const payload = await res.json().catch(() => ({}));
+      return Array.isArray(payload?.enquiries) ? payload.enquiries : [];
     } catch (err) {
       console.error('Error in getDealerEnquiries:', err);
       return [];
@@ -225,46 +171,39 @@ class DealerOperationsService {
   }
 
   /**
-   * Updates an enquiry workflow status for a vehicle owned by the authenticated dealer
-   * Only allows valid workflow transitions (e.g. 'contacted', 'qualified', 'closed')
+   * Updates an enquiry workflow status for a released vehicle lead owned by the authenticated dealer.
    */
   public async updateEnquiryStatus(
     enquiryId: string,
     newStatus: DealerEnquiryRecord['status'],
     dealerId: string
   ): Promise<{ success: boolean; error: string | null }> {
-    if (!isSupabaseConfigured || !enquiryId || !dealerId) {
+    if (!checkIsSupabaseConfigured() || !enquiryId || !dealerId) {
       return { success: false, error: 'Authorization context missing.' };
     }
 
     try {
-      // 1. Confirm ownership: the enquiry must reference a car owned by this dealer
-      const cars = await dealerVehicleService.getDealerCars(dealerId);
-      const carIds = cars.map((c) => c.id).filter(Boolean);
-
-      const { data: currentInq, error: checkErr } = await supabase
-        .from('buyer_inquiries')
-        .select('id, car_id')
-        .eq('id', enquiryId)
-        .maybeSingle();
-
-      if (checkErr || !currentInq) {
-        return { success: false, error: 'Enquiry not found.' };
+      const { data: { session } } = await supabase.auth.getSession();
+      const token = session?.access_token;
+      if (!token) {
+        return { success: false, error: 'Dealer authentication session expired. Please sign in again.' };
       }
 
-      if (!carIds.includes(currentInq.car_id)) {
-        return { success: false, error: 'Unauthorized: Enquiry belongs to another dealership.' };
-      }
+      const res = await fetch(`/api/dealer/enquiries/${encodeURIComponent(enquiryId)}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ status: newStatus }),
+      });
 
-      // 2. Perform field-level update of workflow status only
-      const { error: updErr } = await supabase
-        .from('buyer_inquiries')
-        .update({ status: newStatus, updated_at: new Date().toISOString() })
-        .eq('id', enquiryId);
-
-      if (updErr) {
-        console.error('Error updating enquiry status:', updErr);
-        return { success: false, error: 'Unable to update enquiry status right now. Please try again.' };
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          success: false,
+          error: payload?.error || 'Unable to update enquiry status right now. Please try again.',
+        };
       }
 
       return { success: true, error: null };
@@ -278,7 +217,7 @@ class DealerOperationsService {
    * Loads the comprehensive business profile data for the authenticated dealer
    */
   public async getBusinessProfile(dealerId: string): Promise<DealerBusinessProfileData | null> {
-    if (!isSupabaseConfigured || !dealerId) return null;
+    if (!checkIsSupabaseConfigured() || !dealerId) return null;
 
     try {
       const [dealerRes, profileRes, addrRes] = await Promise.all([
@@ -320,7 +259,7 @@ class DealerOperationsService {
     dealerId: string,
     data: DealerBusinessProfileData
   ): Promise<{ success: boolean; error: string | null }> {
-    if (!isSupabaseConfigured || !dealerId) {
+    if (!checkIsSupabaseConfigured() || !dealerId) {
       return { success: false, error: 'Dealership authorization context missing.' };
     }
 
@@ -418,7 +357,7 @@ class DealerOperationsService {
    * Fetches live notifications intended for the authenticated user
    */
   public async getNotifications(): Promise<DealerNotificationItem[]> {
-    if (!isSupabaseConfigured) return [];
+    if (!checkIsSupabaseConfigured()) return [];
 
     try {
       const { data: { session } } = await supabase.auth.getSession();
@@ -453,7 +392,7 @@ class DealerOperationsService {
    * Marks a notification as read
    */
   public async markNotificationAsRead(id: string): Promise<void> {
-    if (!isSupabaseConfigured || !id) return;
+    if (!checkIsSupabaseConfigured() || !id) return;
 
     try {
       const { data: { session } } = await supabase.auth.getSession();

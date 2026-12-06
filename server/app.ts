@@ -8,6 +8,9 @@ import { marketIntelligenceRouter } from './routes/marketIntelligence.js';
 import { worldRouter } from './routes/world.js';
 import { aiRouter } from './routes/ai.js';
 import { vehicleImagesRouter } from './routes/vehicleImages.js';
+import { salesRouter } from './routes/sales.js';
+import { dealerEnquiriesRouter, inquiriesRouter } from './routes/inquiries.js';
+import { adminCarsRouter, dealerCarsRouter } from './routes/manageCars.js';
 
 export function createApp() {
   // Ensure server environment variables are loaded
@@ -32,6 +35,11 @@ export function createApp() {
   app.use('/api/world', worldRouter);
   app.use('/api/dealers', dealersRouter);
   app.use('/api/dealer/vehicles/images', vehicleImagesRouter);
+  app.use('/api/dealer/enquiries', dealerEnquiriesRouter);
+  app.use('/api/dealer/cars', dealerCarsRouter);
+  app.use('/api/admin/cars', adminCarsRouter);
+  app.use('/api/sales', salesRouter);
+  app.use('/api/inquiries', inquiriesRouter);
   app.use('/api/cars', carsRouter);
   app.use('/api/ai', aiRouter);
 

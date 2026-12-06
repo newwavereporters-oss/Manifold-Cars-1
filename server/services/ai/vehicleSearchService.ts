@@ -1,7 +1,14 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { z } from 'zod';
 import { runStructuredJsonResponse } from '../../lib/openai.js';
-import { getSupabaseClient } from '../../lib/supabaseServer.js';
+import { getSupabaseAdminClient, getSupabaseClient } from '../../lib/supabaseServer.js';
+import {
+  extractMissingColumnFromError,
+  PUBLIC_CAR_COLUMN_LIST,
+  PUBLIC_CAR_IMAGE_COLUMNS,
+  PUBLIC_CAR_MEDIA_COLUMNS,
+  sanitizePublicCarRow,
+} from '../../../src/utils/publicCarColumns.js';
 
 export const VehicleSearchRequestSchema = z.object({
   query: z.string().trim().min(2, 'Please enter a vehicle search query.').max(400),
@@ -448,24 +455,104 @@ NEVER generate SQL. Leave unmentioned filters as null.`;
 
   const parsedIntent = ParsedVehicleSearchIntentSchema.parse(aiResult.data);
 
-  // Query live published MANIFOLD inventory via parameterized Supabase query
-  const supabase = params.supabase ?? getSupabaseClient();
+  // Query live published MANIFOLD inventory via non-commercial public_cars projection view
+  const supabase = getSupabaseAdminClient() ?? params.supabase ?? getSupabaseClient();
   let publishedCars: Record<string, any>[] = [];
   if (supabase) {
-    const { data, error } = await supabase
-      .from('cars')
-      .select(`
-        *,
-        car_media (*),
-        car_images (*),
-        dealers (id, name, business_name, city, state, is_verified, joined_year)
-      `)
-      .in('status', ['PUBLISHED', 'published'])
-      .order('created_at', { ascending: false })
-      .limit(200);
+    let cols: string[] = [...PUBLIC_CAR_COLUMN_LIST];
+    let rawRows: any[] | null = null;
+    let error: any = null;
 
-    if (!error && Array.isArray(data)) {
-      publishedCars = data.map(mapPublicCarRow);
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const res = await supabase
+        .from('public_cars')
+        .select(cols.join(', '))
+        .order('created_at', { ascending: false })
+        .limit(200);
+
+      rawRows = res.data as any[] | null;
+      error = res.error;
+      if (!error) break;
+      const missingCol = extractMissingColumnFromError(error);
+      if (!missingCol || !cols.includes(missingCol)) break;
+      cols = cols.filter((c) => c !== missingCol);
+    }
+
+    if (error && (error.code === '42P01' || error.code === 'PGRST205' || error.code === '42501')) {
+      const rpcRes = await (supabase as any).rpc('get_public_cars');
+      if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+        rawRows = rpcRes.data.slice(0, 200);
+        error = null;
+      } else {
+        const fallbackRes = await supabase
+          .from('cars')
+          .select(cols.join(', '))
+          .in('status', ['PUBLISHED', 'published'])
+          .order('created_at', { ascending: false })
+          .limit(200);
+        if (!fallbackRes.error && Array.isArray(fallbackRes.data)) {
+          rawRows = fallbackRes.data;
+          error = null;
+        }
+      }
+    }
+
+    if (!error && Array.isArray(rawRows) && rawRows.length > 0) {
+      const carIds = Array.from(new Set(rawRows.map((r) => String(r.id || '')).filter(Boolean)));
+      const dealerIds = Array.from(new Set(rawRows.map((r) => String(r.dealer_id || '')).filter(Boolean)));
+
+      const [mediaSettled, imagesSettled, dealersSettled] = await Promise.allSettled([
+        carIds.length > 0
+          ? supabase.from('car_media').select(PUBLIC_CAR_MEDIA_COLUMNS).in('car_id', carIds)
+          : Promise.resolve({ data: [] }),
+        carIds.length > 0
+          ? supabase.from('car_images').select(PUBLIC_CAR_IMAGE_COLUMNS).in('car_id', carIds)
+          : Promise.resolve({ data: [] }),
+        dealerIds.length > 0
+          ? supabase
+              .from('public_dealers')
+              .select('id, name, business_name, city, state, is_verified, joined_year')
+              .in('id', dealerIds)
+          : Promise.resolve({ data: [] }),
+      ]);
+
+      const mediaRows = mediaSettled.status === 'fulfilled' && Array.isArray((mediaSettled.value as any)?.data) ? (mediaSettled.value as any).data : [];
+      const imageRows = imagesSettled.status === 'fulfilled' && Array.isArray((imagesSettled.value as any)?.data) ? (imagesSettled.value as any).data : [];
+      const dealerRows = dealersSettled.status === 'fulfilled' && Array.isArray((dealersSettled.value as any)?.data) ? (dealersSettled.value as any).data : [];
+
+      const mediaByCar = new Map<string, any[]>();
+      mediaRows.forEach((m: any) => {
+        const k = String(m.car_id || '');
+        if (!k) return;
+        const arr = mediaByCar.get(k) || [];
+        arr.push(m);
+        mediaByCar.set(k, arr);
+      });
+
+      const imagesByCar = new Map<string, any[]>();
+      imageRows.forEach((img: any) => {
+        const k = String(img.car_id || '');
+        if (!k) return;
+        const arr = imagesByCar.get(k) || [];
+        arr.push(img);
+        imagesByCar.set(k, arr);
+      });
+
+      const dealerById = new Map<string, any>();
+      dealerRows.forEach((d: any) => {
+        if (d?.id) dealerById.set(String(d.id), d);
+      });
+
+      publishedCars = rawRows.map((row) =>
+        mapPublicCarRow(
+          sanitizePublicCarRow({
+            ...row,
+            car_media: Array.isArray(row.car_media) ? row.car_media : mediaByCar.get(String(row.id)) || [],
+            car_images: Array.isArray(row.car_images) ? row.car_images : imagesByCar.get(String(row.id)) || [],
+            dealers: row.dealers ?? (row.dealer_id ? dealerById.get(String(row.dealer_id)) || null : null),
+          })
+        )
+      );
     }
   }
 
@@ -484,11 +571,14 @@ NEVER generate SQL. Leave unmentioned filters as null.`;
       'No exact match found across all specified filters, so we have highlighted closest verified alternatives with disclosed differences below.';
   }
 
-  // Persist anonymized search analytics non-fatally
+  // Persist anonymized search analytics strictly via server-side service_role client (never anon fallback)
   let analyticsId: string | null = null;
-  if (supabase) {
+  const analyticsClient = getSupabaseAdminClient();
+  if (!analyticsClient) {
+    console.error('[vehicleSearchService] Cannot persist ai_search_analytics: SUPABASE_SERVICE_ROLE_KEY is unavailable.');
+  } else {
     try {
-      const { data: analyticsRow } = await supabase
+      const { data: analyticsRow, error: analyticsErr } = await analyticsClient
         .from('ai_search_analytics')
         .insert({
           query_text: params.query.slice(0, 300),
@@ -507,9 +597,13 @@ NEVER generate SQL. Leave unmentioned filters as null.`;
         })
         .select('id')
         .maybeSingle();
-      if (analyticsRow?.id) analyticsId = String(analyticsRow.id);
-    } catch {
-      // Non-fatal if migration not applied yet
+      if (analyticsErr) {
+        console.error('[vehicleSearchService] Failed to persist ai_search_analytics:', analyticsErr.message);
+      } else if (analyticsRow?.id) {
+        analyticsId = String(analyticsRow.id);
+      }
+    } catch (err: any) {
+      console.error('[vehicleSearchService] Exception persisting ai_search_analytics:', err?.message || err);
     }
   }
 

@@ -485,7 +485,8 @@ export const aiService = {
     apiJson<{ tablesExist: boolean; missingTables: string[] }>('/api/ai/db-status'),
 
   getMigrationSql: async (): Promise<string> => {
-    const res = await fetch('/api/ai/migration-sql');
+    const headers = await getAuthHeaders();
+    const res = await fetch('/api/ai/migration-sql', { headers });
     return res.ok ? await res.text() : '';
   },
 

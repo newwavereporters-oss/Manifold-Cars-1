@@ -93,8 +93,8 @@ function verifyCronSecret(authHeader: string | undefined): boolean {
   return crypto.timingSafeEqual(expectedBuf, providedBuf);
 }
 
-// Serve Pricing Agent additive SQL migration
-router.get('/migration-sql', standardApiLimiter, (_req, res: Response) => {
+// Serve Pricing Agent additive SQL migration (Admin-only)
+router.get('/migration-sql', requireAdmin, standardApiLimiter, (_req, res: Response) => {
   sendMigrationSqlFile('pricing-agent-migration.sql', '-- Pricing agent migration SQL missing.', res);
 });
 

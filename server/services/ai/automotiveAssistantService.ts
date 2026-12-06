@@ -1,7 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { z } from 'zod';
 import { runStructuredJsonResponse } from '../../lib/openai.js';
-import { getSupabaseClient } from '../../lib/supabaseServer.js';
+import { getSupabaseAdminClient, getSupabaseClient } from '../../lib/supabaseServer.js';
 
 export const AssistantChatRequestSchema = z.object({
   messages: z
@@ -61,21 +61,44 @@ export async function runAutomotiveAssistant(params: {
   maxOutputTokens?: number;
 }) {
   const supabase = params.supabase ?? getSupabaseClient();
+  const catalogClient = getSupabaseAdminClient() ?? supabase;
 
   let inventoryCatalog: Array<Record<string, unknown>> = [];
   let focusedVehicle: Record<string, unknown> | null = null;
   let dealerOwnVehicles: Array<Record<string, unknown>> = [];
 
-  if (supabase) {
-    const { data: pubCars } = await supabase
-      .from('cars')
+  if (catalogClient) {
+    let pubCars: any[] | null = null;
+    const viewRes = await catalogClient
+      .from('public_cars')
       .select(
         'id, slug, title, year, make, model, trim, body_type, condition, price, mileage, location, state, transmission, fuel_type'
       )
-      .in('status', ['PUBLISHED', 'published'])
       .order('is_featured', { ascending: false })
       .order('created_at', { ascending: false })
       .limit(35);
+
+    if (!viewRes.error && Array.isArray(viewRes.data)) {
+      pubCars = viewRes.data;
+    } else if (viewRes.error) {
+      const rpcRes = await (catalogClient as any).rpc('get_public_cars');
+      if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+        pubCars = rpcRes.data.slice(0, 35);
+      } else {
+        const legacyRes = await catalogClient
+          .from('cars')
+          .select(
+            'id, slug, title, year, make, model, trim, body_type, condition, price, mileage, location, state, transmission, fuel_type'
+          )
+          .in('status', ['PUBLISHED', 'published'])
+          .order('is_featured', { ascending: false })
+          .order('created_at', { ascending: false })
+          .limit(35);
+        if (!legacyRes.error && Array.isArray(legacyRes.data)) {
+          pubCars = legacyRes.data;
+        }
+      }
+    }
 
     if (Array.isArray(pubCars)) {
       inventoryCatalog = pubCars.map((c: any) => ({

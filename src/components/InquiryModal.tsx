@@ -46,7 +46,7 @@ export const InquiryModal: React.FC<InquiryModalProps> = ({
         car_price: car?.price || 0,
         full_name: fullName.trim(),
         phone_number: phone.trim(),
-        email: email.trim() || 'concierge-lead@manifold.ng',
+        email: email.trim() || undefined,
         location: location.trim(),
         preferred_contact: contactMethod,
         needs_financing: needsFinancing,

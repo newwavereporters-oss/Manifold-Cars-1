@@ -96,8 +96,8 @@ router.get('/db-migration-status', requireAdmin, standardApiLimiter, async (req:
   });
 });
 
-// Serve full SQL Migration for 1-click clipboard in Admin UI
-router.get('/migration-sql', standardApiLimiter, (_req: Request, res: Response) => {
+// Serve full SQL Migration for 1-click clipboard in Admin UI (Admin-only)
+router.get('/migration-sql', requireAdmin, standardApiLimiter, (_req: Request, res: Response) => {
   sendMigrationSqlFile('market-intelligence-migration.sql', '-- Migration file not found.', res);
 });
 

@@ -2,7 +2,12 @@ import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
 const STORAGE_KEY = 'manifold_supabase_credentials';
 
+export function isProductionEnvironment(): boolean {
+  return Boolean(typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.PROD);
+}
+
 function getCredentials() {
+  const isProd = isProductionEnvironment();
   const envUrl = (
     (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_URL) ||
     (typeof process !== 'undefined' && process.env?.VITE_SUPABASE_URL) ||
@@ -16,15 +21,17 @@ function getCredentials() {
 
   let localUrl = '';
   let localKey = '';
-  try {
-    const stored = localStorage.getItem(STORAGE_KEY);
-    if (stored) {
-      const parsed = JSON.parse(stored);
-      localUrl = (parsed.url || '').trim();
-      localKey = (parsed.anonKey || parsed.publishableKey || '').trim();
+  if (!isProd) {
+    try {
+      const stored = localStorage.getItem(STORAGE_KEY);
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        localUrl = (parsed.url || '').trim();
+        localKey = (parsed.anonKey || parsed.publishableKey || '').trim();
+      }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
   }
 
   const url = envUrl || localUrl;
@@ -36,7 +43,14 @@ function getCredentials() {
     url.startsWith('https://')
   );
 
-  return { url, key, isConfigured };
+  return {
+    url,
+    key,
+    isConfigured,
+    isProd,
+    isEnvConfigured: Boolean(envUrl && envKey),
+    hasLocalOverride: !isProd && Boolean(localUrl || localKey),
+  };
 }
 
 const creds = getCredentials();
@@ -53,6 +67,9 @@ export function getSupabaseConfig() {
     anonKey: c.key,
     publishableKey: c.key,
     isConfigured: c.isConfigured,
+    isProd: c.isProd,
+    isEnvConfigured: c.isEnvConfigured,
+    hasLocalOverride: c.hasLocalOverride,
   };
 }
 
@@ -77,6 +94,10 @@ export function getSupabaseClient(): SupabaseClient {
 }
 
 export function setSupabaseConfig(url: string, publishableKey: string): void {
+  if (isProductionEnvironment()) {
+    console.warn('Browser-stored Supabase credential overrides are disabled in production builds.');
+    return;
+  }
   try {
     localStorage.setItem(
       STORAGE_KEY,
@@ -89,6 +110,14 @@ export function setSupabaseConfig(url: string, publishableKey: string): void {
 }
 
 export function clearSupabaseConfig(): void {
+  if (isProductionEnvironment()) {
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    return;
+  }
   try {
     localStorage.removeItem(STORAGE_KEY);
     window.location.reload();

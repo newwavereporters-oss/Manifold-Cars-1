@@ -28,85 +28,13 @@ interface SupabaseSettingsModalProps {
   onStatusChange?: () => void;
 }
 
-const SUPABASE_SCHEMA_SQL = `-- MANIFOLD Automotive Marketplace — Supabase Schema
-CREATE TABLE IF NOT EXISTS public.cars (
-  id TEXT PRIMARY KEY,
-  slug TEXT NOT NULL UNIQUE,
-  title TEXT NOT NULL,
-  year INTEGER NOT NULL,
-  make TEXT NOT NULL,
-  model TEXT NOT NULL,
-  trim TEXT DEFAULT '',
-  body_type TEXT NOT NULL DEFAULT 'SUV',
-  condition TEXT NOT NULL DEFAULT 'Foreign Used',
-  price BIGINT NOT NULL,
-  original_price BIGINT,
-  is_price_reduced BOOLEAN DEFAULT false,
-  location TEXT NOT NULL,
-  state TEXT NOT NULL DEFAULT 'Lagos',
-  mileage INTEGER NOT NULL DEFAULT 0,
-  transmission TEXT NOT NULL DEFAULT 'Automatic',
-  fuel_type TEXT NOT NULL DEFAULT 'Petrol',
-  drive_type TEXT NOT NULL DEFAULT 'AWD',
-  engine TEXT DEFAULT '3.5L V6',
-  horsepower INTEGER,
-  exterior_color TEXT NOT NULL DEFAULT 'Metallic Black',
-  interior_color TEXT NOT NULL DEFAULT 'Black Leather',
-  seats INTEGER DEFAULT 5,
-  doors INTEGER DEFAULT 4,
-  is_featured BOOLEAN DEFAULT false,
-  status TEXT NOT NULL DEFAULT 'DRAFT',
-  views_count INTEGER DEFAULT 0,
-  description TEXT,
-  features JSONB DEFAULT '[]'::jsonb,
-  youtube_video_id TEXT,
-  youtube_url TEXT,
-  youtube_thumbnail_url TEXT,
-  video_title TEXT,
-  video_duration TEXT DEFAULT '12:00',
-  video_type TEXT DEFAULT 'full_review',
-  video_presenter TEXT DEFAULT 'MANIFOLD Presenter',
-  gallery_image_1_url TEXT,
-  gallery_image_2_url TEXT,
-  is_verified BOOLEAN DEFAULT true,
-  inspection_score INTEGER DEFAULT 95,
-  verified_date TEXT,
-  verified_by TEXT DEFAULT 'MANIFOLD Field Unit',
-  dealer_id TEXT DEFAULT 'dlr-partner-01',
-  dealer_name TEXT DEFAULT 'Prestige Motors Lekki',
-  dealer_city TEXT DEFAULT 'Lekki',
-  dealer_state TEXT DEFAULT 'Lagos',
-  created_at TIMESTAMPTZ DEFAULT NOW(),
-  updated_at TIMESTAMPTZ DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS public.media_reviews (
-  id TEXT PRIMARY KEY,
-  title TEXT NOT NULL,
-  video_type TEXT NOT NULL DEFAULT 'Car Review',
-  youtube_url TEXT NOT NULL,
-  youtube_video_id TEXT NOT NULL,
-  youtube_thumbnail_url TEXT,
-  car_id TEXT REFERENCES public.cars(id) ON DELETE SET NULL,
-  car_title TEXT,
-  description TEXT,
-  status TEXT NOT NULL DEFAULT 'Published',
-  is_featured BOOLEAN DEFAULT false,
-  is_primary BOOLEAN DEFAULT false,
-  duration TEXT DEFAULT '12:00',
-  views_count TEXT DEFAULT '1.2k views',
-  presenter TEXT DEFAULT 'MANIFOLD Media Team',
-  created_at TIMESTAMPTZ DEFAULT NOW(),
-  updated_at TIMESTAMPTZ DEFAULT NOW()
-);
-
-ALTER TABLE public.cars ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.media_reviews ENABLE ROW LEVEL SECURITY;
-CREATE POLICY "Public Read Cars" ON public.cars FOR SELECT USING (true);
-CREATE POLICY "Public Write Cars" ON public.cars FOR ALL USING (true);
-CREATE POLICY "Public Read Media" ON public.media_reviews FOR SELECT USING (true);
-CREATE POLICY "Public Write Media" ON public.media_reviews FOR ALL USING (true);
-`;
+const SCHEMA_MIGRATION_ORDER_GUIDE = `-- MANIFOLD Authoritative Supabase Setup Order
+-- Execute these repository SQL files in Supabase Dashboard > SQL Editor (in order):
+--   1. src/db/supabase-schema.sql
+--   2. src/db/security-hardening-phase2a.sql
+--   3. src/db/phase2a-server-authority-hardening.sql
+--
+-- NEVER apply permissive USING (true) write policies on cars, media_reviews, or PII tables.`;
 
 export const SupabaseSettingsModal: React.FC<SupabaseSettingsModalProps> = ({
   isOpen,
@@ -120,6 +48,7 @@ export const SupabaseSettingsModal: React.FC<SupabaseSettingsModalProps> = ({
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
   const [copiedSql, setCopiedSql] = useState(false);
   const [configured, setConfigured] = useState(false);
+  const [isProdLocked, setIsProdLocked] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
@@ -127,6 +56,7 @@ export const SupabaseSettingsModal: React.FC<SupabaseSettingsModalProps> = ({
       setUrl(current.url);
       setAnonKey(current.anonKey);
       setConfigured(current.isConfigured);
+      setIsProdLocked(Boolean(current.isProd));
       setTestResult(null);
     }
   }, [isOpen]);
@@ -142,6 +72,13 @@ export const SupabaseSettingsModal: React.FC<SupabaseSettingsModalProps> = ({
   };
 
   const handleSave = async () => {
+    if (isProdLocked) {
+      setTestResult({
+        success: false,
+        message: 'Production deployments only accept environment variables (VITE_SUPABASE_URL / VITE_SUPABASE_PUBLISHABLE_KEY). Browser overrides are disabled.',
+      });
+      return;
+    }
     if (!url.trim() || !anonKey.trim()) {
       setTestResult({
         success: false,
@@ -190,6 +127,13 @@ export const SupabaseSettingsModal: React.FC<SupabaseSettingsModalProps> = ({
 
   const handleDisconnect = () => {
     clearSupabaseConfig();
+    if (isProdLocked) {
+      setTestResult({
+        success: false,
+        message: 'Environment-configured Supabase connection cannot be disconnected from the browser in production.',
+      });
+      return;
+    }
     setUrl('');
     setAnonKey('');
     setConfigured(false);
@@ -202,7 +146,7 @@ export const SupabaseSettingsModal: React.FC<SupabaseSettingsModalProps> = ({
 
   const handleCopySql = () => {
     if (navigator.clipboard) {
-      navigator.clipboard.writeText(SUPABASE_SCHEMA_SQL);
+      navigator.clipboard.writeText(SCHEMA_MIGRATION_ORDER_GUIDE);
       setCopiedSql(true);
       setTimeout(() => setCopiedSql(false), 3000);
     }
@@ -266,6 +210,12 @@ export const SupabaseSettingsModal: React.FC<SupabaseSettingsModalProps> = ({
             </div>
           )}
 
+          {isProdLocked && (
+            <div className="p-3.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-xs">
+              <strong>Production Environment Lock:</strong> Supabase connection is managed via server/deployment environment variables (<code>VITE_SUPABASE_URL</code> &amp; <code>VITE_SUPABASE_PUBLISHABLE_KEY</code>). Browser overrides are disabled.
+            </div>
+          )}
+
           {/* Form */}
           <div className="space-y-4">
             <div>
@@ -286,8 +236,9 @@ export const SupabaseSettingsModal: React.FC<SupabaseSettingsModalProps> = ({
                 type="text"
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
+                readOnly={isProdLocked}
                 placeholder="https://xyzcompany.supabase.co"
-                className="w-full h-10 px-3 bg-gray-50 border border-gray-200 rounded-lg text-xs text-gray-900 focus:bg-white focus:border-[#071A2B] outline-none font-mono"
+                className="w-full h-10 px-3 bg-gray-50 border border-gray-200 rounded-lg text-xs text-gray-900 focus:bg-white focus:border-[#071A2B] outline-none font-mono read-only:opacity-75"
               />
               <p className="text-[10px] text-gray-400 mt-1">
                 Found in: <strong>Project Settings &gt; API &gt; Project URL</strong>
@@ -302,8 +253,9 @@ export const SupabaseSettingsModal: React.FC<SupabaseSettingsModalProps> = ({
                 type="password"
                 value={anonKey}
                 onChange={(e) => setAnonKey(e.target.value)}
+                readOnly={isProdLocked}
                 placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-                className="w-full h-10 px-3 bg-gray-50 border border-gray-200 rounded-lg text-xs text-gray-900 focus:bg-white focus:border-[#071A2B] outline-none font-mono"
+                className="w-full h-10 px-3 bg-gray-50 border border-gray-200 rounded-lg text-xs text-gray-900 focus:bg-white focus:border-[#071A2B] outline-none font-mono read-only:opacity-75"
               />
               <p className="text-[10px] text-gray-400 mt-1">
                 Found in: <strong>Project Settings &gt; API &gt; Project API keys &gt; anon public</strong>
@@ -324,7 +276,7 @@ export const SupabaseSettingsModal: React.FC<SupabaseSettingsModalProps> = ({
                 <span>Test Connection</span>
               </button>
 
-              {configured && (
+              {configured && !isProdLocked && (
                 <button
                   type="button"
                   onClick={handleDisconnect}
@@ -345,19 +297,21 @@ export const SupabaseSettingsModal: React.FC<SupabaseSettingsModalProps> = ({
                   className="px-3.5 py-2 bg-gray-800 hover:bg-gray-900 text-white rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   {isSyncing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                  <span>Push Local to Supabase</span>
+                  <span>Refresh Live Data</span>
                 </button>
               )}
 
-              <button
-                type="button"
-                onClick={handleSave}
-                disabled={isSyncing || isTesting}
-                className="px-5 py-2 bg-[#EF233C] hover:bg-[#d91b32] text-white rounded-lg text-xs font-bold uppercase tracking-wider transition shadow flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-              >
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>Save & Connect</span>
-              </button>
+              {!isProdLocked && (
+                <button
+                  type="button"
+                  onClick={handleSave}
+                  disabled={isSyncing || isTesting}
+                  className="px-5 py-2 bg-[#EF233C] hover:bg-[#d91b32] text-white rounded-lg text-xs font-bold uppercase tracking-wider transition shadow flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>Save & Connect</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -366,7 +320,7 @@ export const SupabaseSettingsModal: React.FC<SupabaseSettingsModalProps> = ({
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-gray-800 flex items-center gap-1.5">
                 <ShieldCheck className="w-4 h-4 text-[#3ECF8E]" />
-                Supabase SQL Database Migration Script
+                Hardened Migration Order Guide
               </span>
               <button
                 type="button"
@@ -374,11 +328,11 @@ export const SupabaseSettingsModal: React.FC<SupabaseSettingsModalProps> = ({
                 className="px-2.5 py-1 bg-white border border-gray-200 hover:border-gray-400 rounded text-[11px] font-bold text-gray-700 flex items-center gap-1 transition cursor-pointer"
               >
                 {copiedSql ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedSql ? 'Copied to Clipboard!' : 'Copy SQL Schema'}</span>
+                <span>{copiedSql ? 'Copied Guide!' : 'Copy Migration Order'}</span>
               </button>
             </div>
             <p className="text-[11px] text-gray-500 leading-relaxed">
-              To create the <strong>cars</strong> and <strong>media_reviews</strong> tables in your Supabase project, click "Copy SQL Schema", open your Supabase Dashboard &gt; <strong>SQL Editor</strong>, paste, and click <strong>Run</strong>.
+              Apply the hardened SQL migrations from <code className="bg-gray-200/70 px-1 rounded">src/db/</code> in sequence: <code className="bg-gray-200/70 px-1 rounded">supabase-schema.sql</code>, <code className="bg-gray-200/70 px-1 rounded">security-hardening-phase2a.sql</code>, and <code className="bg-gray-200/70 px-1 rounded">phase2a-server-authority-hardening.sql</code> inside Supabase Dashboard &gt; <strong>SQL Editor</strong>.
             </p>
           </div>
         </div>

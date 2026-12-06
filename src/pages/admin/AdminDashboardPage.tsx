@@ -2065,7 +2065,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
               {sales.length === 0 ? (
                 <div className="p-8 text-center text-xs text-gray-500">
-                  No vehicle sales finalized yet. Completed deals and 2.5% brokerage commissions will be listed here.
+                  No vehicle sales finalized yet. Completed deals and server-calculated commissions will be listed here.
                 </div>
               ) : (
                 <div className="overflow-x-auto">
@@ -2110,7 +2110,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   Brokerage Commissions (public.commissions)
                 </h3>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  MANIFOLD commission ledger (2.5% brokerage on verified sales).
+                  MANIFOLD commission ledger (computed server-side from active commission tiers and dealer agreements).
                 </p>
               </div>
 

@@ -1,8 +1,15 @@
 import { Car } from '../types';
-import { supabase, isSupabaseConfigured, getSupabaseConfig } from '../lib/supabase';
+import { supabase, isSupabaseConfigured, checkIsSupabaseConfigured, getSupabaseConfig } from '../lib/supabase';
 import { extractYouTubeVideoId, getYouTubeThumbnailUrl, formatStandardYouTubeUrl } from '../utils/youtube';
 import { buildVehicleModelTitle, generateUuid, normalizeVehicleCondition } from '../utils/carMedia';
 import { isApprovedVehicleImageUrl } from '../utils/vehicleImageUrl';
+import {
+  extractMissingColumnFromError,
+  PUBLIC_CAR_COLUMN_LIST,
+  PUBLIC_CAR_IMAGE_COLUMNS,
+  PUBLIC_CAR_MEDIA_COLUMNS,
+  sanitizePublicCarRow,
+} from '../utils/publicCarColumns';
 import { brandService } from './brandService';
 import { categoryService } from './categoryService';
 
@@ -277,10 +284,10 @@ class CarService {
 
     const [mediaSettled, imagesSettled, dealersSettled] = await Promise.allSettled([
       !hasJoinedMedia && carIds.length > 0
-        ? supabase.from('car_media').select('*').in('car_id', carIds)
+        ? supabase.from('car_media').select(PUBLIC_CAR_MEDIA_COLUMNS).in('car_id', carIds)
         : Promise.resolve({ data: [], error: null }),
       !hasJoinedImages && carIds.length > 0
-        ? supabase.from('car_images').select('*').in('car_id', carIds)
+        ? supabase.from('car_images').select(PUBLIC_CAR_IMAGE_COLUMNS).in('car_id', carIds)
         : Promise.resolve({ data: [], error: null }),
       fetchSafeDealers(),
     ]);
@@ -413,22 +420,34 @@ class CarService {
           // load shared public inventory from /api/cars instead of failing.
           resolvedRows = await this.fetchPublicCarsViaApi();
         } else {
-          // 1. Primary car + media/images query (dealer display metadata enriched via public_dealers)
-          let primary: any = await supabase
-            .from('cars')
-            .select(`
-              *,
-              car_media (*),
-              car_images (*)
-            `)
-            .order('created_at', { ascending: false });
+          // 1. Primary car + media/images query using explicit non-commercial column projection
+          let carCols: string[] = [...PUBLIC_CAR_COLUMN_LIST];
+          let primary: any = { data: null, error: null };
 
-          if (primary.error?.code === '42703') {
-            primary = await supabase.from('cars').select(`
-              *,
-              car_media (*),
-              car_images (*)
-            `);
+          for (let attempt = 0; attempt < 8; attempt += 1) {
+            primary = await supabase
+              .from('cars')
+              .select(`
+                ${carCols.join(', ')},
+                car_media (${PUBLIC_CAR_MEDIA_COLUMNS}),
+                car_images (${PUBLIC_CAR_IMAGE_COLUMNS})
+              `)
+              .order('created_at', { ascending: false });
+
+            if (!primary.error) break;
+            if (primary.error?.code === '42703') {
+              const missingCol = extractMissingColumnFromError(primary.error);
+              if (missingCol && carCols.includes(missingCol)) {
+                carCols = carCols.filter((c) => c !== missingCol);
+                continue;
+              }
+              primary = await supabase.from('cars').select(`
+                ${carCols.join(', ')},
+                car_media (${PUBLIC_CAR_MEDIA_COLUMNS}),
+                car_images (${PUBLIC_CAR_IMAGE_COLUMNS})
+              `);
+            }
+            break;
           }
 
           if (!primary.error && Array.isArray(primary.data)) {
@@ -439,13 +458,22 @@ class CarService {
               '[carService] Relational cars query failed; falling back to decoupled table fetch:',
               primary.error?.message
             );
-            let fallbackQuery = await supabase
-              .from('cars')
-              .select('*')
-              .order('created_at', { ascending: false });
+            let fallbackQuery: any = { data: null, error: null };
+            for (let attempt = 0; attempt < 8; attempt += 1) {
+              fallbackQuery = await supabase
+                .from('cars')
+                .select(carCols.join(', '))
+                .order('created_at', { ascending: false });
 
-            if (fallbackQuery.error?.code === '42703') {
-              fallbackQuery = await supabase.from('cars').select('*');
+              if (fallbackQuery.error?.code === '42703') {
+                const missingCol = extractMissingColumnFromError(fallbackQuery.error);
+                if (missingCol && carCols.includes(missingCol)) {
+                  carCols = carCols.filter((c) => c !== missingCol);
+                  continue;
+                }
+                fallbackQuery = await supabase.from('cars').select(carCols.join(', '));
+              }
+              break;
             }
 
             if (fallbackQuery.error) {
@@ -458,7 +486,7 @@ class CarService {
           }
         }
 
-        this.cache = (resolvedRows || []).map(mapSupabaseToCar);
+        this.cache = (resolvedRows || []).map((row) => mapSupabaseToCar(sanitizePublicCarRow(row)));
         this.hasLoaded = true;
         this.loading = false;
         this.lastError = null;
@@ -489,59 +517,91 @@ class CarService {
       return apiRow ? mapSupabaseToCar(apiRow) : null;
     }
 
-    const primary = await supabase
-      .from('cars')
-      .select(`
-        *,
-        car_media (*),
-        car_images (*)
-      `)
-      .eq('id', id)
-      .maybeSingle();
+    let carCols: string[] = [...PUBLIC_CAR_COLUMN_LIST];
+    let primary: any = { data: null, error: null };
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      primary = await supabase
+        .from('cars')
+        .select(`
+          ${carCols.join(', ')},
+          car_media (${PUBLIC_CAR_MEDIA_COLUMNS}),
+          car_images (${PUBLIC_CAR_IMAGE_COLUMNS})
+        `)
+        .eq('id', id)
+        .maybeSingle();
+
+      if (!primary.error) break;
+      const missingCol = extractMissingColumnFromError(primary.error);
+      if (missingCol && carCols.includes(missingCol)) {
+        carCols = carCols.filter((c) => c !== missingCol);
+        continue;
+      }
+      break;
+    }
 
     if (!primary.error) {
       if (!primary.data) return null;
-      const [enriched] = await this.enrichCarsFromSeparateTables([primary.data]);
+      const [enriched] = await this.enrichCarsFromSeparateTables([sanitizePublicCarRow(primary.data)]);
       return enriched ? mapSupabaseToCar(enriched) : null;
     }
 
-    const fallback = await supabase.from('cars').select('*').eq('id', id).maybeSingle();
+    const fallback = await supabase
+      .from('cars')
+      .select(carCols.join(', '))
+      .eq('id', id)
+      .maybeSingle();
     if (fallback.error) {
       throw new Error(formatCarQueryError('Failed to load vehicle', fallback.error));
     }
     if (!fallback.data) return null;
-    const [enriched] = await this.enrichCarsFromSeparateTables([fallback.data]);
+    const [enriched] = await this.enrichCarsFromSeparateTables([sanitizePublicCarRow(fallback.data)]);
     return enriched ? mapSupabaseToCar(enriched) : null;
   }
 
   public async getCarBySlug(slug: string): Promise<Car | null> {
     if (!isSupabaseConfigured) {
       const apiRow = await this.fetchPublicCarViaApi(slug);
-      return apiRow ? mapSupabaseToCar(apiRow) : null;
+      return apiRow ? mapSupabaseToCar(sanitizePublicCarRow(apiRow)) : null;
     }
 
-    const primary = await supabase
-      .from('cars')
-      .select(`
-        *,
-        car_media (*),
-        car_images (*)
-      `)
-      .eq('slug', slug)
-      .maybeSingle();
+    let carCols: string[] = [...PUBLIC_CAR_COLUMN_LIST];
+    let primary: any = { data: null, error: null };
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      primary = await supabase
+        .from('cars')
+        .select(`
+          ${carCols.join(', ')},
+          car_media (${PUBLIC_CAR_MEDIA_COLUMNS}),
+          car_images (${PUBLIC_CAR_IMAGE_COLUMNS})
+        `)
+        .eq('slug', slug)
+        .maybeSingle();
+
+      if (!primary.error) break;
+      const missingCol = extractMissingColumnFromError(primary.error);
+      if (missingCol && carCols.includes(missingCol)) {
+        carCols = carCols.filter((c) => c !== missingCol);
+        continue;
+      }
+      break;
+    }
 
     if (!primary.error) {
       if (!primary.data) return null;
-      const [enriched] = await this.enrichCarsFromSeparateTables([primary.data]);
+      const [enriched] = await this.enrichCarsFromSeparateTables([sanitizePublicCarRow(primary.data)]);
       return enriched ? mapSupabaseToCar(enriched) : null;
     }
 
-    const fallback = await supabase.from('cars').select('*').eq('slug', slug).maybeSingle();
+    const fallback = await supabase
+      .from('cars')
+      .select(carCols.join(', '))
+      .eq('slug', slug)
+      .maybeSingle();
     if (fallback.error) {
       throw new Error(formatCarQueryError('Failed to load vehicle', fallback.error));
     }
     if (!fallback.data) return null;
-    const [enriched] = await this.enrichCarsFromSeparateTables([fallback.data]);
+    const [enriched] = await this.enrichCarsFromSeparateTables([sanitizePublicCarRow(fallback.data)]);
     return enriched ? mapSupabaseToCar(enriched) : null;
   }
 
@@ -550,8 +610,48 @@ class CarService {
    * Saves to public.cars, public.car_media, public.car_images
    */
   public async createCar(carData: Partial<Car>): Promise<Car> {
-    if (!isSupabaseConfigured) {
+    if (!checkIsSupabaseConfigured()) {
       throw new Error('Supabase is not configured. Unable to persist vehicle.');
+    }
+
+    const { data: sessionResult } = await supabase.auth.getSession();
+    const accessToken = sessionResult?.session?.access_token;
+    if (accessToken && typeof window !== 'undefined') {
+      const res = await fetch('/api/admin/cars', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          ...carData,
+          youtube_url: carData.video?.youtube_url,
+          youtube_video_id: carData.video?.youtube_video_id,
+          youtube_thumbnail_url: carData.video?.youtube_thumbnail_url,
+          video_title: carData.video?.video_title,
+          video_duration: carData.video?.video_duration,
+          video_type: carData.video?.video_type,
+          presenter_name: carData.video?.presenter_name,
+          is_verified: carData.verification?.is_verified,
+          inspection_score: carData.verification?.inspection_score,
+          verified_date: carData.verification?.verified_date,
+          verified_by: carData.verification?.verified_by,
+          dealer_id: carData.dealer?.id,
+          dealer_name: carData.dealer?.name,
+          dealer_city: carData.dealer?.city,
+          dealer_state: carData.dealer?.state,
+        }),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(payload?.error || `Failed to create car (${res.status}).`);
+      }
+      await this.getCars();
+      const created = payload?.car?.id ? await this.getCarById(payload.car.id) : null;
+      if (!created) {
+        throw new Error('Vehicle was created but could not be re-fetched.');
+      }
+      return created;
     }
 
     const id = carData.id && UUID_REGEX.test(carData.id) ? carData.id : generateUuid();
@@ -692,8 +792,47 @@ class CarService {
    * Section 9 & 10: UPDATE CAR in Supabase
    */
   public async updateCar(id: string, updates: Partial<Car>): Promise<Car> {
-    if (!isSupabaseConfigured) {
+    if (!checkIsSupabaseConfigured()) {
       throw new Error('Supabase is not configured. Unable to update vehicle.');
+    }
+
+    const { data: sessionResult } = await supabase.auth.getSession();
+    const accessToken = sessionResult?.session?.access_token;
+    if (accessToken && typeof window !== 'undefined') {
+      const res = await fetch(`/api/admin/cars/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          ...updates,
+          ...(updates.video !== undefined
+            ? {
+                youtube_url: updates.video?.youtube_url ?? null,
+                youtube_video_id: updates.video?.youtube_video_id ?? null,
+                youtube_thumbnail_url: updates.video?.youtube_thumbnail_url ?? null,
+                video_title: updates.video?.video_title,
+                video_duration: updates.video?.video_duration,
+                video_type: updates.video?.video_type,
+                presenter_name: updates.video?.presenter_name,
+              }
+            : {}),
+          ...(updates.verification?.is_verified !== undefined
+            ? { is_verified: updates.verification.is_verified }
+            : {}),
+        }),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(payload?.error || `Failed to update car (${res.status}).`);
+      }
+      await this.getCars();
+      const updated = await this.getCarById(id);
+      if (!updated) {
+        throw new Error(`Vehicle ${id} updated, but could not be reloaded.`);
+      }
+      return updated;
     }
 
     const carUpdateRow: any = {
@@ -828,8 +967,23 @@ class CarService {
    * Section 9: DELETE / ARCHIVE CAR
    */
   public async deleteCar(id: string): Promise<boolean> {
-    if (!isSupabaseConfigured) {
+    if (!checkIsSupabaseConfigured()) {
       throw new Error('Supabase is not configured.');
+    }
+
+    const { data: sessionResult } = await supabase.auth.getSession();
+    const accessToken = sessionResult?.session?.access_token;
+    if (accessToken && typeof window !== 'undefined') {
+      const res = await fetch(`/api/admin/cars/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(payload?.error || `Failed to delete car (${res.status}).`);
+      }
+      await this.getCars();
+      return true;
     }
 
     const { error } = await supabase.from('cars').delete().eq('id', id);

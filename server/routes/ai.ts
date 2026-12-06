@@ -93,7 +93,9 @@ aiRouter.get(
       provider: 'openai',
       ...config,
       ready: config.apiKeyConfigured && config.modelConfigured,
-      rateLimiterScope: 'per-instance-memory',
+      rateLimiterScope: getSupabaseAdminClient()
+        ? 'postgres-rpc-fail-closed-public'
+        : 'fail-closed-store-unavailable',
       timestamp: new Date().toISOString(),
     });
   }
@@ -107,7 +109,7 @@ aiRouter.post(
     const requestId = makeRequestId();
     const started = Date.now();
     const dbClient = getSupabaseAdminClient() ?? req.auth?.supabase;
-    const setting = await getModuleSetting('health_test', dbClient);
+    const setting = await getModuleSetting('health_test', dbClient, { isAdmin: true });
     const bodyModel =
       typeof req.body?.modelOverride === 'string' && req.body.modelOverride.trim()
         ? req.body.modelOverride.trim()
@@ -185,13 +187,18 @@ aiRouter.post(
   }
 );
 
-aiRouter.get('/migration-sql', (_req: Request, res: Response) => {
-  sendMigrationSqlFile(
-    'ai-platform-migration.sql',
-    '-- Migration SQL file not found on server.',
-    res
-  );
-});
+aiRouter.get(
+  '/migration-sql',
+  requireAdmin,
+  standardApiLimiter,
+  (_req: Request, res: Response) => {
+    sendMigrationSqlFile(
+      'ai-platform-migration.sql',
+      '-- Migration SQL file not found on server.',
+      res
+    );
+  }
+);
 
 aiRouter.get(
   '/db-status',
@@ -474,13 +481,13 @@ aiRouter.post(
 
 const SearchEventSchema = z.object({
   analyticsId: z.string().uuid(),
-  clickedCarId: z.string().trim().max(120).optional(),
+  clickedCarId: z.string().uuid().optional(),
   enquiryConverted: z.boolean().optional(),
 });
 
 aiRouter.post(
   '/search/event',
-  standardApiLimiter,
+  aiSearchLimiter,
   async (req: Request, res: Response) => {
     const parsed = SearchEventSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -488,23 +495,61 @@ aiRouter.post(
       return;
     }
 
-    const supabase = getSupabaseClient();
-    if (!supabase) {
+    const adminSupabase = getSupabaseAdminClient();
+    if (!adminSupabase) {
       res.json({ updated: false });
       return;
     }
 
     try {
       const updates: Record<string, unknown> = {};
-      if (parsed.data.clickedCarId) updates.clicked_car_id = parsed.data.clickedCarId;
+      if (parsed.data.clickedCarId) {
+        let carExistsRes = await adminSupabase
+          .from('public_cars')
+          .select('id')
+          .eq('id', parsed.data.clickedCarId)
+          .maybeSingle();
+
+        if (
+          carExistsRes.error &&
+          (carExistsRes.error.code === '42P01' || carExistsRes.error.code === 'PGRST205')
+        ) {
+          carExistsRes = await adminSupabase
+            .from('cars')
+            .select('id')
+            .eq('id', parsed.data.clickedCarId)
+            .in('status', ['PUBLISHED', 'published'])
+            .maybeSingle();
+        }
+
+        if (!carExistsRes.data?.id) {
+          res.status(400).json({ error: 'Referenced vehicle was not found.' });
+          return;
+        }
+        updates.clicked_car_id = parsed.data.clickedCarId;
+      }
       if (parsed.data.enquiryConverted !== undefined) {
         updates.enquiry_converted = parsed.data.enquiryConverted;
       }
 
-      if (Object.keys(updates).length > 0) {
-        await supabase.from('ai_search_analytics').update(updates).eq('id', parsed.data.analyticsId);
+      if (Object.keys(updates).length === 0) {
+        res.json({ updated: false });
+        return;
       }
-      res.json({ updated: true });
+
+      const { data: updatedRow, error: updateError } = await adminSupabase
+        .from('ai_search_analytics')
+        .update(updates)
+        .eq('id', parsed.data.analyticsId)
+        .select('id')
+        .maybeSingle();
+
+      if (updateError) {
+        res.json({ updated: false });
+        return;
+      }
+
+      res.json({ updated: Boolean(updatedRow?.id) });
     } catch {
       res.json({ updated: false });
     }
@@ -776,7 +821,9 @@ aiRouter.post(
 
     const requestId = makeRequestId();
     const started = Date.now();
-    const setting = await getModuleSetting('market_insights', insightsDb);
+    const setting = await getModuleSetting('market_insights', insightsDb, {
+      isAdmin: authorizedRole === 'admin',
+    });
 
     if (parsed.data.includeAiSummary && !setting.enabled) {
       res.status(503).json({

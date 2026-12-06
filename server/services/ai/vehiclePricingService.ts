@@ -1,7 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { z } from 'zod';
 import { runStructuredJsonResponse } from '../../lib/openai.js';
-import { getSupabaseClient } from '../../lib/supabaseServer.js';
+import { getSupabaseAdminClient, getSupabaseClient } from '../../lib/supabaseServer.js';
 import { calculateMarketPriceEstimate } from '../pricingAgent/calculator.js';
 import { extractDomainFromUrl, normalizeListingUrl } from '../pricingAgent/deduplicator.js';
 import {
@@ -224,7 +224,7 @@ export async function runVehiclePriceIntelligence(params: {
   modelOverride?: string | null;
   maxOutputTokens?: number;
 }) {
-  const supabase = params.supabase ?? getSupabaseClient();
+  const catalogClient = getSupabaseAdminClient() ?? params.supabase ?? getSupabaseClient();
   const { input } = params;
   const normalizedTargetMake = normalizeBrandName(input.make);
   const normalizedTargetModel = normalizeModelName(input.model);
@@ -236,15 +236,59 @@ export async function runVehiclePriceIntelligence(params: {
   let lastResearchAt: string | null = null;
   let priceHistory: PriceHistoryPoint[] = [];
 
-  if (supabase) {
-    const [carsRes, obsRes] = await Promise.all([
-      supabase
-        .from('cars')
-        .select('id, make, model, trim, year, condition, mileage, location, state, price, created_at')
+  if (catalogClient) {
+    const fetchComparableCars = async () => {
+      const publicCols = 'id, make, model, trim, year, condition, mileage, location, state, price, created_at';
+      const viewRes = await catalogClient
+        .from('public_cars')
+        .select(publicCols)
         .ilike('make', input.make)
         .in('status', ['PUBLISHED', 'published'])
-        .limit(120),
-      supabase
+        .limit(120);
+
+      if (!viewRes.error) return viewRes;
+
+      const code = String(viewRes.error.code || '').toUpperCase();
+      const msg = String(viewRes.error.message || '').toLowerCase();
+      const isMissingOrDenied =
+        code === '42P01' ||
+        code === 'PGRST205' ||
+        code === '42501' ||
+        msg.includes('public_cars') ||
+        msg.includes('permission denied') ||
+        msg.includes('does not exist');
+
+      if (!isMissingOrDenied) return viewRes;
+
+      if (typeof (catalogClient as any).rpc === 'function') {
+        const rpcRes = await (catalogClient as any).rpc('get_public_cars');
+        if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+          return {
+            data: rpcRes.data
+              .filter(
+                (r: any) =>
+                  normalizeBrandName(String(r?.make || '')) === normalizedTargetMake &&
+                  String(r?.status || '').toUpperCase() === 'PUBLISHED'
+              )
+              .slice(0, 120),
+            error: null,
+          };
+        }
+      }
+
+      if (code === '42501') return viewRes;
+
+      return catalogClient
+        .from('cars')
+        .select(publicCols)
+        .ilike('make', input.make)
+        .in('status', ['PUBLISHED', 'published'])
+        .limit(120);
+    };
+
+    const [carsRes, obsRes] = await Promise.all([
+      fetchComparableCars(),
+      catalogClient
         .from('market_price_observations')
         .select(
           'id, make, model, trim, year, condition, market_category, mileage, location, price, source_name, source_url, publisher, observed_at, created_at, is_duplicate, quality_status, status'
@@ -329,7 +373,7 @@ export async function runVehiclePriceIntelligence(params: {
 
     // Fetch historical estimate snapshots & latest agent research timestamp when migrated
     try {
-      let estQuery = supabase
+      let estQuery = catalogClient
         .from('market_price_estimates')
         .select('median_price, valid_observation_count, confidence_level, last_research_at')
         .ilike('make', input.make)
@@ -359,7 +403,8 @@ export async function runVehiclePriceIntelligence(params: {
 
     if (params.role === 'admin' || params.role === 'dealer') {
       try {
-        const { count } = await supabase
+        const salesClient = params.supabase ?? catalogClient;
+        const { count } = await salesClient
           .from('cars')
           .select('id', { count: 'exact', head: true })
           .ilike('make', input.make)
