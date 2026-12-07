@@ -17,6 +17,7 @@ const OPTIONAL_CAR_SCHEMA_COLUMNS = new Set([
   'trim',
   'previous_price',
   'original_price',
+  'minimum_price',
   'views_count',
   'horsepower',
   'engine',
@@ -68,6 +69,7 @@ export interface DealerCarFormInput {
   doors?: number;
   price: number;
   previous_price?: number | null;
+  minimum_price?: number | null;
   location: string;
   state?: string;
   description: string;
@@ -92,6 +94,7 @@ export interface DealerCarRecord {
   condition: string;
   price: number;
   previous_price?: number | null;
+  minimum_price?: number | null;
   currency: string;
   mileage: number;
   transmission: string;
@@ -136,6 +139,7 @@ export interface DealerVehicleMutationResult {
   car: DealerCarRecord | null;
   createdCarId?: string | null;
   error: string | null;
+  errorCode?: string | null;
   errorDetails?: DealerVehicleWriteErrorDetails | null;
   partialMediaError?: string | null;
 }
@@ -209,8 +213,14 @@ export function formatDealerSupabaseWriteError(
     payloadKeys: context.payloadKeys,
   };
 
+  const combinedLimitText = `${code || ''} ${rawMessage} ${details || ''} ${hint || ''}`.toUpperCase();
+  const isListingLimitReached = combinedLimitText.includes('LISTING_LIMIT_REACHED');
+
   let userMessage: string;
-  if (code === '42501') {
+  if (isListingLimitReached) {
+    userMessage =
+      'You have reached your current vehicle listing limit. Upgrade your dealership subscription plan to publish additional vehicles, or save as a Draft.';
+  } else if (code === '42501') {
     userMessage =
       'You do not currently have permission to save this vehicle. Please verify your dealership account is active and approved.';
   } else if (code === '22P02' || code === '23502' || code === '23514') {
@@ -417,9 +427,13 @@ class DealerVehicleService {
         });
         const payload = await apiRes.json().catch(() => ({}));
         if (!apiRes.ok) {
+          const isLimit =
+            payload?.code === 'LISTING_LIMIT_REACHED' ||
+            String(payload?.error || '').toUpperCase().includes('LISTING_LIMIT_REACHED');
           return {
             car: null,
             error: payload?.error || `Unable to save vehicle (${apiRes.status}).`,
+            errorCode: isLimit ? 'LISTING_LIMIT_REACHED' : payload?.code || null,
           };
         }
         const confirmed = payload?.car ? this.mapRowToRecord(payload.car) : null;
@@ -503,7 +517,18 @@ class DealerVehicleService {
       const makeClean = (input.make || '').trim();
       const modelClean = (input.model || '').trim();
       const numericPrice = Number(input.price) || 0;
+      const numericMinPrice =
+        input.minimum_price !== undefined && input.minimum_price !== null
+          ? Number(input.minimum_price)
+          : null;
       const numericMileage = Math.max(0, Number(input.mileage) || 0);
+
+      if (numericMinPrice !== null && (numericMinPrice < 0 || (numericMinPrice > 0 && numericMinPrice > numericPrice))) {
+        return {
+          car: null,
+          error: 'Private minimum selling price cannot exceed the vehicle asking price.',
+        };
+      }
 
       if (!isDraft) {
         if (!makeClean || makeClean.toLowerCase() === 'vehicle') {
@@ -576,6 +601,10 @@ class DealerVehicleService {
         price: numericPrice,
         previous_price: input.previous_price ? Number(input.previous_price) : null,
         original_price: input.previous_price ? Number(input.previous_price) : null,
+        minimum_price:
+          input.minimum_price !== undefined && input.minimum_price !== null && Number(input.minimum_price) > 0
+            ? Math.round(Number(input.minimum_price))
+            : null,
         currency: 'NGN',
         mileage: numericMileage,
         condition: normalizedCondition,
@@ -659,9 +688,13 @@ class DealerVehicleService {
           httpStatus,
         });
         console.error('[dealerVehicleService.createDealerCar] Insert failed:', errorDetails);
+        const isLimit = `${carError.code || ''} ${carError.message || ''} ${carError.details || ''} ${carError.hint || ''}`
+          .toUpperCase()
+          .includes('LISTING_LIMIT_REACHED');
         return {
           car: null,
           error: userMessage,
+          errorCode: isLimit ? 'LISTING_LIMIT_REACHED' : errorDetails.code || null,
           errorDetails,
         };
       }
@@ -822,9 +855,13 @@ class DealerVehicleService {
         });
         const payload = await apiRes.json().catch(() => ({}));
         if (!apiRes.ok) {
+          const isLimit =
+            payload?.code === 'LISTING_LIMIT_REACHED' ||
+            String(payload?.error || '').toUpperCase().includes('LISTING_LIMIT_REACHED');
           return {
             car: null,
             error: payload?.error || `Unable to update vehicle (${apiRes.status}).`,
+            errorCode: isLimit ? 'LISTING_LIMIT_REACHED' : payload?.code || null,
           };
         }
         const confirmed = payload?.car ? this.mapRowToRecord(payload.car) : null;
@@ -889,6 +926,19 @@ class DealerVehicleService {
 
       const makeClean = (input.make || '').trim();
       const modelClean = (input.model || '').trim();
+      const numericPrice = Number(input.price) || 0;
+      const numericMinPrice =
+        input.minimum_price !== undefined
+          ? input.minimum_price !== null
+            ? Number(input.minimum_price)
+            : null
+          : existing.minimum_price ?? null;
+      if (numericMinPrice !== null && (numericMinPrice < 0 || (numericMinPrice > 0 && numericMinPrice > numericPrice))) {
+        return {
+          car: null,
+          error: 'Private minimum selling price cannot exceed the vehicle asking price.',
+        };
+      }
       const title = buildVehicleModelTitle(makeClean || 'Vehicle', modelClean || 'Model');
       const rawYoutubeUrl = (input.youtube_url || '').trim();
       const vidId = rawYoutubeUrl ? extractYouTubeVideoId(rawYoutubeUrl) || '' : '';
@@ -938,6 +988,14 @@ class DealerVehicleService {
         price: Number(input.price) || 0,
         previous_price: input.previous_price ? Number(input.previous_price) : null,
         original_price: input.previous_price ? Number(input.previous_price) : null,
+        ...(input.minimum_price !== undefined
+          ? {
+              minimum_price:
+                input.minimum_price !== null && Number(input.minimum_price) > 0
+                  ? Math.round(Number(input.minimum_price))
+                  : null,
+            }
+          : {}),
         mileage: Math.max(0, Number(input.mileage) || 0),
         condition: normalizeVehicleCondition(input.condition),
         fuel_type: input.fuel_type || 'Petrol',
@@ -1005,9 +1063,13 @@ class DealerVehicleService {
           httpStatus,
         });
         console.error('[dealerVehicleService.updateDealerCar] Update failed:', errorDetails);
+        const isLimit = `${carError.code || ''} ${carError.message || ''} ${carError.details || ''} ${carError.hint || ''}`
+          .toUpperCase()
+          .includes('LISTING_LIMIT_REACHED');
         return {
           car: null,
           error: userMessage,
+          errorCode: isLimit ? 'LISTING_LIMIT_REACHED' : errorDetails.code || null,
           errorDetails,
         };
       }
@@ -1143,6 +1205,7 @@ class DealerVehicleService {
       condition: row.condition || 'Foreign Used',
       price: Number(row.price) || 0,
       previous_price: row.previous_price ? Number(row.previous_price) : null,
+      minimum_price: row.minimum_price ? Number(row.minimum_price) : null,
       currency: row.currency || 'NGN',
       mileage: Number(row.mileage) || 0,
       transmission: row.transmission || 'Automatic',

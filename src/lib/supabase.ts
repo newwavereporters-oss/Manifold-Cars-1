@@ -149,17 +149,27 @@ export async function testSupabaseConnection(
     }
 
     const testClient = createClient(url, key);
-    const { error } = await testClient.from('cars').select('id').limit(1);
+    let { error } = await testClient.from('public_cars').select('id').limit(1);
+
+    if (error && (error.code === '42501' || error.code === '42P01' || error.code === 'PGRST205')) {
+      const rpcRes = await testClient.rpc('get_public_cars');
+      if (!rpcRes.error) {
+        error = null;
+      } else {
+        const brandRes = await testClient.from('car_brands').select('id').limit(1);
+        error = brandRes.error;
+      }
+    }
 
     if (error && error.code !== 'PGRST116') {
       if (
-        error.message.includes('relation "public.cars" does not exist') ||
+        error.message.includes('does not exist') ||
         error.code === '42P01'
       ) {
         return {
           success: true,
           message:
-            'Connected to Supabase! (Note: The "cars" table does not exist yet. Run the schema SQL script in your Supabase SQL editor).',
+            'Connected to Supabase! (Note: Marketplace tables do not exist yet. Run the schema SQL script in your Supabase SQL editor).',
         };
       }
       return {

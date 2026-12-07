@@ -172,7 +172,7 @@ export async function fetchPublicCarsFromSupabase(client: SupabaseClient): Promi
   }
 
   // 4. Decoupled enrichment from public media, images, and non-PII public_dealers view
-  const publicBase = baseRows.filter((r: any) => isPublicCarStatus(r?.status));
+  const publicBase = (baseRows || []).filter((r: any) => isPublicCarStatus(r?.status));
   const carIds = Array.from(new Set(publicBase.map((r: any) => String(r.id || '')).filter(Boolean)));
   const dealerIds = Array.from(
     new Set(publicBase.map((r: any) => String(r.dealer_id || '')).filter(Boolean))
@@ -374,11 +374,79 @@ router.get('/:slugOrId', standardApiLimiter, async (req: Request, res: Response)
     (c) => String(c.slug || '') === slugOrId || String(c.id || '') === slugOrId
   );
 
-  if (!match) {
+  if (match) {
+    return res.json({ car: match, supabaseHost });
+  }
+
+  // Allow direct detail URL resolution for SOLD / RESERVED vehicles so buyers see the SOLD status badge
+  // while keeping GET /api/cars strictly limited to PUBLISHED active inventory.
+  const adminOrClient = getSupabaseAdminClient() ?? client;
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  let carCols: string[] = [...PUBLIC_CAR_COLUMN_LIST];
+  let soldQuery: any = { data: null, error: null };
+
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    let q = adminOrClient.from('cars').select(carCols.join(', '));
+    q = UUID_RE.test(slugOrId) ? q.eq('id', slugOrId) : q.eq('slug', slugOrId);
+    soldQuery = await q.maybeSingle();
+    if (!soldQuery.error) break;
+    const missingCol = extractMissingColumnFromError(soldQuery.error);
+    if (missingCol && carCols.includes(missingCol)) {
+      carCols = carCols.filter((c) => c !== missingCol);
+      continue;
+    }
+    break;
+  }
+
+  const row = soldQuery?.data;
+  const upperStatus = String(row?.status || '').trim().toUpperCase();
+  if (!row || (upperStatus !== 'SOLD' && upperStatus !== 'RESERVED' && upperStatus !== 'PUBLISHED')) {
     return res.status(404).json({ error: 'Vehicle not found.', supabaseHost });
   }
 
-  return res.json({ car: match, supabaseHost });
+  const [mediaRes, imagesRes, dealerRes] = await Promise.allSettled([
+    adminOrClient.from('car_media').select(PUBLIC_CAR_MEDIA_COLUMNS).eq('car_id', row.id),
+    adminOrClient.from('car_images').select(PUBLIC_CAR_IMAGE_COLUMNS).eq('car_id', row.id),
+    row.dealer_id
+      ? adminOrClient
+          .from('dealers')
+          .select('id, name, business_name, slug, city, state, is_verified, dealer_status, joined_year')
+          .eq('id', row.dealer_id)
+          .maybeSingle()
+      : Promise.resolve({ data: null }),
+  ]);
+
+  const configuredSupabaseUrl = env.supabaseUrl || null;
+  const safeImg1 = isApprovedVehicleImageUrl(row?.gallery_image_1_url, configuredSupabaseUrl)
+    ? row.gallery_image_1_url
+    : null;
+  const safeImg2 = isApprovedVehicleImageUrl(row?.gallery_image_2_url, configuredSupabaseUrl)
+    ? row.gallery_image_2_url
+    : null;
+  const rawImages =
+    imagesRes.status === 'fulfilled' && Array.isArray((imagesRes.value as any)?.data)
+      ? (imagesRes.value as any).data
+      : [];
+  const safeImages = rawImages.filter((img: any) =>
+    isApprovedVehicleImageUrl(img?.image_url, configuredSupabaseUrl)
+  );
+  const rawMedia =
+    mediaRes.status === 'fulfilled' && Array.isArray((mediaRes.value as any)?.data)
+      ? (mediaRes.value as any).data
+      : [];
+  const rawDealer =
+    dealerRes.status === 'fulfilled' ? (dealerRes.value as any)?.data || null : null;
+
+  const safeCar = {
+    ...sanitizePublicCarRow(row),
+    gallery_image_1_url: safeImg1,
+    gallery_image_2_url: safeImg2,
+    car_media: rawMedia,
+    car_images: safeImages,
+    dealers: sanitizePublicDealerPayload(rawDealer),
+  };
+
+  return res.json({ car: safeCar, supabaseHost });
 });
 
 export const carsRouter = router;

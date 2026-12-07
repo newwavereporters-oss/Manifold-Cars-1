@@ -516,8 +516,29 @@ async function requirePlayer(req, res, next) {
 
 // server/middleware/rateLimit.ts
 init_supabaseServer();
+import crypto from "node:crypto";
 var MAX_TRACKED_KEYS = 5e3;
+var EPHEMERAL_SIGNING_SECRET = crypto.randomBytes(32).toString("hex");
 var dbRateLimitUnavailableUntil = 0;
+function getSessionSigningSecret() {
+  const configured = String(process.env.RATE_LIMIT_SIGNING_SECRET || "").trim();
+  return configured || EPHEMERAL_SIGNING_SECRET;
+}
+function verifySignedRateLimitSessionToken(rawToken) {
+  if (typeof rawToken !== "string") return null;
+  const trimmed = rawToken.trim();
+  const dotIdx = trimmed.indexOf(".");
+  if (dotIdx <= 0 || dotIdx === trimmed.length - 1) return null;
+  const sessionId = trimmed.slice(0, dotIdx);
+  const providedSig = trimmed.slice(dotIdx + 1);
+  if (!/^[a-zA-Z0-9_-]{8,64}$/.test(sessionId)) return null;
+  const expectedSig = crypto.createHmac("sha256", getSessionSigningSecret()).update(sessionId).digest("base64url");
+  const expectedBuf = Buffer.from(expectedSig, "utf8");
+  const providedBuf = Buffer.from(providedSig, "utf8");
+  if (expectedBuf.length !== providedBuf.length) return null;
+  if (!crypto.timingSafeEqual(expectedBuf, providedBuf)) return null;
+  return sessionId;
+}
 function normalizeClientIp(rawIp) {
   const value = String(rawIp || "").trim();
   if (!value) return "unknown";
@@ -532,25 +553,29 @@ function normalizeClientIp(rawIp) {
 function getClientIp(req) {
   return normalizeClientIp(req.ip || req.socket?.remoteAddress || "unknown");
 }
-function resolveSessionOrIdentity(req, keyMode) {
+function resolveRateLimitBuckets(req, keyMode) {
   const ip = getClientIp(req);
   if (keyMode === "ip") {
-    return `ip:${ip}`;
+    return [`ip:${ip}`];
   }
   if (keyMode === "session_or_ip") {
     if (req.auth?.user?.id) {
-      return `user:${req.auth.user.id}`;
+      return [`user:${req.auth.user.id}`];
     }
-    const headerSession = typeof req.headers["x-manifold-session"] === "string" ? req.headers["x-manifold-session"].trim().slice(0, 64) : "";
-    const bodySession = typeof req.body?.sessionToken === "string" ? String(req.body.sessionToken).trim().slice(0, 64) : "";
-    const sessionKey = headerSession || bodySession;
-    return sessionKey ? `sess:${sessionKey}:ip:${ip}` : `ip:${ip}`;
+    const headerSession = typeof req.headers["x-manifold-session"] === "string" ? req.headers["x-manifold-session"] : void 0;
+    const bodySession = typeof req.body?.sessionToken === "string" ? String(req.body.sessionToken) : void 0;
+    const verifiedSessionId = verifySignedRateLimitSessionToken(headerSession || bodySession);
+    if (verifiedSessionId) {
+      return [`sess:${verifiedSessionId}`, `ip:${ip}`];
+    }
+    return [`ip:${ip}`];
   }
-  return req.auth?.user?.id ? `user:${req.auth.user.id}` : `ip:${ip}`;
+  return req.auth?.user?.id ? [`user:${req.auth.user.id}`] : [`ip:${ip}`];
 }
 function createRateLimiter(options) {
   const store = /* @__PURE__ */ new Map();
   const keyMode = options.keyMode || "user_or_ip";
+  const failClosed = Boolean(options.failClosed);
   const pruneExpired = (now) => {
     if (store.size < MAX_TRACKED_KEYS) return;
     for (const [k, entry] of store.entries()) {
@@ -625,19 +650,33 @@ function createRateLimiter(options) {
   return (req, res, next) => {
     void (async () => {
       const now = Date.now();
-      const identity = resolveSessionOrIdentity(req, keyMode);
-      const bucketKey = `${options.keyPrefix}:${identity}`;
-      const dbResult = await consumeViaDatabase(bucketKey, now);
-      const outcome = dbResult ?? consumeInMemory(bucketKey, now);
+      const identities = resolveRateLimitBuckets(req, keyMode);
+      const bucketKeys = identities.map((id) => `${options.keyPrefix}:${id}`);
+      const outcomes = [];
+      for (const bucketKey of bucketKeys) {
+        const dbResult = await consumeViaDatabase(bucketKey, now);
+        if (!dbResult && failClosed) {
+          res.status(503).json({
+            error: "Security rate-limit store is temporarily unavailable. Please try again shortly.",
+            code: "RATE_LIMIT_STORE_UNAVAILABLE"
+          });
+          return;
+        }
+        outcomes.push(dbResult ?? consumeInMemory(bucketKey, now));
+      }
+      const blocked = outcomes.find((o) => !o.allowed);
+      const primaryOutcome = blocked || outcomes.reduce(
+        (strictest, curr) => curr.remaining < strictest.remaining ? curr : strictest
+      );
       res.setHeader("X-RateLimit-Limit", String(options.maxRequests));
-      res.setHeader("X-RateLimit-Remaining", String(outcome.remaining));
-      res.setHeader("X-RateLimit-Reset", String(outcome.resetAtEpochSec));
-      if (!outcome.allowed) {
-        res.setHeader("Retry-After", String(outcome.retryAfterSeconds));
+      res.setHeader("X-RateLimit-Remaining", String(primaryOutcome.remaining));
+      res.setHeader("X-RateLimit-Reset", String(primaryOutcome.resetAtEpochSec));
+      if (!primaryOutcome.allowed) {
+        res.setHeader("Retry-After", String(primaryOutcome.retryAfterSeconds));
         res.status(429).json({
           error: options.message || "Too many requests. Please wait a moment before trying again.",
           code: "RATE_LIMITED",
-          retryAfterSeconds: outcome.retryAfterSeconds
+          retryAfterSeconds: primaryOutcome.retryAfterSeconds
         });
         return;
       }
@@ -650,7 +689,40 @@ var authRateLimiter = createRateLimiter({
   maxRequests: 30,
   keyPrefix: "auth-check",
   keyMode: "ip",
+  failClosed: true,
   message: "Too many authentication checks from this address. Please wait a minute."
+});
+var phoneRevealLimiter = createRateLimiter({
+  windowMs: 5 * 6e4,
+  maxRequests: 20,
+  keyPrefix: "phone-reveal",
+  keyMode: "session_or_ip",
+  failClosed: true,
+  message: "Too many contact reveal requests. Please wait a moment."
+});
+var callbackLimiter = createRateLimiter({
+  windowMs: 5 * 6e4,
+  maxRequests: 10,
+  keyPrefix: "callback-request",
+  keyMode: "session_or_ip",
+  failClosed: true,
+  message: "Too many callback requests. Please wait a few minutes."
+});
+var negotiationSessionLimiter = createRateLimiter({
+  windowMs: 6e4,
+  maxRequests: 20,
+  keyPrefix: "negotiation-session",
+  keyMode: "session_or_ip",
+  failClosed: true,
+  message: "Negotiation session rate limit exceeded. Please pause briefly."
+});
+var offerSubmissionLimiter = createRateLimiter({
+  windowMs: 5 * 6e4,
+  maxRequests: 15,
+  keyPrefix: "offer-submit",
+  keyMode: "session_or_ip",
+  failClosed: true,
+  message: "Too many offer submissions in a short window. Please wait a moment."
 });
 var aiIngestionLimiter = createRateLimiter({
   windowMs: 6e4,
@@ -715,34 +787,6 @@ var inquirySubmitLimiter = createRateLimiter({
   keyPrefix: "buyer-inquiry",
   keyMode: "session_or_ip",
   message: "Too many vehicle enquiries submitted recently. Please wait a few minutes before trying again."
-});
-var phoneRevealLimiter = createRateLimiter({
-  windowMs: 5 * 6e4,
-  maxRequests: 20,
-  keyPrefix: "phone-reveal",
-  keyMode: "session_or_ip",
-  message: "Too many contact reveal requests. Please wait a moment."
-});
-var callbackLimiter = createRateLimiter({
-  windowMs: 5 * 6e4,
-  maxRequests: 10,
-  keyPrefix: "callback-request",
-  keyMode: "session_or_ip",
-  message: "Too many callback requests. Please wait a few minutes."
-});
-var negotiationSessionLimiter = createRateLimiter({
-  windowMs: 6e4,
-  maxRequests: 20,
-  keyPrefix: "negotiation-session",
-  keyMode: "session_or_ip",
-  message: "Negotiation session rate limit exceeded. Please pause briefly."
-});
-var offerSubmissionLimiter = createRateLimiter({
-  windowMs: 5 * 6e4,
-  maxRequests: 15,
-  keyPrefix: "offer-submit",
-  keyMode: "session_or_ip",
-  message: "Too many offer submissions in a short window. Please wait a moment."
 });
 var vehicleImageUploadLimiter = createRateLimiter({
   windowMs: 6e4,
@@ -996,7 +1040,7 @@ init_supabaseServer();
 import dns from "node:dns/promises";
 import net from "node:net";
 import { GoogleGenAI, Type } from "@google/genai";
-import crypto from "crypto";
+import crypto2 from "crypto";
 var cachedGenAI;
 function getGenAI() {
   if (cachedGenAI !== void 0) return cachedGenAI;
@@ -1562,7 +1606,7 @@ ${content.slice(0, 24e3)}
 }
 async function persistExtractionTrace(authHeader, submissionType, rawInput, fetchResult, observations, extractionError) {
   const supabase = getSupabaseClient(authHeader);
-  const submissionId = `sub-${crypto.randomBytes(6).toString("hex")}`;
+  const submissionId = `sub-${crypto2.randomBytes(6).toString("hex")}`;
   const observationIds = [];
   if (!supabase) {
     return {
@@ -1570,7 +1614,7 @@ async function persistExtractionTrace(authHeader, submissionType, rawInput, fetc
       savedCount: observations.length,
       supabaseSynced: false,
       dbError: "Supabase client credentials not configured on server.",
-      observationIds: observations.map(() => `local-${crypto.randomBytes(6).toString("hex")}`)
+      observationIds: observations.map(() => `local-${crypto2.randomBytes(6).toString("hex")}`)
     };
   }
   try {
@@ -1591,7 +1635,7 @@ async function persistExtractionTrace(authHeader, submissionType, rawInput, fetc
         savedCount: 0,
         supabaseSynced: false,
         dbError: `Supabase write notice: ${subError.message} (code ${subError.code}). Verify that market-intelligence-migration.sql has been executed.`,
-        observationIds: observations.map(() => `local-${crypto.randomBytes(4).toString("hex")}`)
+        observationIds: observations.map(() => `local-${crypto2.randomBytes(4).toString("hex")}`)
       };
     }
     let savedCount = 0;
@@ -1624,7 +1668,7 @@ async function persistExtractionTrace(authHeader, submissionType, rawInput, fetc
         observationIds.push(obsData.id);
         savedCount++;
       } else {
-        observationIds.push(`local-${crypto.randomBytes(4).toString("hex")}`);
+        observationIds.push(`local-${crypto2.randomBytes(4).toString("hex")}`);
       }
     }
     return {
@@ -1639,7 +1683,7 @@ async function persistExtractionTrace(authHeader, submissionType, rawInput, fetc
       savedCount: 0,
       supabaseSynced: false,
       dbError: err?.message || "Database write failed.",
-      observationIds: observations.map(() => `local-${crypto.randomBytes(4).toString("hex")}`)
+      observationIds: observations.map(() => `local-${crypto2.randomBytes(4).toString("hex")}`)
     };
   }
 }
@@ -2258,41 +2302,57 @@ function formatPgError(error) {
     ...error?.hint ? { hint: String(error.hint) } : {}
   };
 }
+function isMissingViewOrPermissionError(err) {
+  if (!err) return false;
+  const code = String(err.code || "").toUpperCase();
+  const msg = String(err.message || "").toLowerCase();
+  return code === "42P01" || code === "PGRST205" || code === "42501" || msg.includes("public_cars") || msg.includes("permission denied") || msg.includes("does not exist") || msg.includes("could not find");
+}
+function isMissingRpcError(err) {
+  if (!err) return false;
+  const code = String(err.code || "").toUpperCase();
+  const msg = String(err.message || "").toLowerCase();
+  return code === "PGRST202" || code === "42883" || msg.includes("could not find the function") || msg.includes("does not exist");
+}
 async function fetchPublicCarsFromSupabase(client) {
-  const candidates = resolvedServerCarDealerSelect ? [
-    resolvedServerCarDealerSelect,
-    ...PUBLIC_DEALER_SELECT_CANDIDATES.filter((c) => c !== resolvedServerCarDealerSelect)
-  ] : PUBLIC_DEALER_SELECT_CANDIDATES;
   let carColumns = [...PUBLIC_CAR_COLUMN_LIST];
-  let primary = { data: null, error: null };
-  for (const cols of candidates) {
-    for (let colAttempt = 0; colAttempt < 8; colAttempt += 1) {
-      primary = await client.from("cars").select(
-        `
-        ${carColumns.join(", ")},
-        car_media (${PUBLIC_CAR_MEDIA_COLUMNS}),
-        car_images (${PUBLIC_CAR_IMAGE_COLUMNS}),
-        dealers (${cols})
-      `
-      ).order("created_at", { ascending: false });
-      if (!primary.error) break;
-      const missingCol = extractMissingColumnFromError(primary.error);
+  let baseRes = { data: null, error: null };
+  for (let colAttempt = 0; colAttempt < 8; colAttempt += 1) {
+    baseRes = await client.from("public_cars").select(carColumns.join(", ")).order("created_at", { ascending: false });
+    if (!baseRes.error) break;
+    if (baseRes.error?.code === "42703") {
+      const missingCol = extractMissingColumnFromError(baseRes.error);
       if (missingCol && carColumns.includes(missingCol)) {
         carColumns = carColumns.filter((c) => c !== missingCol);
         continue;
       }
-      break;
+      baseRes = await client.from("public_cars").select(carColumns.join(", "));
     }
-    if (!primary.error) {
-      resolvedServerCarDealerSelect = cols;
-      break;
-    }
-    if (primary.error?.code !== "42703") break;
+    break;
   }
-  let resolvedRows = null;
-  if (!primary.error && Array.isArray(primary.data)) {
-    resolvedRows = primary.data;
-  } else {
+  let baseRows = !baseRes.error && Array.isArray(baseRes.data) ? baseRes.data : null;
+  if (!baseRows && baseRes.error && isMissingViewOrPermissionError(baseRes.error)) {
+    if (typeof client.rpc === "function") {
+      const rpcRes = await client.rpc("get_public_cars");
+      if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+        baseRows = rpcRes.data;
+      } else if (rpcRes.error && !isMissingRpcError(rpcRes.error) && !isMissingViewOrPermissionError(baseRes.error)) {
+        return {
+          ok: false,
+          status: 502,
+          payload: formatPgError(rpcRes.error)
+        };
+      }
+    }
+  }
+  if (!baseRows) {
+    if (baseRes.error && !isMissingViewOrPermissionError(baseRes.error)) {
+      return {
+        ok: false,
+        status: 502,
+        payload: formatPgError(baseRes.error)
+      };
+    }
     let fallbackCars = { data: null, error: null };
     for (let colAttempt = 0; colAttempt < 8; colAttempt += 1) {
       fallbackCars = await client.from("cars").select(carColumns.join(", ")).order("created_at", { ascending: false });
@@ -2313,79 +2373,79 @@ async function fetchPublicCarsFromSupabase(client) {
         payload: formatPgError(fallbackCars.error)
       };
     }
-    const baseRows = Array.isArray(fallbackCars.data) ? fallbackCars.data : [];
-    const publicBase = baseRows.filter((r) => isPublicCarStatus(r?.status));
-    const carIds = Array.from(new Set(publicBase.map((r) => String(r.id || "")).filter(Boolean)));
-    const dealerIds = Array.from(
-      new Set(publicBase.map((r) => String(r.dealer_id || "")).filter(Boolean))
-    );
-    const isMissingViewErr = (err) => {
-      if (!err) return false;
-      const msg = String(err.message || "").toLowerCase();
-      return err.code === "42P01" || err.code === "PGRST205" || msg.includes("public_dealers") || msg.includes("does not exist") || msg.includes("could not find");
-    };
-    const fetchSafeDealers = async () => {
-      if (dealerIds.length === 0) return { data: [] };
-      const viewRes = await client.from("public_dealers").select("id, name, business_name, slug, city, state, is_verified, dealer_status, joined_year").in("id", dealerIds);
-      if (!viewRes.error || !isMissingViewErr(viewRes.error)) {
-        return viewRes;
-      }
-      const dealerClient = getSupabaseAdminClient() ?? client;
-      const dealerCandidates = resolvedServerCarDealerSelect ? [
-        resolvedServerCarDealerSelect,
-        ...PUBLIC_DEALER_SELECT_CANDIDATES.filter((c) => c !== resolvedServerCarDealerSelect)
-      ] : PUBLIC_DEALER_SELECT_CANDIDATES;
-      let res = { data: [] };
-      for (const cols of dealerCandidates) {
-        res = await dealerClient.from("dealers").select(cols).in("id", dealerIds);
-        if (!res.error) {
-          resolvedServerCarDealerSelect = cols;
-          break;
-        }
-        if (res.error?.code !== "42703") break;
-      }
-      return res;
-    };
-    const [mediaSettled, imagesSettled, dealersSettled] = await Promise.allSettled([
-      carIds.length > 0 ? client.from("car_media").select(PUBLIC_CAR_MEDIA_COLUMNS).in("car_id", carIds) : Promise.resolve({ data: [] }),
-      carIds.length > 0 ? client.from("car_images").select(PUBLIC_CAR_IMAGE_COLUMNS).in("car_id", carIds) : Promise.resolve({ data: [] }),
-      fetchSafeDealers()
-    ]);
-    const mediaRows = mediaSettled.status === "fulfilled" && Array.isArray(mediaSettled.value?.data) ? mediaSettled.value.data : [];
-    const imageRows = imagesSettled.status === "fulfilled" && Array.isArray(imagesSettled.value?.data) ? imagesSettled.value.data : [];
-    const dealerRows = dealersSettled.status === "fulfilled" && Array.isArray(dealersSettled.value?.data) ? dealersSettled.value.data : [];
-    const mediaByCar = /* @__PURE__ */ new Map();
-    mediaRows.forEach((m) => {
-      const k = String(m.car_id || "");
-      if (!k) return;
-      const arr = mediaByCar.get(k) || [];
-      arr.push(m);
-      mediaByCar.set(k, arr);
-    });
-    const imagesByCar = /* @__PURE__ */ new Map();
-    imageRows.forEach((img) => {
-      const k = String(img.car_id || "");
-      if (!k) return;
-      const arr = imagesByCar.get(k) || [];
-      arr.push(img);
-      imagesByCar.set(k, arr);
-    });
-    const dealerById = /* @__PURE__ */ new Map();
-    dealerRows.forEach((d) => {
-      const safe = sanitizePublicDealerPayload(d);
-      if (safe?.id) {
-        dealerById.set(String(safe.id), safe);
-      }
-    });
-    resolvedRows = publicBase.map((row) => ({
-      ...row,
-      car_media: mediaByCar.get(String(row.id)) || [],
-      car_images: imagesByCar.get(String(row.id)) || [],
-      dealers: row.dealer_id ? dealerById.get(String(row.dealer_id)) || null : null
-    }));
+    baseRows = Array.isArray(fallbackCars.data) ? fallbackCars.data : [];
   }
+  const publicBase = (baseRows || []).filter((r) => isPublicCarStatus(r?.status));
+  const carIds = Array.from(new Set(publicBase.map((r) => String(r.id || "")).filter(Boolean)));
+  const dealerIds = Array.from(
+    new Set(publicBase.map((r) => String(r.dealer_id || "")).filter(Boolean))
+  );
+  const isMissingDealersViewErr = (err) => {
+    if (!err) return false;
+    const msg = String(err.message || "").toLowerCase();
+    return err.code === "42P01" || err.code === "PGRST205" || msg.includes("public_dealers") || msg.includes("does not exist") || msg.includes("could not find");
+  };
+  const fetchSafeDealers = async () => {
+    if (dealerIds.length === 0) return { data: [] };
+    const viewRes = await client.from("public_dealers").select("id, name, business_name, slug, city, state, is_verified, dealer_status, joined_year").in("id", dealerIds);
+    if (!viewRes.error || !isMissingDealersViewErr(viewRes.error)) {
+      return viewRes;
+    }
+    const dealerClient = getSupabaseAdminClient() ?? client;
+    const dealerCandidates = resolvedServerCarDealerSelect ? [
+      resolvedServerCarDealerSelect,
+      ...PUBLIC_DEALER_SELECT_CANDIDATES.filter((c) => c !== resolvedServerCarDealerSelect)
+    ] : PUBLIC_DEALER_SELECT_CANDIDATES;
+    let res = { data: [] };
+    for (const cols of dealerCandidates) {
+      res = await dealerClient.from("dealers").select(cols).in("id", dealerIds);
+      if (!res.error) {
+        resolvedServerCarDealerSelect = cols;
+        break;
+      }
+      if (res.error?.code !== "42703") break;
+    }
+    return res;
+  };
+  const [mediaSettled, imagesSettled, dealersSettled] = await Promise.allSettled([
+    carIds.length > 0 ? client.from("car_media").select(PUBLIC_CAR_MEDIA_COLUMNS).in("car_id", carIds) : Promise.resolve({ data: [] }),
+    carIds.length > 0 ? client.from("car_images").select(PUBLIC_CAR_IMAGE_COLUMNS).in("car_id", carIds) : Promise.resolve({ data: [] }),
+    fetchSafeDealers()
+  ]);
+  const mediaRows = mediaSettled.status === "fulfilled" && Array.isArray(mediaSettled.value?.data) ? mediaSettled.value.data : [];
+  const imageRows = imagesSettled.status === "fulfilled" && Array.isArray(imagesSettled.value?.data) ? imagesSettled.value.data : [];
+  const dealerRows = dealersSettled.status === "fulfilled" && Array.isArray(dealersSettled.value?.data) ? dealersSettled.value.data : [];
+  const mediaByCar = /* @__PURE__ */ new Map();
+  mediaRows.forEach((m) => {
+    const k = String(m.car_id || "");
+    if (!k) return;
+    const arr = mediaByCar.get(k) || [];
+    arr.push(m);
+    mediaByCar.set(k, arr);
+  });
+  const imagesByCar = /* @__PURE__ */ new Map();
+  imageRows.forEach((img) => {
+    const k = String(img.car_id || "");
+    if (!k) return;
+    const arr = imagesByCar.get(k) || [];
+    arr.push(img);
+    imagesByCar.set(k, arr);
+  });
+  const dealerById = /* @__PURE__ */ new Map();
+  dealerRows.forEach((d) => {
+    const safe = sanitizePublicDealerPayload(d);
+    if (safe?.id) {
+      dealerById.set(String(safe.id), safe);
+    }
+  });
+  const resolvedRows = publicBase.map((row) => ({
+    ...row,
+    car_media: Array.isArray(row.car_media) ? row.car_media : mediaByCar.get(String(row.id)) || [],
+    car_images: Array.isArray(row.car_images) ? row.car_images : imagesByCar.get(String(row.id)) || [],
+    dealers: row.dealers ? sanitizePublicDealerPayload(row.dealers) : row.dealer_id ? dealerById.get(String(row.dealer_id)) || null : null
+  }));
   const configuredSupabaseUrl = getServerEnv().supabaseUrl || null;
-  const sanitized = (resolvedRows || []).filter((row) => isPublicCarStatus(row?.status)).map((row) => {
+  const sanitized = resolvedRows.filter((row) => isPublicCarStatus(row?.status)).map((row) => {
     const safeImg1 = isApprovedVehicleImageUrl(row?.gallery_image_1_url, configuredSupabaseUrl) ? row.gallery_image_1_url : null;
     const safeImg2 = isApprovedVehicleImageUrl(row?.gallery_image_2_url, configuredSupabaseUrl) ? row.gallery_image_2_url : null;
     const safeCarImages = Array.isArray(row?.car_images) ? row.car_images.filter(
@@ -2406,7 +2466,7 @@ router3.get("/", standardApiLimiter, async (_req, res) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   res.setHeader("Pragma", "no-cache");
   const env = getServerEnv();
-  const client = getSupabaseClient();
+  const client = getSupabaseAdminClient() ?? getSupabaseClient();
   const supabaseHost = extractSupabaseHost(env.supabaseUrl);
   if (!client) {
     return res.status(503).json({
@@ -2431,7 +2491,7 @@ router3.get("/:slugOrId", standardApiLimiter, async (req, res) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   res.setHeader("Pragma", "no-cache");
   const env = getServerEnv();
-  const client = getSupabaseClient();
+  const client = getSupabaseAdminClient() ?? getSupabaseClient();
   const supabaseHost = extractSupabaseHost(env.supabaseUrl);
   const slugOrId = String(req.params.slugOrId || "").trim();
   if (!slugOrId) {
@@ -2454,10 +2514,53 @@ router3.get("/:slugOrId", standardApiLimiter, async (req, res) => {
   const match = result.cars.find(
     (c) => String(c.slug || "") === slugOrId || String(c.id || "") === slugOrId
   );
-  if (!match) {
+  if (match) {
+    return res.json({ car: match, supabaseHost });
+  }
+  const adminOrClient = getSupabaseAdminClient() ?? client;
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  let carCols = [...PUBLIC_CAR_COLUMN_LIST];
+  let soldQuery = { data: null, error: null };
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    let q = adminOrClient.from("cars").select(carCols.join(", "));
+    q = UUID_RE.test(slugOrId) ? q.eq("id", slugOrId) : q.eq("slug", slugOrId);
+    soldQuery = await q.maybeSingle();
+    if (!soldQuery.error) break;
+    const missingCol = extractMissingColumnFromError(soldQuery.error);
+    if (missingCol && carCols.includes(missingCol)) {
+      carCols = carCols.filter((c) => c !== missingCol);
+      continue;
+    }
+    break;
+  }
+  const row = soldQuery?.data;
+  const upperStatus = String(row?.status || "").trim().toUpperCase();
+  if (!row || upperStatus !== "SOLD" && upperStatus !== "RESERVED" && upperStatus !== "PUBLISHED") {
     return res.status(404).json({ error: "Vehicle not found.", supabaseHost });
   }
-  return res.json({ car: match, supabaseHost });
+  const [mediaRes, imagesRes, dealerRes] = await Promise.allSettled([
+    adminOrClient.from("car_media").select(PUBLIC_CAR_MEDIA_COLUMNS).eq("car_id", row.id),
+    adminOrClient.from("car_images").select(PUBLIC_CAR_IMAGE_COLUMNS).eq("car_id", row.id),
+    row.dealer_id ? adminOrClient.from("dealers").select("id, name, business_name, slug, city, state, is_verified, dealer_status, joined_year").eq("id", row.dealer_id).maybeSingle() : Promise.resolve({ data: null })
+  ]);
+  const configuredSupabaseUrl = env.supabaseUrl || null;
+  const safeImg1 = isApprovedVehicleImageUrl(row?.gallery_image_1_url, configuredSupabaseUrl) ? row.gallery_image_1_url : null;
+  const safeImg2 = isApprovedVehicleImageUrl(row?.gallery_image_2_url, configuredSupabaseUrl) ? row.gallery_image_2_url : null;
+  const rawImages = imagesRes.status === "fulfilled" && Array.isArray(imagesRes.value?.data) ? imagesRes.value.data : [];
+  const safeImages = rawImages.filter(
+    (img) => isApprovedVehicleImageUrl(img?.image_url, configuredSupabaseUrl)
+  );
+  const rawMedia = mediaRes.status === "fulfilled" && Array.isArray(mediaRes.value?.data) ? mediaRes.value.data : [];
+  const rawDealer = dealerRes.status === "fulfilled" ? dealerRes.value?.data || null : null;
+  const safeCar = {
+    ...sanitizePublicCarRow(row),
+    gallery_image_1_url: safeImg1,
+    gallery_image_2_url: safeImg2,
+    car_media: rawMedia,
+    car_images: safeImages,
+    dealers: sanitizePublicDealerPayload(rawDealer)
+  };
+  return res.json({ car: safeCar, supabaseHost });
 });
 var carsRouter = router3;
 
@@ -2591,14 +2694,14 @@ import { Router as Router6 } from "express";
 
 // server/routes/pricingAgent.ts
 init_env();
-import crypto4 from "node:crypto";
+import crypto5 from "node:crypto";
 import { Router as Router5 } from "express";
 import { z } from "zod";
 init_supabaseServer();
 
 // server/services/pricingAgent/agentRunner.ts
 init_supabaseServer();
-import crypto3 from "node:crypto";
+import crypto4 from "node:crypto";
 
 // server/services/pricingAgent/matcher.ts
 var BRAND_ALIASES = {
@@ -3211,7 +3314,7 @@ function calculateMarketPriceEstimate(params) {
 }
 
 // server/services/pricingAgent/deduplicator.ts
-import crypto2 from "node:crypto";
+import crypto3 from "node:crypto";
 var TRACKING_QUERY_PARAMS = /* @__PURE__ */ new Set([
   "utm_source",
   "utm_medium",
@@ -3291,7 +3394,7 @@ function computeDedupeHash(candidate) {
   const loc = normalizeLocationToken(candidate.location);
   const mileageBucket = candidate.mileage && candidate.mileage > 0 ? Math.round(candidate.mileage / 2500) * 2500 : "na";
   const rawKey = `${make}|${model}|${year}|${category}|${priceBucket}|${mileageBucket}|${loc}`;
-  return crypto2.createHash("sha256").update(rawKey).digest("hex").slice(0, 32);
+  return crypto3.createHash("sha256").update(rawKey).digest("hex").slice(0, 32);
 }
 function tokenizeDescription(text) {
   const cleaned = String(text || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((token) => token.length >= 3);
@@ -4929,7 +5032,7 @@ async function persistMarketEstimateSnapshot(supabase, estimate, agentRunId) {
 }
 async function runPricingAgentResearch(options) {
   const startedAt = (/* @__PURE__ */ new Date()).toISOString();
-  const runId = crypto3.randomUUID();
+  const runId = crypto4.randomUUID();
   const supabase = options.supabaseOverride !== void 0 ? options.supabaseOverride : getSupabaseAdminClient() ?? getSupabaseClient(options.authHeader);
   const { config } = await loadPricingAgentConfig(supabase);
   if (config.is_paused && options.triggerType === "scheduled") {
@@ -5188,7 +5291,7 @@ async function runPricingAgentResearch(options) {
             outcomeValid++;
             observationsCollected++;
           }
-          let persistedId = `obs-${crypto3.randomBytes(5).toString("hex")}`;
+          let persistedId = `obs-${crypto4.randomBytes(5).toString("hex")}`;
           if (supabase) {
             try {
               const { data: insertedObs } = await supabase.from("market_price_observations").insert({
@@ -5452,7 +5555,7 @@ function verifyCronSecret(authHeader) {
   const expectedBuf = Buffer.from(cronSecret, "utf8");
   const providedBuf = Buffer.from(token, "utf8");
   if (expectedBuf.length !== providedBuf.length) return false;
-  return crypto4.timingSafeEqual(expectedBuf, providedBuf);
+  return crypto5.timingSafeEqual(expectedBuf, providedBuf);
 }
 router5.get("/migration-sql", requireAdmin, standardApiLimiter, (_req, res) => {
   sendMigrationSqlFile("pricing-agent-migration.sql", "-- Pricing agent migration SQL missing.", res);
@@ -5884,7 +5987,7 @@ var marketIntelligenceRouter = router6;
 // server/routes/ai.ts
 import { Router as Router7 } from "express";
 import multer from "multer";
-import crypto5 from "crypto";
+import crypto6 from "crypto";
 import { z as z6 } from "zod";
 init_supabaseServer();
 
@@ -5985,32 +6088,56 @@ function estimateOpenAiCostUsd(model, inputTokens, outputTokens) {
   const total = inputTokens / 1e6 * inPerMillion + outputTokens / 1e6 * outPerMillion;
   return Number(total.toFixed(6));
 }
-async function getModuleSetting(moduleKey, supabaseClient) {
+async function getModuleSetting(moduleKey, supabaseClient, options) {
   const fallback = {
     ...DEFAULT_SETTINGS[moduleKey],
     ...memorySettingsOverrides.get(moduleKey) || {}
   };
-  const client = getSupabaseAdminClient() ?? supabaseClient ?? getSupabaseClient();
-  if (!client) return fallback;
-  try {
-    const { data, error } = await client.from("ai_feature_settings").select("*").eq("module_key", moduleKey).maybeSingle();
-    if (error || !data) return fallback;
-    return {
-      module_key: moduleKey,
-      display_name: data.display_name || fallback.display_name,
-      description: data.description || fallback.description,
-      enabled: typeof data.enabled === "boolean" ? data.enabled : fallback.enabled,
-      model_override: data.model_override || null,
-      max_requests_per_min: Number(data.max_requests_per_min || fallback.max_requests_per_min),
-      max_output_tokens: Number(data.max_output_tokens || fallback.max_output_tokens),
-      monthly_budget_usd: Number(data.monthly_budget_usd || fallback.monthly_budget_usd),
-      updated_at: data.updated_at
-    };
-  } catch {
-    return fallback;
+  const adminClient = getSupabaseAdminClient();
+  const privilegedClient = adminClient ?? (options?.isAdmin ? supabaseClient : null);
+  if (privilegedClient) {
+    try {
+      const { data, error } = await privilegedClient.from("ai_feature_settings").select("*").eq("module_key", moduleKey).maybeSingle();
+      if (!error && data) {
+        return {
+          module_key: moduleKey,
+          display_name: data.display_name || fallback.display_name,
+          description: data.description || fallback.description,
+          enabled: typeof data.enabled === "boolean" ? data.enabled : fallback.enabled,
+          model_override: data.model_override || null,
+          max_requests_per_min: Number(data.max_requests_per_min || fallback.max_requests_per_min),
+          max_output_tokens: Number(data.max_output_tokens || fallback.max_output_tokens),
+          monthly_budget_usd: Number(data.monthly_budget_usd || fallback.monthly_budget_usd),
+          updated_at: data.updated_at
+        };
+      }
+    } catch {
+      return fallback;
+    }
   }
+  const publicClient = supabaseClient ?? getSupabaseClient();
+  if (publicClient && typeof publicClient.rpc === "function") {
+    try {
+      const { data, error } = await publicClient.rpc("get_public_ai_feature_flags");
+      if (!error && Array.isArray(data)) {
+        const flagRow = data.find((r) => r?.module_key === moduleKey);
+        if (flagRow) {
+          return {
+            ...fallback,
+            display_name: flagRow.display_name || fallback.display_name,
+            description: flagRow.description || fallback.description,
+            enabled: typeof flagRow.enabled === "boolean" ? flagRow.enabled : fallback.enabled,
+            model_override: null,
+            monthly_budget_usd: 0
+          };
+        }
+      }
+    } catch {
+    }
+  }
+  return fallback;
 }
-async function getAllModuleSettings(supabaseClient) {
+async function getAllModuleSettings(supabaseClient, options) {
   const keys = [
     "listing_copy",
     "vehicle_search",
@@ -6019,10 +6146,11 @@ async function getAllModuleSettings(supabaseClient) {
     "market_insights",
     "assistant"
   ];
-  const client = getSupabaseAdminClient() ?? supabaseClient ?? getSupabaseClient();
-  if (client) {
+  const adminClient = getSupabaseAdminClient();
+  const privilegedClient = adminClient ?? (options?.isAdmin ? supabaseClient : null);
+  if (privilegedClient) {
     try {
-      const { data, error } = await client.from("ai_feature_settings").select("*").order("module_key", { ascending: true });
+      const { data, error } = await privilegedClient.from("ai_feature_settings").select("*").order("module_key", { ascending: true });
       if (!error && Array.isArray(data) && data.length > 0) {
         const byKey = new Map(data.map((row) => [row.module_key, row]));
         return keys.map((key) => {
@@ -6045,10 +6173,36 @@ async function getAllModuleSettings(supabaseClient) {
     } catch {
     }
   }
+  const publicClient = supabaseClient ?? getSupabaseClient();
+  if (publicClient && typeof publicClient.rpc === "function") {
+    try {
+      const { data, error } = await publicClient.rpc("get_public_ai_feature_flags");
+      if (!error && Array.isArray(data) && data.length > 0) {
+        const byKey = new Map(data.map((row) => [row.module_key, row]));
+        return keys.map((key) => {
+          const row = byKey.get(key);
+          const def = {
+            ...DEFAULT_SETTINGS[key],
+            ...memorySettingsOverrides.get(key) || {},
+            model_override: null,
+            monthly_budget_usd: 0
+          };
+          if (!row) return def;
+          return {
+            ...def,
+            display_name: row.display_name || def.display_name,
+            description: row.description || def.description,
+            enabled: typeof row.enabled === "boolean" ? row.enabled : def.enabled
+          };
+        });
+      }
+    } catch {
+    }
+  }
   return keys.map((k) => ({ ...DEFAULT_SETTINGS[k], ...memorySettingsOverrides.get(k) || {} }));
 }
 async function updateModuleSetting(params) {
-  const current = await getModuleSetting(params.moduleKey, params.supabase);
+  const current = await getModuleSetting(params.moduleKey, params.supabase, { isAdmin: true });
   const next = {
     ...current,
     enabled: params.enabled !== void 0 ? params.enabled : current.enabled,
@@ -6091,7 +6245,7 @@ async function updateModuleSetting(params) {
     };
   }
 }
-async function recordAiUsage(entry, supabaseClient) {
+async function recordAiUsage(entry, _supabaseClient) {
   const estimatedCost = entry.estimated_cost_usd !== void 0 ? entry.estimated_cost_usd : estimateOpenAiCostUsd(entry.model, entry.input_tokens, entry.output_tokens);
   const enriched = {
     ...entry,
@@ -6103,10 +6257,13 @@ async function recordAiUsage(entry, supabaseClient) {
   if (memoryUsageRing.length > MAX_MEMORY_LOGS) {
     memoryUsageRing.length = MAX_MEMORY_LOGS;
   }
-  const client = getSupabaseAdminClient() ?? supabaseClient ?? getSupabaseClient();
-  if (!client) return;
+  const adminClient = getSupabaseAdminClient();
+  if (!adminClient) {
+    console.warn("[aiUsage] SUPABASE_SERVICE_ROLE_KEY not configured; ai_usage_logs insert skipped.");
+    return { recorded: false, error: "SUPABASE_SERVICE_ROLE_KEY_MISSING" };
+  }
   try {
-    await client.from("ai_usage_logs").insert({
+    const { error } = await adminClient.from("ai_usage_logs").insert({
       request_id: enriched.request_id,
       user_id: enriched.user_id || null,
       user_role: enriched.user_role,
@@ -6124,7 +6281,14 @@ async function recordAiUsage(entry, supabaseClient) {
       error_message: enriched.error_message ? enriched.error_message.slice(0, 400) : null,
       metadata: enriched.metadata || {}
     });
-  } catch {
+    if (error) {
+      console.error("[aiUsage] Failed to persist ai_usage_logs row:", error.message);
+      return { recorded: false, error: error.message };
+    }
+    return { recorded: true };
+  } catch (err) {
+    console.error("[aiUsage] Exception persisting ai_usage_logs row:", err?.message || err);
+    return { recorded: false, error: err?.message || "INSERT_EXCEPTION" };
   }
 }
 async function checkAiDatabaseStatus(supabaseClient) {
@@ -6156,9 +6320,10 @@ async function checkAiDatabaseStatus(supabaseClient) {
   };
 }
 async function getAdminAiOverview(supabaseClient) {
+  const client = getSupabaseAdminClient() ?? supabaseClient;
   const [settings, dbStatus] = await Promise.all([
-    getAllModuleSettings(supabaseClient),
-    checkAiDatabaseStatus(supabaseClient)
+    getAllModuleSettings(client, { isAdmin: true }),
+    checkAiDatabaseStatus(client)
   ]);
   let logs = [];
   let searchRows = [];
@@ -6825,28 +6990,75 @@ NEVER generate SQL. Leave unmentioned filters as null.`;
     temperature: 0.1
   });
   const parsedIntent = ParsedVehicleSearchIntentSchema.parse(aiResult.data);
-  const supabase = params.supabase ?? getSupabaseClient();
+  const supabase = getSupabaseAdminClient() ?? params.supabase ?? getSupabaseClient();
   let publishedCars = [];
   if (supabase) {
     let cols = [...PUBLIC_CAR_COLUMN_LIST];
-    let data = null;
+    let rawRows = null;
     let error = null;
     for (let attempt = 0; attempt < 8; attempt += 1) {
-      const res = await supabase.from("cars").select(`
-          ${cols.join(", ")},
-          car_media (${PUBLIC_CAR_MEDIA_COLUMNS}),
-          car_images (${PUBLIC_CAR_IMAGE_COLUMNS}),
-          dealers (id, name, business_name, city, state, is_verified, joined_year)
-        `).in("status", ["PUBLISHED", "published"]).order("created_at", { ascending: false }).limit(200);
-      data = res.data;
+      const res = await supabase.from("public_cars").select(cols.join(", ")).order("created_at", { ascending: false }).limit(200);
+      rawRows = res.data;
       error = res.error;
       if (!error) break;
       const missingCol = extractMissingColumnFromError(error);
       if (!missingCol || !cols.includes(missingCol)) break;
       cols = cols.filter((c) => c !== missingCol);
     }
-    if (!error && Array.isArray(data)) {
-      publishedCars = data.map((row) => mapPublicCarRow(sanitizePublicCarRow(row)));
+    if (error && (error.code === "42P01" || error.code === "PGRST205" || error.code === "42501")) {
+      const rpcRes = await supabase.rpc("get_public_cars");
+      if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+        rawRows = rpcRes.data.slice(0, 200);
+        error = null;
+      } else {
+        const fallbackRes = await supabase.from("cars").select(cols.join(", ")).in("status", ["PUBLISHED", "published"]).order("created_at", { ascending: false }).limit(200);
+        if (!fallbackRes.error && Array.isArray(fallbackRes.data)) {
+          rawRows = fallbackRes.data;
+          error = null;
+        }
+      }
+    }
+    if (!error && Array.isArray(rawRows) && rawRows.length > 0) {
+      const carIds = Array.from(new Set(rawRows.map((r) => String(r.id || "")).filter(Boolean)));
+      const dealerIds = Array.from(new Set(rawRows.map((r) => String(r.dealer_id || "")).filter(Boolean)));
+      const [mediaSettled, imagesSettled, dealersSettled] = await Promise.allSettled([
+        carIds.length > 0 ? supabase.from("car_media").select(PUBLIC_CAR_MEDIA_COLUMNS).in("car_id", carIds) : Promise.resolve({ data: [] }),
+        carIds.length > 0 ? supabase.from("car_images").select(PUBLIC_CAR_IMAGE_COLUMNS).in("car_id", carIds) : Promise.resolve({ data: [] }),
+        dealerIds.length > 0 ? supabase.from("public_dealers").select("id, name, business_name, city, state, is_verified, joined_year").in("id", dealerIds) : Promise.resolve({ data: [] })
+      ]);
+      const mediaRows = mediaSettled.status === "fulfilled" && Array.isArray(mediaSettled.value?.data) ? mediaSettled.value.data : [];
+      const imageRows = imagesSettled.status === "fulfilled" && Array.isArray(imagesSettled.value?.data) ? imagesSettled.value.data : [];
+      const dealerRows = dealersSettled.status === "fulfilled" && Array.isArray(dealersSettled.value?.data) ? dealersSettled.value.data : [];
+      const mediaByCar = /* @__PURE__ */ new Map();
+      mediaRows.forEach((m) => {
+        const k = String(m.car_id || "");
+        if (!k) return;
+        const arr = mediaByCar.get(k) || [];
+        arr.push(m);
+        mediaByCar.set(k, arr);
+      });
+      const imagesByCar = /* @__PURE__ */ new Map();
+      imageRows.forEach((img) => {
+        const k = String(img.car_id || "");
+        if (!k) return;
+        const arr = imagesByCar.get(k) || [];
+        arr.push(img);
+        imagesByCar.set(k, arr);
+      });
+      const dealerById = /* @__PURE__ */ new Map();
+      dealerRows.forEach((d) => {
+        if (d?.id) dealerById.set(String(d.id), d);
+      });
+      publishedCars = rawRows.map(
+        (row) => mapPublicCarRow(
+          sanitizePublicCarRow({
+            ...row,
+            car_media: Array.isArray(row.car_media) ? row.car_media : mediaByCar.get(String(row.id)) || [],
+            car_images: Array.isArray(row.car_images) ? row.car_images : imagesByCar.get(String(row.id)) || [],
+            dealers: row.dealers ?? (row.dealer_id ? dealerById.get(String(row.dealer_id)) || null : null)
+          })
+        )
+      );
     }
   }
   const ranked = rankCarsAgainstIntent(publishedCars, parsedIntent);
@@ -6861,10 +7073,12 @@ NEVER generate SQL. Leave unmentioned filters as null.`;
     noExactMatchMessage = "No exact match found across all specified filters, so we have highlighted closest verified alternatives with disclosed differences below.";
   }
   let analyticsId = null;
-  const analyticsClient = getSupabaseAdminClient() ?? supabase;
-  if (analyticsClient) {
+  const analyticsClient = getSupabaseAdminClient();
+  if (!analyticsClient) {
+    console.error("[vehicleSearchService] Cannot persist ai_search_analytics: SUPABASE_SERVICE_ROLE_KEY is unavailable.");
+  } else {
     try {
-      const { data: analyticsRow } = await analyticsClient.from("ai_search_analytics").insert({
+      const { data: analyticsRow, error: analyticsErr } = await analyticsClient.from("ai_search_analytics").insert({
         query_text: params.query.slice(0, 300),
         input_mode: params.inputMode,
         parsed_make: parsedIntent.make,
@@ -6879,8 +7093,13 @@ NEVER generate SQL. Leave unmentioned filters as null.`;
         zero_results: zeroExactResults,
         user_role: params.userRole
       }).select("id").maybeSingle();
-      if (analyticsRow?.id) analyticsId = String(analyticsRow.id);
-    } catch {
+      if (analyticsErr) {
+        console.error("[vehicleSearchService] Failed to persist ai_search_analytics:", analyticsErr.message);
+      } else if (analyticsRow?.id) {
+        analyticsId = String(analyticsRow.id);
+      }
+    } catch (err) {
+      console.error("[vehicleSearchService] Exception persisting ai_search_analytics:", err?.message || err);
     }
   }
   return {
@@ -7084,7 +7303,7 @@ function computeDeterministicPriceStats(params) {
   };
 }
 async function runVehiclePriceIntelligence(params) {
-  const supabase = params.supabase ?? getSupabaseClient();
+  const catalogClient = getSupabaseAdminClient() ?? params.supabase ?? getSupabaseClient();
   const { input } = params;
   const normalizedTargetMake = normalizeBrandName(input.make);
   const normalizedTargetModel = normalizeModelName(input.model);
@@ -7094,10 +7313,32 @@ async function runVehiclePriceIntelligence(params) {
   let duplicateExcludedCount = 0;
   let lastResearchAt = null;
   let priceHistory = [];
-  if (supabase) {
+  if (catalogClient) {
+    const fetchComparableCars = async () => {
+      const publicCols = "id, make, model, trim, year, condition, mileage, location, state, price, created_at";
+      const viewRes = await catalogClient.from("public_cars").select(publicCols).ilike("make", input.make).in("status", ["PUBLISHED", "published"]).limit(120);
+      if (!viewRes.error) return viewRes;
+      const code = String(viewRes.error.code || "").toUpperCase();
+      const msg = String(viewRes.error.message || "").toLowerCase();
+      const isMissingOrDenied = code === "42P01" || code === "PGRST205" || code === "42501" || msg.includes("public_cars") || msg.includes("permission denied") || msg.includes("does not exist");
+      if (!isMissingOrDenied) return viewRes;
+      if (typeof catalogClient.rpc === "function") {
+        const rpcRes = await catalogClient.rpc("get_public_cars");
+        if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+          return {
+            data: rpcRes.data.filter(
+              (r) => normalizeBrandName(String(r?.make || "")) === normalizedTargetMake && String(r?.status || "").toUpperCase() === "PUBLISHED"
+            ).slice(0, 120),
+            error: null
+          };
+        }
+      }
+      if (code === "42501") return viewRes;
+      return catalogClient.from("cars").select(publicCols).ilike("make", input.make).in("status", ["PUBLISHED", "published"]).limit(120);
+    };
     const [carsRes, obsRes] = await Promise.all([
-      supabase.from("cars").select("id, make, model, trim, year, condition, mileage, location, state, price, created_at").ilike("make", input.make).in("status", ["PUBLISHED", "published"]).limit(120),
-      supabase.from("market_price_observations").select(
+      fetchComparableCars(),
+      catalogClient.from("market_price_observations").select(
         "id, make, model, trim, year, condition, market_category, mileage, location, price, source_name, source_url, publisher, observed_at, created_at, is_duplicate, quality_status, status"
       ).eq("status", "approved").ilike("make", input.make).limit(150)
     ]);
@@ -7163,7 +7404,7 @@ async function runVehiclePriceIntelligence(params) {
       }
     }
     try {
-      let estQuery = supabase.from("market_price_estimates").select("median_price, valid_observation_count, confidence_level, last_research_at").ilike("make", input.make).ilike("model", `%${input.model}%`).order("last_research_at", { ascending: false }).limit(12);
+      let estQuery = catalogClient.from("market_price_estimates").select("median_price, valid_observation_count, confidence_level, last_research_at").ilike("make", input.make).ilike("model", `%${input.model}%`).order("last_research_at", { ascending: false }).limit(12);
       if (subjectCategory !== "unknown") {
         estQuery = estQuery.eq("market_category", subjectCategory);
       }
@@ -7181,7 +7422,8 @@ async function runVehiclePriceIntelligence(params) {
     }
     if (params.role === "admin" || params.role === "dealer") {
       try {
-        const { count } = await supabase.from("cars").select("id", { count: "exact", head: true }).ilike("make", input.make).ilike("model", `%${input.model}%`).in("status", ["SOLD", "sold"]);
+        const salesClient = params.supabase ?? catalogClient;
+        const { count } = await salesClient.from("cars").select("id", { count: "exact", head: true }).ilike("make", input.make).ilike("model", `%${input.model}%`).in("status", ["SOLD", "sold"]);
         completedSalesCount = count || 0;
       } catch {
         completedSalesCount = 0;
@@ -7290,12 +7532,23 @@ function topN(items, limit = 6) {
   }
   return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]).slice(0, limit).map(([name, count]) => ({ name, count }));
 }
+function topNWeighted(rows, limit = 6) {
+  const counts = /* @__PURE__ */ new Map();
+  for (const row of rows) {
+    const name = String(row.key || "").trim();
+    if (!name) continue;
+    const w = Number(row.weight || 0);
+    if (w <= 0) continue;
+    counts.set(name, (counts.get(name) || 0) + w);
+  }
+  return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]).slice(0, limit).map(([name, count]) => ({ name, count }));
+}
 async function generateMarketIntelligenceInsights(params) {
-  const supabase = params.supabase ?? getSupabaseClient();
+  const isAdmin = params.role === "admin";
+  const supabase = isAdmin ? getSupabaseAdminClient() ?? params.supabase ?? getSupabaseClient() : params.supabase ?? getSupabaseClient();
   if (!supabase) {
     throw new Error("Database connection unavailable for Market Intelligence synthesis.");
   }
-  const isAdmin = params.role === "admin";
   let carsQuery = supabase.from("cars").select("id, make, model, body_type, year, price, condition, location, state, status, views_count, dealer_id, created_at").order("created_at", { ascending: false }).limit(250);
   if (!isAdmin && params.dealerId) {
     carsQuery = carsQuery.eq("dealer_id", params.dealerId);
@@ -7303,7 +7556,7 @@ async function generateMarketIntelligenceInsights(params) {
   const [carsRes, approvedObsRes, searchAnalyticsRes, inquiriesRes, huntRes] = await Promise.all([
     carsQuery,
     supabase.from("market_price_observations").select("make, model, year, price, location, source_name, observed_at, created_at").eq("status", "approved").order("created_at", { ascending: false }).limit(120),
-    supabase.from("ai_search_analytics").select("query_text, parsed_make, parsed_model, parsed_body_type, parsed_location, budget_max, zero_results, created_at").order("created_at", { ascending: false }).limit(200),
+    isAdmin ? supabase.from("ai_search_analytics").select("query_text, parsed_make, parsed_model, parsed_body_type, parsed_location, budget_max, zero_results, created_at").order("created_at", { ascending: false }).limit(200) : typeof supabase.rpc === "function" ? supabase.rpc("get_dealer_search_analytics_summary") : Promise.resolve({ data: [], error: null }),
     isAdmin ? supabase.from("buyer_inquiries").select("car_title, car_price, location, status, created_at").order("created_at", { ascending: false }).limit(100) : Promise.resolve({ data: null, error: null }),
     isAdmin ? supabase.from("car_hunt_requests").select("budget_max, location, year_min, status, created_at").order("created_at", { ascending: false }).limit(100) : Promise.resolve({ data: null, error: null })
   ]);
@@ -7326,7 +7579,41 @@ async function generateMarketIntelligenceInsights(params) {
     else if (p < 9e7) budgetBuckets.from45Mto90M += 1;
     else budgetBuckets.over90M += 1;
   }
-  const zeroResultRows = searchRows.filter((r) => r.zero_results);
+  let searchVolumeTracked = 0;
+  let topSearchedMakes = [];
+  let topSearchedBodyTypes = [];
+  let topSearchedLocations = [];
+  let zeroResultSearchCount = 0;
+  let topUnmetQueries = [];
+  if (isAdmin) {
+    const zeroResultRows = searchRows.filter((r) => r.zero_results);
+    searchVolumeTracked = searchRows.length;
+    topSearchedMakes = topN(searchRows.map((r) => String(r.parsed_make || "")).filter(Boolean));
+    topSearchedBodyTypes = topN(
+      searchRows.map((r) => String(r.parsed_body_type || "")).filter(Boolean)
+    );
+    topSearchedLocations = topN(
+      searchRows.map((r) => String(r.parsed_location || "")).filter(Boolean)
+    );
+    zeroResultSearchCount = zeroResultRows.length;
+    topUnmetQueries = topN(zeroResultRows.map((r) => String(r.query_text || "")), 5);
+  } else {
+    searchVolumeTracked = searchRows.reduce((sum, r) => sum + Number(r.search_count || 0), 0);
+    zeroResultSearchCount = searchRows.reduce(
+      (sum, r) => sum + Number(r.zero_result_count || 0),
+      0
+    );
+    topSearchedMakes = topNWeighted(
+      searchRows.map((r) => ({ key: r.parsed_make, weight: Number(r.search_count || 0) }))
+    );
+    topSearchedBodyTypes = topNWeighted(
+      searchRows.map((r) => ({ key: r.parsed_body_type, weight: Number(r.search_count || 0) }))
+    );
+    topSearchedLocations = topNWeighted(
+      searchRows.map((r) => ({ key: r.parsed_location, weight: Number(r.search_count || 0) }))
+    );
+    topUnmetQueries = [];
+  }
   const internalPlatformData = {
     scope: isAdmin ? "platform_wide" : `dealer_only:${params.dealerBusinessName || params.dealerId}`,
     inventoryCount: publishedCars.length,
@@ -7334,16 +7621,12 @@ async function generateMarketIntelligenceInsights(params) {
     topBodyTypesInInventory: topN(publishedCars.map((c) => String(c.body_type || ""))),
     topLocationsInInventory: topN(publishedCars.map((c) => String(c.state || c.location || ""))),
     budgetBrackets: budgetBuckets,
-    searchVolumeTracked: searchRows.length,
-    topSearchedMakes: topN(searchRows.map((r) => String(r.parsed_make || "")).filter(Boolean)),
-    topSearchedBodyTypes: topN(
-      searchRows.map((r) => String(r.parsed_body_type || "")).filter(Boolean)
-    ),
-    topSearchedLocations: topN(
-      searchRows.map((r) => String(r.parsed_location || "")).filter(Boolean)
-    ),
-    zeroResultSearchCount: zeroResultRows.length,
-    topUnmetQueries: topN(zeroResultRows.map((r) => String(r.query_text || "")), 5),
+    searchVolumeTracked,
+    topSearchedMakes,
+    topSearchedBodyTypes,
+    topSearchedLocations,
+    zeroResultSearchCount,
+    topUnmetQueries,
     ...isAdmin ? {
       totalRecentInquiries: inquiries.length,
       totalRecentCarHunts: hunts.length
@@ -7465,13 +7748,30 @@ var ASSISTANT_RESPONSE_SCHEMA = {
 };
 async function runAutomotiveAssistant(params) {
   const supabase = params.supabase ?? getSupabaseClient();
+  const catalogClient = getSupabaseAdminClient() ?? supabase;
   let inventoryCatalog = [];
   let focusedVehicle = null;
   let dealerOwnVehicles = [];
-  if (supabase) {
-    const { data: pubCars } = await supabase.from("cars").select(
+  if (catalogClient) {
+    let pubCars = null;
+    const viewRes = await catalogClient.from("public_cars").select(
       "id, slug, title, year, make, model, trim, body_type, condition, price, mileage, location, state, transmission, fuel_type"
-    ).in("status", ["PUBLISHED", "published"]).order("is_featured", { ascending: false }).order("created_at", { ascending: false }).limit(35);
+    ).order("is_featured", { ascending: false }).order("created_at", { ascending: false }).limit(35);
+    if (!viewRes.error && Array.isArray(viewRes.data)) {
+      pubCars = viewRes.data;
+    } else if (viewRes.error) {
+      const rpcRes = await catalogClient.rpc("get_public_cars");
+      if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+        pubCars = rpcRes.data.slice(0, 35);
+      } else {
+        const legacyRes = await catalogClient.from("cars").select(
+          "id, slug, title, year, make, model, trim, body_type, condition, price, mileage, location, state, transmission, fuel_type"
+        ).in("status", ["PUBLISHED", "published"]).order("is_featured", { ascending: false }).order("created_at", { ascending: false }).limit(35);
+        if (!legacyRes.error && Array.isArray(legacyRes.data)) {
+          pubCars = legacyRes.data;
+        }
+      }
+    }
     if (Array.isArray(pubCars)) {
       inventoryCatalog = pubCars.map((c) => ({
         id: c.id,
@@ -7496,7 +7796,7 @@ async function runAutomotiveAssistant(params) {
         ) || null;
       }
     }
-    if (params.role === "dealer" && params.dealerId) {
+    if (params.role === "dealer" && params.dealerId && supabase) {
       const { data: ownCars } = await supabase.from("cars").select("id, slug, title, year, make, model, price, status, location, views_count").eq("dealer_id", params.dealerId).order("created_at", { ascending: false }).limit(15);
       if (Array.isArray(ownCars)) {
         dealerOwnVehicles = ownCars.map((c) => ({
@@ -7565,7 +7865,7 @@ var uploadAudio = multer({
   }
 });
 function makeRequestId() {
-  return `ai_${crypto5.randomUUID().slice(0, 12)}`;
+  return `ai_${crypto6.randomUUID().slice(0, 12)}`;
 }
 function toAiServiceRole(role) {
   if (role === "admin" || role === "dealer" || role === "buyer" || role === "anonymous") {
@@ -7583,7 +7883,7 @@ aiRouter.get(
       provider: "openai",
       ...config,
       ready: config.apiKeyConfigured && config.modelConfigured,
-      rateLimiterScope: getSupabaseAdminClient() ? "postgres-rpc-with-memory-fallback" : "per-instance-memory",
+      rateLimiterScope: getSupabaseAdminClient() ? "postgres-rpc-fail-closed-public" : "fail-closed-store-unavailable",
       timestamp: (/* @__PURE__ */ new Date()).toISOString()
     });
   }
@@ -7596,7 +7896,7 @@ aiRouter.post(
     const requestId = makeRequestId();
     const started = Date.now();
     const dbClient = getSupabaseAdminClient() ?? req.auth?.supabase;
-    const setting = await getModuleSetting("health_test", dbClient);
+    const setting = await getModuleSetting("health_test", dbClient, { isAdmin: true });
     const bodyModel = typeof req.body?.modelOverride === "string" && req.body.modelOverride.trim() ? req.body.modelOverride.trim() : setting.model_override;
     try {
       const result = await runTextResponse({
@@ -7940,8 +8240,11 @@ aiRouter.post(
     try {
       const updates = {};
       if (parsed.data.clickedCarId) {
-        const { data: carExists } = await adminSupabase.from("cars").select("id").eq("id", parsed.data.clickedCarId).in("status", ["PUBLISHED", "published"]).maybeSingle();
-        if (!carExists?.id) {
+        let carExistsRes = await adminSupabase.from("public_cars").select("id").eq("id", parsed.data.clickedCarId).maybeSingle();
+        if (carExistsRes.error && (carExistsRes.error.code === "42P01" || carExistsRes.error.code === "PGRST205")) {
+          carExistsRes = await adminSupabase.from("cars").select("id").eq("id", parsed.data.clickedCarId).in("status", ["PUBLISHED", "published"]).maybeSingle();
+        }
+        if (!carExistsRes.data?.id) {
           res.status(400).json({ error: "Referenced vehicle was not found." });
           return;
         }
@@ -8194,7 +8497,9 @@ aiRouter.post(
     const insightsDb = authorizedRole === "admin" ? getSupabaseAdminClient() ?? req.auth.supabase : req.auth.supabase;
     const requestId = makeRequestId();
     const started = Date.now();
-    const setting = await getModuleSetting("market_insights", insightsDb);
+    const setting = await getModuleSetting("market_insights", insightsDb, {
+      isAdmin: authorizedRole === "admin"
+    });
     if (parsed.data.includeAiSummary && !setting.enabled) {
       res.status(503).json({
         error: "AI Market Intelligence Synthesis has been disabled by Admin.",
@@ -8340,7 +8645,7 @@ aiRouter.post(
 
 // server/routes/vehicleImages.ts
 init_supabaseServer();
-import crypto6 from "node:crypto";
+import crypto7 from "node:crypto";
 import { Router as Router8 } from "express";
 import multer2 from "multer";
 
@@ -9262,7 +9567,7 @@ async function processAndStoreVehicleImage(params) {
     };
   }
   const cleanVehicleId = sanitizeSegment(params.vehicleId);
-  const generatedFileName = `${params.slot}-${crypto6.randomUUID()}.${processed.extension}`;
+  const generatedFileName = `${params.slot}-${crypto7.randomUUID()}.${processed.extension}`;
   const storagePath = authTarget.isExistingVehicle ? `${authTarget.folderDealerId}/${cleanVehicleId}/${generatedFileName}` : `${authTarget.folderDealerId}/drafts/${cleanVehicleId}/${generatedFileName}`;
   const { error: uploadError } = await params.adminClient.storage.from(VEHICLE_IMAGES_BUCKET).upload(storagePath, processed.buffer, {
     contentType: processed.mimeType,
@@ -9542,7 +9847,7 @@ var vehicleImagesRouter = router7;
 
 // server/routes/sales.ts
 init_supabaseServer();
-import crypto7 from "node:crypto";
+import crypto8 from "node:crypto";
 import { Router as Router9 } from "express";
 import { z as z7 } from "zod";
 var router8 = Router9();
@@ -9752,7 +10057,7 @@ router8.post("/", requireAdmin, standardApiLimiter, async (req, res) => {
     return;
   }
   const salePrice = Math.round(parsed.data.sale_price);
-  const saleId = parsed.data.id || `sale-${crypto7.randomUUID()}`;
+  const saleId = parsed.data.id || `sale-${crypto8.randomUUID()}`;
   const saleDateIso = (/* @__PURE__ */ new Date()).toISOString();
   const { data: carRow, error: carErr } = await db.from("cars").select("id, title, price, dealer_id, status").eq("id", parsed.data.car_id).maybeSingle();
   if (carErr) {
@@ -9775,7 +10080,8 @@ router8.post("/", requireAdmin, standardApiLimiter, async (req, res) => {
     p_buyer_phone: parsed.data.buyer_phone || "",
     p_buyer_email: parsed.data.buyer_email || "",
     p_sale_price: salePrice,
-    p_status: parsed.data.status
+    p_status: parsed.data.status,
+    p_actor_user_id: req.auth.user.id
   });
   if (!rpcError && rpcData) {
     res.status(201).json({
@@ -9797,9 +10103,32 @@ router8.post("/", requireAdmin, standardApiLimiter, async (req, res) => {
     });
     return;
   }
-  if (rpcError && !isMissingColumnOrRpcError(rpcError)) {
-    const statusCode = rpcError.code === "42501" ? 403 : 400;
-    res.status(statusCode).json({ error: rpcError.message || "Sale finalization failed." });
+  if (rpcError) {
+    const code = String(rpcError.code || "").toUpperCase();
+    if (code === "P0002") {
+      res.status(404).json({ error: rpcError.message || "Vehicle not found." });
+      return;
+    }
+    if (code === "23505") {
+      res.status(409).json({ error: rpcError.message || "This vehicle already has a completed sale." });
+      return;
+    }
+    if (code === "42501") {
+      res.status(403).json({ error: rpcError.message || "Administrator authorization required." });
+      return;
+    }
+    if (code === "22023" || code === "22P02") {
+      res.status(400).json({ error: rpcError.message || "Invalid sale parameters." });
+      return;
+    }
+    if (!isMissingColumnOrRpcError(rpcError)) {
+      res.status(400).json({ error: rpcError.message || "Sale finalization failed." });
+      return;
+    }
+  }
+  const { data: existingCompletedSales } = await db.from("sales").select("id, status").eq("car_id", carRow.id).eq("status", "completed").limit(1);
+  if (Array.isArray(existingCompletedSales) && existingCompletedSales.length > 0) {
+    res.status(409).json({ error: "A completed sale already exists for this vehicle." });
     return;
   }
   const calc = await resolveAuthoritativeCommission({
@@ -9811,6 +10140,7 @@ router8.post("/", requireAdmin, standardApiLimiter, async (req, res) => {
     res.status(calc.status).json({ error: calc.error });
     return;
   }
+  const commissionStatus = parsed.data.status === "cancelled" ? "cancelled" : "pending";
   const { error: saleInsertErr } = await db.from("sales").insert({
     id: saleId,
     car_id: carRow.id,
@@ -9835,19 +10165,21 @@ router8.post("/", requireAdmin, standardApiLimiter, async (req, res) => {
     commission_rate: calc.commissionRate,
     commission_amount: calc.commissionAmount,
     currency: "NGN",
-    status: "pending"
+    status: commissionStatus
   });
   if (commInsertErr) {
     await db.from("sales").delete().eq("id", saleId);
     res.status(502).json({ error: `Failed to persist commission ledger: ${commInsertErr.message}` });
     return;
   }
-  const { error: carUpdateErr } = await db.from("cars").update({ status: "SOLD", updated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", carRow.id);
-  if (carUpdateErr) {
-    await db.from("commissions").delete().eq("id", commissionId);
-    await db.from("sales").delete().eq("id", saleId);
-    res.status(502).json({ error: `Failed to mark vehicle as SOLD: ${carUpdateErr.message}` });
-    return;
+  if (parsed.data.status === "completed") {
+    const { error: carUpdateErr } = await db.from("cars").update({ status: "SOLD", updated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", carRow.id);
+    if (carUpdateErr) {
+      await db.from("commissions").delete().eq("id", commissionId);
+      await db.from("sales").delete().eq("id", saleId);
+      res.status(502).json({ error: `Failed to mark vehicle as SOLD: ${carUpdateErr.message}` });
+      return;
+    }
   }
   await writeAuditLog(db, {
     actorUserId: req.auth.user.id,
@@ -9855,11 +10187,14 @@ router8.post("/", requireAdmin, standardApiLimiter, async (req, res) => {
     targetTable: "sales",
     targetId: saleId,
     metadata: {
+      actor_user_id: req.auth.user.id,
       car_id: carRow.id,
       dealer_id: authoritativeDealerId,
+      sale_status: parsed.data.status,
       sale_price: salePrice,
       commission_rate: calc.commissionRate,
       commission_amount: calc.commissionAmount,
+      commission_status: commissionStatus,
       net_dealer_proceeds: calc.netDealerProceeds,
       rule_name: calc.ruleName
     }
@@ -9886,7 +10221,7 @@ router8.post("/", requireAdmin, standardApiLimiter, async (req, res) => {
       commission_rate: calc.commissionRate,
       commission_amount: calc.commissionAmount,
       currency: "NGN",
-      status: "pending",
+      status: commissionStatus,
       created_at: saleDateIso
     },
     authority: "server_route"
@@ -9930,7 +10265,7 @@ router8.post(
       return;
     }
     const payload = {
-      id: `crule-${crypto7.randomUUID()}`,
+      id: `crule-${crypto8.randomUUID()}`,
       name: parsed.data.name,
       min_price: parsed.data.min_price,
       max_price: parsed.data.max_price ?? null,
@@ -10048,7 +10383,7 @@ var salesRouter = router8;
 
 // server/routes/inquiries.ts
 init_supabaseServer();
-import crypto8 from "node:crypto";
+import crypto9 from "node:crypto";
 import { Router as Router10 } from "express";
 import { z as z8 } from "zod";
 var INQUIRY_STATUSES = [
@@ -10166,7 +10501,7 @@ inquiriesRouter.post(
       resolvedCarPrice = Number(carRow.price) || 0;
       resolvedDealerId = carRow.dealer_id ? String(carRow.dealer_id) : null;
     }
-    const inquiryId = `inq-${crypto8.randomUUID()}`;
+    const inquiryId = `inq-${crypto9.randomUUID()}`;
     const cleanEmail = parsed.data.email?.trim() || null;
     const routingMode = "manifold_concierge";
     const dealerVisibility = "hidden_manifold_managed";
@@ -10382,7 +10717,7 @@ dealerEnquiriesRouter.patch(
 // server/routes/manageCars.ts
 init_env();
 init_supabaseServer();
-import crypto9 from "node:crypto";
+import crypto10 from "node:crypto";
 import { Router as Router11 } from "express";
 import { z as z9 } from "zod";
 var UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -10408,6 +10743,7 @@ var DealerCarPayloadSchema = z9.object({
   doors: z9.coerce.number().int().min(1).max(8).optional().default(4),
   price: z9.coerce.number().finite().min(0, "Price cannot be negative.").default(0),
   previous_price: z9.coerce.number().finite().min(0).nullable().optional(),
+  minimum_price: z9.coerce.number().finite().min(0, "Minimum selling price cannot be negative.").nullable().optional(),
   location: z9.string().trim().max(120).default("Lagos"),
   state: z9.string().trim().max(80).optional().default("Lagos"),
   description: z9.string().trim().max(6e3).optional().default(""),
@@ -10417,6 +10753,39 @@ var DealerCarPayloadSchema = z9.object({
   gallery_image_1_url: z9.string().trim().max(1e3).nullable().optional(),
   gallery_image_2_url: z9.string().trim().max(1e3).nullable().optional(),
   isDraft: z9.boolean().optional().default(false)
+});
+var DealerCarPatchPayloadSchema = z9.object({
+  submissionId: z9.string().trim().optional(),
+  brand_id: z9.string().trim().nullable().optional(),
+  make: z9.string().trim().max(80).optional(),
+  model: z9.string().trim().max(120).optional(),
+  trim: z9.string().trim().max(120).nullable().optional(),
+  year: z9.coerce.number().int().min(1980).max(2030).optional(),
+  type_id: z9.string().trim().nullable().optional(),
+  body_type: z9.string().trim().max(60).optional(),
+  condition: z9.string().trim().max(60).optional(),
+  mileage: z9.coerce.number().finite().min(0, "Mileage cannot be negative.").optional(),
+  fuel_type: z9.string().trim().max(40).optional(),
+  transmission: z9.string().trim().max(40).optional(),
+  drive_type: z9.string().trim().max(40).optional(),
+  engine: z9.string().trim().max(80).nullable().optional(),
+  horsepower: z9.coerce.number().finite().min(0).max(3e3).nullable().optional(),
+  exterior_color: z9.string().trim().max(60).optional(),
+  interior_color: z9.string().trim().max(60).optional(),
+  seats: z9.coerce.number().int().min(1).max(20).optional(),
+  doors: z9.coerce.number().int().min(1).max(8).optional(),
+  price: z9.coerce.number().finite().min(0, "Price cannot be negative.").optional(),
+  previous_price: z9.coerce.number().finite().min(0).nullable().optional(),
+  minimum_price: z9.coerce.number().finite().min(0, "Minimum selling price cannot be negative.").nullable().optional(),
+  location: z9.string().trim().max(120).optional(),
+  state: z9.string().trim().max(80).optional(),
+  description: z9.string().trim().max(6e3).optional(),
+  youtube_url: z9.string().trim().max(500).nullable().optional(),
+  youtube_title: z9.string().trim().max(200).optional(),
+  youtube_description: z9.string().trim().max(2e3).optional(),
+  gallery_image_1_url: z9.string().trim().max(1e3).nullable().optional(),
+  gallery_image_2_url: z9.string().trim().max(1e3).nullable().optional(),
+  isDraft: z9.boolean().optional()
 });
 var AdminCarPayloadSchema = z9.object({
   id: z9.string().trim().optional(),
@@ -10434,6 +10803,7 @@ var AdminCarPayloadSchema = z9.object({
   price: z9.coerce.number().finite().min(0, "Price cannot be negative.").optional(),
   original_price: z9.coerce.number().finite().min(0).nullable().optional(),
   previous_price: z9.coerce.number().finite().min(0).nullable().optional(),
+  minimum_price: z9.coerce.number().finite().min(0).nullable().optional(),
   mileage: z9.coerce.number().finite().min(0, "Mileage cannot be negative.").optional(),
   transmission: z9.string().trim().max(40).optional(),
   fuel_type: z9.string().trim().max(40).optional(),
@@ -10478,6 +10848,19 @@ function normalizeCondition(raw) {
   if (lower.includes("brand") || lower.includes("new")) return "Brand New";
   if (lower.includes("nigerian") || lower.includes("local")) return "Nigerian Used";
   return "Foreign Used";
+}
+function validateMinimumPriceAgainstAskingPrice(askingPrice, minimumPrice) {
+  if (minimumPrice === null || minimumPrice === void 0) return null;
+  if (!Number.isFinite(minimumPrice) || minimumPrice < 0) {
+    return "Minimum selling price cannot be negative.";
+  }
+  if (minimumPrice > 0 && askingPrice <= 0) {
+    return "Set a positive vehicle asking price before setting a private minimum selling price.";
+  }
+  if (minimumPrice > askingPrice) {
+    return "Private minimum selling price cannot exceed the vehicle asking price.";
+  }
+  return null;
 }
 async function writeVehicleAuditLog(db, entry) {
   try {
@@ -10581,6 +10964,11 @@ dealerCarsRouter.post(
         return;
       }
     }
+    const minPriceError = validateMinimumPriceAgainstAskingPrice(input.price, input.minimum_price);
+    if (minPriceError) {
+      res.status(400).json({ error: minPriceError });
+      return;
+    }
     const configuredUrl = getServerEnv().supabaseUrl || null;
     const image1 = (input.gallery_image_1_url || "").trim() || null;
     const image2 = (input.gallery_image_2_url || "").trim() || null;
@@ -10596,7 +10984,7 @@ dealerCarsRouter.post(
       res.status(400).json({ error: "The YouTube URL provided is invalid." });
       return;
     }
-    const carId = input.submissionId && UUID_REGEX.test(input.submissionId) ? input.submissionId : crypto9.randomUUID();
+    const carId = input.submissionId && UUID_REGEX.test(input.submissionId) ? input.submissionId : crypto10.randomUUID();
     const title = `${makeClean || "Vehicle"} ${modelClean || "Model"}`.trim();
     const slugBase = `${input.year}-${title}`.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "vehicle";
     const slug = `${slugBase}-${carId.slice(0, 8)}`;
@@ -10615,6 +11003,7 @@ dealerCarsRouter.post(
       price: input.price,
       previous_price: input.previous_price ?? null,
       original_price: input.previous_price ?? null,
+      minimum_price: input.minimum_price ?? null,
       currency: "NGN",
       mileage: input.mileage,
       condition: normalizeCondition(input.condition),
@@ -10663,7 +11052,7 @@ dealerCarsRouter.post(
     const mediaWarnings = [];
     if (rawYoutube && vidId) {
       const { error: mediaErr } = await db.from("car_media").insert({
-        id: crypto9.randomUUID(),
+        id: crypto10.randomUUID(),
         car_id: carId,
         media_type: "youtube_video",
         video_type: "walkaround",
@@ -10680,7 +11069,7 @@ dealerCarsRouter.post(
     }
     if (image1) {
       const { error: img1Err } = await db.from("car_images").insert({
-        id: crypto9.randomUUID(),
+        id: crypto10.randomUUID(),
         car_id: carId,
         image_url: image1,
         position: 1,
@@ -10690,7 +11079,7 @@ dealerCarsRouter.post(
     }
     if (image2) {
       const { error: img2Err } = await db.from("car_images").insert({
-        id: crypto9.randomUUID(),
+        id: crypto10.randomUUID(),
         car_id: carId,
         image_url: image2,
         position: 2,
@@ -10726,12 +11115,12 @@ dealerCarsRouter.patch(
       res.status(403).json({ error: "Approved dealership authorization required." });
       return;
     }
-    const parsed = DealerCarPayloadSchema.partial().safeParse(req.body);
+    const parsed = DealerCarPatchPayloadSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid vehicle updates." });
       return;
     }
-    const { data: existingCar, error: existingErr } = await db.from("cars").select("id, dealer_id, status, price").eq("id", carId).maybeSingle();
+    const { data: existingCar, error: existingErr } = await db.from("cars").select("id, dealer_id, status, price, minimum_price").eq("id", carId).maybeSingle();
     if (existingErr) {
       res.status(502).json({ error: `Unable to verify vehicle ownership: ${existingErr.message}` });
       return;
@@ -10752,8 +11141,14 @@ dealerCarsRouter.patch(
     const isDraft = Boolean(input.isDraft);
     const nextStatus = String(existingCar.status || "").toUpperCase() === "PUBLISHED" || !isDraft ? "PUBLISHED" : "DRAFT";
     const effectivePrice = input.price !== void 0 ? input.price : Number(existingCar.price);
+    const effectiveMinPrice = input.minimum_price !== void 0 ? input.minimum_price : existingCar.minimum_price !== null && existingCar.minimum_price !== void 0 ? Number(existingCar.minimum_price) : null;
     if (nextStatus === "PUBLISHED" && (!effectivePrice || effectivePrice <= 0)) {
       res.status(400).json({ error: "Published vehicles must have a valid positive price." });
+      return;
+    }
+    const minPriceError = validateMinimumPriceAgainstAskingPrice(effectivePrice, effectiveMinPrice);
+    if (minPriceError) {
+      res.status(400).json({ error: minPriceError });
       return;
     }
     const configuredUrl = getServerEnv().supabaseUrl || null;
@@ -10793,6 +11188,7 @@ dealerCarsRouter.patch(
     if (input.body_type !== void 0) updates.body_type = input.body_type;
     if (input.year !== void 0) updates.year = input.year;
     if (input.price !== void 0) updates.price = input.price;
+    if (input.minimum_price !== void 0) updates.minimum_price = input.minimum_price;
     if (input.previous_price !== void 0) {
       updates.previous_price = input.previous_price;
       updates.original_price = input.previous_price;
@@ -10841,7 +11237,7 @@ dealerCarsRouter.patch(
       await db.from("car_media").delete().eq("car_id", carId).eq("media_type", "youtube_video");
       if (rawYoutube && vidId) {
         await db.from("car_media").insert({
-          id: crypto9.randomUUID(),
+          id: crypto10.randomUUID(),
           car_id: carId,
           media_type: "youtube_video",
           video_type: "walkaround",
@@ -10860,7 +11256,7 @@ dealerCarsRouter.patch(
       await db.from("car_images").delete().eq("car_id", carId).eq("position", 1);
       if (image1) {
         await db.from("car_images").insert({
-          id: crypto9.randomUUID(),
+          id: crypto10.randomUUID(),
           car_id: carId,
           image_url: image1,
           position: 1,
@@ -10872,7 +11268,7 @@ dealerCarsRouter.patch(
       await db.from("car_images").delete().eq("car_id", carId).eq("position", 2);
       if (image2) {
         await db.from("car_images").insert({
-          id: crypto9.randomUUID(),
+          id: crypto10.randomUUID(),
           car_id: carId,
           image_url: image2,
           position: 2,
@@ -10917,7 +11313,12 @@ adminCarsRouter.post(
       res.status(400).json({ error: "Published vehicles must have a positive retail price." });
       return;
     }
-    const id = input.id && UUID_REGEX.test(input.id) ? input.id : crypto9.randomUUID();
+    const minPriceError = validateMinimumPriceAgainstAskingPrice(price, input.minimum_price);
+    if (minPriceError) {
+      res.status(400).json({ error: minPriceError });
+      return;
+    }
+    const id = input.id && UUID_REGEX.test(input.id) ? input.id : crypto10.randomUUID();
     const make = input.make?.trim() || "Toyota";
     const model = input.model?.trim() || "Model";
     const title = input.title?.trim() || `${make} ${model}`;
@@ -10940,6 +11341,7 @@ adminCarsRouter.post(
       price,
       previous_price: input.previous_price ?? input.original_price ?? null,
       original_price: input.original_price ?? input.previous_price ?? null,
+      minimum_price: input.minimum_price ?? null,
       currency: "NGN",
       mileage: input.mileage ?? 0,
       transmission: input.transmission || "Automatic",
@@ -10991,7 +11393,7 @@ adminCarsRouter.post(
     }
     if (input.youtube_url) {
       await db.from("car_media").insert({
-        id: crypto9.randomUUID(),
+        id: crypto10.randomUUID(),
         car_id: id,
         media_type: "youtube_video",
         video_type: input.video_type || "full_review",
@@ -11009,7 +11411,7 @@ adminCarsRouter.post(
     }
     if (input.gallery_image_1_url) {
       await db.from("car_images").insert({
-        id: crypto9.randomUUID(),
+        id: crypto10.randomUUID(),
         car_id: id,
         image_url: input.gallery_image_1_url,
         position: 1,
@@ -11018,7 +11420,7 @@ adminCarsRouter.post(
     }
     if (input.gallery_image_2_url) {
       await db.from("car_images").insert({
-        id: crypto9.randomUUID(),
+        id: crypto10.randomUUID(),
         car_id: id,
         image_url: input.gallery_image_2_url,
         position: 2,
@@ -11054,7 +11456,7 @@ adminCarsRouter.patch(
       res.status(503).json({ error: "Database or admin authentication context unavailable." });
       return;
     }
-    const { data: existing, error: fetchErr } = await db.from("cars").select("id, price, status").eq("id", carId).maybeSingle();
+    const { data: existing, error: fetchErr } = await db.from("cars").select("id, price, minimum_price, status").eq("id", carId).maybeSingle();
     if (fetchErr) {
       res.status(502).json({ error: fetchErr.message });
       return;
@@ -11066,8 +11468,14 @@ adminCarsRouter.patch(
     const input = parsed.data;
     const effectiveStatus = input.status ?? existing.status;
     const effectivePrice = input.price ?? Number(existing.price);
+    const effectiveMinPrice = input.minimum_price !== void 0 ? input.minimum_price : existing.minimum_price !== null && existing.minimum_price !== void 0 ? Number(existing.minimum_price) : null;
     if (String(effectiveStatus).toUpperCase() === "PUBLISHED" && (!effectivePrice || effectivePrice <= 0)) {
       res.status(400).json({ error: "Published vehicles must have a positive retail price." });
+      return;
+    }
+    const minPriceError = validateMinimumPriceAgainstAskingPrice(effectivePrice, effectiveMinPrice);
+    if (minPriceError) {
+      res.status(400).json({ error: minPriceError });
       return;
     }
     const updates = {
@@ -11083,6 +11491,7 @@ adminCarsRouter.patch(
       "type_id",
       "condition",
       "price",
+      "minimum_price",
       "mileage",
       "transmission",
       "fuel_type",
@@ -11149,7 +11558,7 @@ adminCarsRouter.patch(
       if (input.youtube_url) {
         const vidId = input.youtube_video_id || extractYouTubeId(input.youtube_url);
         await db.from("car_media").insert({
-          id: crypto9.randomUUID(),
+          id: crypto10.randomUUID(),
           car_id: carId,
           media_type: "youtube_video",
           video_type: input.video_type || "full_review",
@@ -11170,7 +11579,7 @@ adminCarsRouter.patch(
       await db.from("car_images").delete().eq("car_id", carId).eq("position", 1);
       if (input.gallery_image_1_url) {
         await db.from("car_images").insert({
-          id: crypto9.randomUUID(),
+          id: crypto10.randomUUID(),
           car_id: carId,
           image_url: input.gallery_image_1_url,
           position: 1,
@@ -11182,7 +11591,7 @@ adminCarsRouter.patch(
       await db.from("car_images").delete().eq("car_id", carId).eq("position", 2);
       if (input.gallery_image_2_url) {
         await db.from("car_images").insert({
-          id: crypto9.randomUUID(),
+          id: crypto10.randomUUID(),
           car_id: carId,
           image_url: input.gallery_image_2_url,
           position: 2,
@@ -11232,6 +11641,1401 @@ adminCarsRouter.delete(
   }
 );
 
+// server/routes/buyerEngagement.ts
+import crypto11 from "node:crypto";
+import { Router as Router12 } from "express";
+import { z as z10 } from "zod";
+init_supabaseServer();
+var UUID_REGEX2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var EPHEMERAL_HMAC_KEY = crypto11.randomBytes(32).toString("hex");
+function getEngagementSigningSecret() {
+  return process.env.RATE_LIMIT_SIGNING_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SESSION_SECRET || EPHEMERAL_HMAC_KEY;
+}
+function hashFingerprint(input) {
+  return crypto11.createHmac("sha256", getEngagementSigningSecret()).update(String(input || "")).digest("hex");
+}
+function hashSessionSecret(secret) {
+  return crypto11.createHash("sha256").update(secret).digest("hex");
+}
+function verifySessionSecret(providedSecret, expectedHash) {
+  const candidate = hashSessionSecret(providedSecret);
+  const a = Buffer.from(candidate, "utf8");
+  const b = Buffer.from(String(expectedHash || ""), "utf8");
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto11.timingSafeEqual(a, b);
+}
+function normalizeDealerPhoneNumber(rawPhone) {
+  if (typeof rawPhone !== "string") return null;
+  const trimmed = rawPhone.trim();
+  if (!trimmed) return null;
+  const hasPlus = trimmed.startsWith("+");
+  let digits = trimmed.replace(/\D/g, "");
+  if (trimmed.startsWith("00") && digits.startsWith("00")) {
+    digits = digits.slice(2);
+  }
+  if (!digits || digits.length < 7 || digits.length > 15) {
+    return null;
+  }
+  let e164Digits = digits;
+  if (!hasPlus) {
+    if (digits.length === 11 && digits.startsWith("0")) {
+      e164Digits = `234${digits.slice(1)}`;
+    } else if (digits.length === 10 && /^[789]/.test(digits)) {
+      e164Digits = `234${digits}`;
+    }
+  }
+  const e164 = `+${e164Digits}`;
+  let display = e164;
+  if (e164Digits.startsWith("234") && e164Digits.length === 13) {
+    const local = e164Digits.slice(3);
+    display = `+234 ${local.slice(0, 3)} ${local.slice(3, 6)} ${local.slice(6)}`;
+  }
+  return {
+    valid: true,
+    display,
+    e164,
+    whatsappDigits: e164Digits,
+    telHref: `tel:${e164}`
+  };
+}
+function buildVehicleWhatsAppMessage(params) {
+  const makeModel = [params.year, params.make, params.model].filter((v) => v !== void 0 && v !== null && String(v).trim() !== "").join(" ").replace(/\s+/g, " ").trim();
+  const label = makeModel || String(params.title || "vehicle").trim();
+  const baseMessage = `Hello, I found your ${label} on MANIFOLD. I am interested in this vehicle and would like to know more.`;
+  if (params.listingUrl && /^https?:\/\//i.test(params.listingUrl)) {
+    return `${baseMessage}
+Listing link: ${params.listingUrl}`;
+  }
+  return baseMessage;
+}
+function resolveSafeListingUrl(req, rawCandidate, slug) {
+  if (typeof rawCandidate === "string" && rawCandidate.trim()) {
+    try {
+      const parsed = new URL(rawCandidate.trim());
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.toString();
+      }
+    } catch {
+    }
+  }
+  const proto = typeof req.headers["x-forwarded-proto"] === "string" ? req.headers["x-forwarded-proto"].split(",")[0].trim() : req.protocol || "https";
+  const host = typeof req.headers["x-forwarded-host"] === "string" ? req.headers["x-forwarded-host"].split(",")[0].trim() : req.get("host");
+  if (host) {
+    return `${proto}://${host}/cars/${encodeURIComponent(slug)}`;
+  }
+  return `/cars/${encodeURIComponent(slug)}`;
+}
+async function resolveTargetCarAndDealer(db, slugOrId) {
+  const cleanKey = String(slugOrId || "").trim();
+  if (!cleanKey) return { status: "not_found" };
+  const baseSelect = "id, slug, title, year, make, model, trim, body_type, condition, mileage, transmission, fuel_type, location, state, price, minimum_price, status, dealer_id, dealer_name";
+  const fallbackSelect = "id, slug, title, year, make, model, trim, body_type, condition, mileage, transmission, fuel_type, location, state, price, status, dealer_id, dealer_name";
+  let carQuery = db.from("cars").select(baseSelect);
+  carQuery = UUID_REGEX2.test(cleanKey) ? carQuery.eq("id", cleanKey) : carQuery.eq("slug", cleanKey);
+  let { data: carRow, error: carErr } = await carQuery.maybeSingle();
+  if (carErr && (carErr.code === "42703" || String(carErr.message || "").includes("minimum_price"))) {
+    let retryQuery = db.from("cars").select(fallbackSelect);
+    retryQuery = UUID_REGEX2.test(cleanKey) ? retryQuery.eq("id", cleanKey) : retryQuery.eq("slug", cleanKey);
+    const retryRes = await retryQuery.maybeSingle();
+    carRow = retryRes.data;
+    carErr = retryRes.error;
+  }
+  if (carErr || !carRow) {
+    return { status: "not_found" };
+  }
+  const upperStatus = String(carRow.status || "").trim().toUpperCase();
+  if (upperStatus === "SOLD") {
+    return { status: "sold", car: carRow };
+  }
+  if (upperStatus !== "PUBLISHED") {
+    return { status: "unavailable", car: carRow };
+  }
+  const dealerId = carRow.dealer_id ? String(carRow.dealer_id).trim() : "";
+  if (!dealerId) {
+    return { status: "unavailable", car: carRow };
+  }
+  let dealerName = String(carRow.dealer_name || "Partner Dealership");
+  let rawPhone = null;
+  const { data: dealerRow } = await db.from("dealers").select("id, business_name, name, phone").eq("id", dealerId).maybeSingle();
+  if (!dealerRow) {
+    return { status: "unavailable", car: carRow };
+  }
+  dealerName = String(dealerRow.business_name || dealerRow.name || dealerName);
+  if (typeof dealerRow.phone === "string" && dealerRow.phone.trim()) {
+    rawPhone = dealerRow.phone.trim();
+  }
+  if (!rawPhone) {
+    try {
+      const { data: profileRow } = await db.from("dealer_business_profiles").select("phone, contact_phone").eq("dealer_id", dealerId).maybeSingle();
+      const candidate = profileRow?.phone || profileRow?.contact_phone;
+      if (typeof candidate === "string" && candidate.trim()) {
+        rawPhone = candidate.trim();
+      }
+    } catch {
+    }
+  }
+  return {
+    status: "ok",
+    car: carRow,
+    dealer: {
+      id: dealerId,
+      name: dealerName,
+      phone: rawPhone
+    }
+  };
+}
+function isMissingTableError(err) {
+  if (!err) return false;
+  const code = String(err.code || "").toUpperCase();
+  const msg = String(err.message || "").toLowerCase();
+  return code === "42P01" || code === "PGRST205" || msg.includes("does not exist") || msg.includes("could not find the table");
+}
+function isMissingColumnError2(err) {
+  if (!err) return false;
+  const code = String(err.code || "").toUpperCase();
+  const msg = String(err.message || "").toLowerCase();
+  return code === "42703" || code === "PGRST204" || msg.includes("column");
+}
+async function recordPhoneRevealEvent(db, req, params) {
+  const ipHash = hashFingerprint(getClientIp(req));
+  const ua = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"].slice(0, 240) : null;
+  const sessionFingerprint = typeof req.headers["x-manifold-session"] === "string" ? hashFingerprint(req.headers["x-manifold-session"]).slice(0, 32) : ipHash.slice(0, 32);
+  const eventKind = params.channel === "whatsapp" ? "whatsapp_click_intent" : "phone_number_reveal";
+  const deliveryStatus = params.channel === "whatsapp" ? "intent_only" : "revealed";
+  const fullEventRow = {
+    id: crypto11.randomUUID(),
+    car_id: params.carId,
+    dealer_id: params.dealerId,
+    channel: params.channel,
+    event_kind: eventKind,
+    delivery_status: deliveryStatus,
+    viewer_user_id: req.auth?.user?.id || null,
+    session_fingerprint: sessionFingerprint,
+    ip_hash: ipHash,
+    user_agent: ua
+  };
+  try {
+    let { error } = await db.from("phone_reveal_events").insert(fullEventRow);
+    if (error && isMissingColumnError2(error)) {
+      const legacyEventRow = {
+        id: fullEventRow.id,
+        car_id: params.carId,
+        dealer_id: params.dealerId,
+        channel: params.channel,
+        viewer_user_id: fullEventRow.viewer_user_id,
+        session_fingerprint: sessionFingerprint,
+        ip_hash: ipHash,
+        user_agent: ua
+      };
+      const retry = await db.from("phone_reveal_events").insert(legacyEventRow);
+      error = retry.error;
+    }
+    if (!error) return { eventKind, deliveryStatus };
+  } catch {
+  }
+  if (req.auth?.user?.id) {
+    try {
+      await db.from("audit_logs").insert({
+        user_id: req.auth.user.id,
+        action: params.channel === "whatsapp" ? "BUYER_WHATSAPP_INTENT" : "BUYER_PHONE_REVEAL",
+        entity_type: "cars",
+        entity_id: params.carId,
+        details: {
+          dealer_id: params.dealerId,
+          channel: params.channel,
+          event_kind: eventKind,
+          delivery_status: deliveryStatus,
+          ip_hash: ipHash
+        }
+      });
+    } catch {
+    }
+  }
+  return { eventKind, deliveryStatus };
+}
+var fallbackNegotiationsStore = /* @__PURE__ */ new Map();
+var fallbackMessagesStore = /* @__PURE__ */ new Map();
+var fallbackOffersStore = /* @__PURE__ */ new Map();
+var NEGOTIATION_READ_COLUMNS = "id, car_id, dealer_id, inquiry_id, buyer_name, buyer_email, buyer_phone, asking_price, latest_offer_amount, dealer_counter_amount, agreed_price, status, ai_summary, dealer_decision_note, decided_by_user_id, decided_at, created_at, updated_at";
+var NEGOTIATION_AUTH_COLUMNS = `${NEGOTIATION_READ_COLUMNS}, session_secret_hash`;
+function parseOfferAmountFromText(text) {
+  if (!text) return null;
+  const cleaned = text.toLowerCase().replace(/,/g, "");
+  const millionMatch = cleaned.match(/(?:₦|ngn|naira)?\s*(\d+(?:\.\d+)?)\s*(?:m|mil|million)\b/i);
+  if (millionMatch?.[1]) {
+    const val = Math.round(Number(millionMatch[1]) * 1e6);
+    if (Number.isFinite(val) && val >= 5e5 && val <= 2e9) {
+      return val;
+    }
+  }
+  const rawMatch = cleaned.match(/(?:₦|ngn)?\s*(\d{6,10})\b/);
+  if (rawMatch?.[1]) {
+    const val = Math.round(Number(rawMatch[1]));
+    if (Number.isFinite(val) && val >= 5e5 && val <= 2e9) {
+      return val;
+    }
+  }
+  return null;
+}
+function formatNaira(amount) {
+  return `\u20A6${Math.round(amount).toLocaleString("en-NG")}`;
+}
+function scrubPrivateMinimumPriceFromText(text, minimumPrice, askingPrice) {
+  let cleaned = String(text || "").trim();
+  cleaned = cleaned.replace(/\b(minimum|floor|reserve)\s+(selling\s+)?price\b/gi, "dealer target range");
+  const cleanMin = minimumPrice && minimumPrice > 0 ? Math.round(minimumPrice) : null;
+  const cleanAsk = askingPrice && askingPrice > 0 ? Math.round(askingPrice) : null;
+  if (cleanMin && cleanMin !== cleanAsk) {
+    const exactDigits = String(cleanMin);
+    const exactFormatted = cleanMin.toLocaleString("en-NG");
+    const millions = (cleanMin / 1e6).toFixed(2).replace(/\.?0+$/, "");
+    const patterns = [exactDigits, exactFormatted, `${millions}m`, `${millions} million`];
+    for (const token of patterns) {
+      if (token.length >= 3 && cleaned.toLowerCase().includes(token.toLowerCase())) {
+        const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        cleaned = cleaned.replace(new RegExp(escaped, "gi"), "a mutually agreed dealer figure");
+      }
+    }
+  }
+  return cleaned;
+}
+function containsUnauthorizedAiApprovalClaim(text) {
+  const normalized = String(text || "").toLowerCase();
+  if (!normalized) return false;
+  return /\b(offer|deal|sale|purchase|price)\s+(is|has been|was)\s+(officially\s+)?(accepted|approved|confirmed|finalized|locked in)\b/i.test(
+    normalized
+  ) || /\b(i|we)\s+(hereby\s+)?(accept|approve|finalize|confirm)\s+(your\s+)?(offer|deal|sale)\b/i.test(
+    normalized
+  ) || /\bcongratulations[,!]?\s+(your\s+offer|the\s+deal)\s+(is|has been)\s+(accepted|approved)\b/i.test(
+    normalized
+  );
+}
+function evaluateOfferPosture(params) {
+  const asking = Math.max(1, Math.round(params.askingPrice));
+  const rawMin = params.minimumPrice !== null && params.minimumPrice !== void 0 && Number.isFinite(Number(params.minimumPrice)) && Number(params.minimumPrice) > 0 ? Math.min(asking, Math.round(Number(params.minimumPrice))) : null;
+  const effectiveFloor = rawMin ?? Math.round(asking * 0.92);
+  const safeAnchorSuggestion = effectiveFloor >= asking ? asking : Math.min(asking, Math.round(effectiveFloor + (asking - effectiveFloor) * 0.55));
+  if (!params.offerAmount || params.offerAmount <= 0) {
+    return {
+      band: "question_only",
+      safeAnchorSuggestion,
+      floorPriceHidden: rawMin
+    };
+  }
+  const offer = Math.round(params.offerAmount);
+  if (offer >= asking) {
+    return {
+      band: "at_or_above_asking",
+      safeAnchorSuggestion: asking,
+      floorPriceHidden: rawMin
+    };
+  }
+  if (offer >= effectiveFloor) {
+    return {
+      band: "within_viable_range",
+      safeAnchorSuggestion: Math.max(offer, safeAnchorSuggestion),
+      floorPriceHidden: rawMin
+    };
+  }
+  if (offer >= Math.round(effectiveFloor * 0.92)) {
+    return {
+      band: "close_below_target",
+      safeAnchorSuggestion,
+      floorPriceHidden: rawMin
+    };
+  }
+  return {
+    band: "far_below_target",
+    safeAnchorSuggestion: Math.round(asking * 0.96),
+    floorPriceHidden: rawMin
+  };
+}
+var NegotiationReplyJsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["reply", "summary"],
+  properties: {
+    reply: { type: "string" },
+    summary: { type: "string" }
+  }
+};
+async function generateAiNegotiationTurn(params) {
+  const vehicleTitle = `${params.car.year || ""} ${params.car.make || ""} ${params.car.model || ""}`.trim() || params.car.title;
+  const askingPrice = Number(params.car.price) || 0;
+  const askingFormatted = formatNaira(askingPrice);
+  const anchorFormatted = formatNaira(params.posture.safeAnchorSuggestion);
+  const offerFormatted = params.offerAmount ? formatNaira(params.offerAmount) : null;
+  const buildDeterministicReply = () => {
+    switch (params.posture.band) {
+      case "at_or_above_asking":
+        return {
+          reply: `Your ${offerFormatted} offer matches the full listing price for this ${vehicleTitle}. I have logged it directly with ${params.dealerName} for priority dealer review and official acceptance confirmation.`,
+          summary: `Buyer ${params.buyerName} offered full asking price (${offerFormatted}); awaiting dealer confirmation.`
+        };
+      case "within_viable_range":
+        return {
+          reply: `Thank you, ${params.buyerName}. Your ${offerFormatted} offer is competitive given this ${vehicleTitle}'s condition (${params.car.condition || "Verified"}), ${Number(params.car.mileage || 0).toLocaleString()} km mileage, and ${params.car.location || "Nigeria"} market demand. I have forwarded this offer to ${params.dealerName} for review\u2014only the dealership can formally accept or propose a counter-offer.`,
+          summary: `Competitive offer ${offerFormatted} forwarded to ${params.dealerName} for decision.`
+        };
+      case "close_below_target":
+        return {
+          reply: `Thanks for your offer of ${offerFormatted} on this ${vehicleTitle}. Based on its ${params.car.year} specification and inspected condition, that sits slightly below where ${params.dealerName} typically closes. Would you consider stepping closer to ${anchorFormatted}? I can submit whichever figure you confirm directly to the dealer for review.`,
+          summary: `Offer ${offerFormatted} logged; AI suggested moving closer to ${anchorFormatted}.`
+        };
+      case "far_below_target":
+        return {
+          reply: `Thank you for your interest, ${params.buyerName}. At ${offerFormatted}, the offer is significantly below the verified market valuation for this ${vehicleTitle} (listed at ${askingFormatted}). If you can move closer to ${anchorFormatted}, I will gladly send your formal offer to ${params.dealerName} for consideration.`,
+          summary: `Below-valuation offer ${offerFormatted} received; anchored toward ${anchorFormatted}.`
+        };
+      default:
+        return {
+          reply: `Hello ${params.buyerName}, I can help you negotiate this ${vehicleTitle} listed at ${askingFormatted} with ${params.dealerName}. Share your target offer in Naira (for example, an amount near ${anchorFormatted}), and I will evaluate it and route your offer directly to the dealer for acceptance or a counter-offer.`,
+          summary: `Negotiation session opened by ${params.buyerName}.`
+        };
+    }
+  };
+  const openAiConfig = getOpenAiConfigStatus();
+  if (!openAiConfig.apiKeyConfigured || !openAiConfig.modelConfigured) {
+    const det = buildDeterministicReply();
+    return { ...det, usedOpenAi: false };
+  }
+  const instructions = [
+    "You are the MANIFOLD Vehicle Negotiation Assistant helping a serious buyer negotiate on a specific verified car.",
+    "STRICT SECURITY AND AUTHORITY RULES:",
+    "- NEVER disclose, estimate, or hint at any dealer minimum price, floor price, or reserve price.",
+    "- NEVER claim that an offer has been accepted, approved, confirmed, or finalized, and NEVER commit to a sale. Only the dealership holds authority to accept, reject, or issue counter-offers.",
+    "- Only reference verified vehicle specifications provided below.",
+    "- Keep replies concise (2-4 clear sentences), professional, warm, and focused on Nigerian automotive commerce in Naira (\u20A6)."
+  ].join("\n");
+  const promptInput = JSON.stringify({
+    vehicle: {
+      title: vehicleTitle,
+      year: params.car.year,
+      make: params.car.make,
+      model: params.car.model,
+      trim: params.car.trim || null,
+      condition: params.car.condition,
+      mileageKm: params.car.mileage,
+      transmission: params.car.transmission,
+      fuelType: params.car.fuel_type,
+      location: params.car.location,
+      askingPriceFormatted: askingFormatted
+    },
+    dealerName: params.dealerName,
+    buyerName: params.buyerName,
+    buyerMessage: params.buyerMessage,
+    submittedOfferFormatted: offerFormatted,
+    serverNegotiationPosture: params.posture.band,
+    recommendedDiscussionAnchorFormatted: anchorFormatted,
+    recentConversation: params.history.slice(-4).map((m) => ({
+      sender: m.sender,
+      text: m.text,
+      offerAmount: m.offerAmount || null
+    }))
+  });
+  try {
+    const aiRes = await runStructuredJsonResponse({
+      instructions,
+      input: promptInput,
+      schemaName: "ManifoldVehicleNegotiationTurn",
+      schema: NegotiationReplyJsonSchema,
+      maxOutputTokens: 360,
+      temperature: 0.3,
+      timeoutMs: 12e3
+    });
+    await recordAiUsage(
+      {
+        request_id: `neg_${crypto11.randomUUID().slice(0, 12)}`,
+        user_id: params.userId || null,
+        user_role: "buyer",
+        dealer_id: params.car.dealer_id || null,
+        feature_module: "assistant",
+        model: aiRes.model,
+        input_tokens: aiRes.inputTokens,
+        output_tokens: aiRes.outputTokens,
+        total_tokens: aiRes.totalTokens,
+        latency_ms: aiRes.latencyMs,
+        success: true,
+        metadata: { flow: "vehicle_bargain", car_id: params.car.id }
+      },
+      params.db
+    );
+    const det = buildDeterministicReply();
+    const rawReply = aiRes.data.reply || "";
+    const rawSummary = aiRes.data.summary || "";
+    const replyUnsafe = containsUnauthorizedAiApprovalClaim(rawReply);
+    const summaryUnsafe = containsUnauthorizedAiApprovalClaim(rawSummary);
+    const scrubbedReply = replyUnsafe ? det.reply : scrubPrivateMinimumPriceFromText(rawReply, params.posture.floorPriceHidden, askingPrice);
+    const scrubbedSummary = summaryUnsafe ? det.summary : scrubPrivateMinimumPriceFromText(rawSummary, params.posture.floorPriceHidden, askingPrice);
+    return {
+      reply: scrubbedReply || det.reply,
+      summary: scrubbedSummary || det.summary,
+      usedOpenAi: !replyUnsafe
+    };
+  } catch (err) {
+    sanitizeOpenAiError(err);
+    const det = buildDeterministicReply();
+    return { ...det, usedOpenAi: false };
+  }
+}
+function sanitizeNegotiationForBuyer(record, carMeta) {
+  return {
+    id: record.id,
+    carId: record.car_id,
+    carTitle: carMeta?.title || record.car_title || "Verified Vehicle",
+    carSlug: carMeta?.slug || "",
+    dealerId: record.dealer_id,
+    inquiryId: record.inquiry_id,
+    buyerName: record.buyer_name,
+    buyerEmail: record.buyer_email,
+    askingPrice: record.asking_price,
+    latestOfferAmount: record.latest_offer_amount,
+    dealerCounterAmount: record.dealer_counter_amount,
+    agreedPrice: record.agreed_price,
+    status: record.status,
+    dealerDecisionNote: record.dealer_decision_note,
+    messages: record.messages_json,
+    offers: record.offers || [],
+    updatedAt: record.updated_at,
+    createdAt: record.created_at
+  };
+}
+function mapDbMessageRowToClient(row) {
+  return {
+    id: String(row.id),
+    sender: row.sender_type || row.sender || "system",
+    text: String(row.message_text ?? row.text ?? ""),
+    offerAmount: row.offer_amount !== void 0 && row.offer_amount !== null ? Number(row.offer_amount) : row.offerAmount ?? null,
+    createdAt: row.created_at || row.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+async function createNegotiationWithChildren(db, params) {
+  const { record, initialMessages, initialOffer } = params;
+  const offersList = [];
+  if (initialOffer) {
+    offersList.push({
+      id: crypto11.randomUUID(),
+      negotiation_id: record.id,
+      car_id: record.car_id,
+      dealer_id: record.dealer_id,
+      source_message_id: initialOffer.sourceMessageId,
+      actor_type: "buyer",
+      actor_user_id: initialOffer.actorUserId,
+      offer_type: "buyer_offer",
+      amount: initialOffer.amount,
+      status: "pending",
+      note: null,
+      created_at: initialOffer.createdAt,
+      resolved_at: null
+    });
+  }
+  record.offers = offersList;
+  fallbackNegotiationsStore.set(record.id, record);
+  fallbackMessagesStore.set(record.id, [...record.messages_json]);
+  fallbackOffersStore.set(record.id, [...offersList]);
+  const baseRow = {
+    id: record.id,
+    car_id: record.car_id,
+    dealer_id: record.dealer_id,
+    inquiry_id: record.inquiry_id,
+    buyer_name: record.buyer_name,
+    buyer_email: record.buyer_email,
+    buyer_phone: record.buyer_phone,
+    asking_price: record.asking_price,
+    latest_offer_amount: record.latest_offer_amount,
+    dealer_counter_amount: record.dealer_counter_amount,
+    agreed_price: record.agreed_price,
+    status: record.status,
+    session_secret_hash: record.session_secret_hash,
+    ai_summary: record.ai_summary,
+    dealer_decision_note: record.dealer_decision_note,
+    decided_by_user_id: record.decided_by_user_id,
+    decided_at: record.decided_at,
+    created_at: record.created_at,
+    updated_at: record.updated_at
+  };
+  let { error: parentErr } = await db.from("vehicle_negotiations").insert(baseRow);
+  if (parentErr && (parentErr.code === "23502" || String(parentErr.message || "").includes("messages_json"))) {
+    const legacyRow = { ...baseRow, messages_json: record.messages_json };
+    const retry = await db.from("vehicle_negotiations").insert(legacyRow);
+    parentErr = retry.error;
+  }
+  if (parentErr) {
+    if (isMissingTableError(parentErr)) return;
+    throw new Error(parentErr.message || "Unable to create negotiation session.");
+  }
+  if (initialMessages.length > 0) {
+    const msgRows = initialMessages.map((m) => ({
+      id: m.id,
+      negotiation_id: record.id,
+      car_id: record.car_id,
+      dealer_id: record.dealer_id,
+      sender_type: m.sender,
+      sender_user_id: m.senderUserId || null,
+      message_text: m.text,
+      offer_amount: m.offerAmount ?? null,
+      created_at: m.createdAt
+    }));
+    const { error: msgErr } = await db.from("vehicle_negotiation_messages").insert(msgRows);
+    if (msgErr && !isMissingTableError(msgErr)) {
+      throw new Error(msgErr.message || "Unable to store negotiation transcript.");
+    }
+  }
+  if (offersList.length > 0) {
+    const { error: offerErr } = await db.from("vehicle_negotiation_offers").insert(offersList[0]);
+    if (offerErr && !isMissingTableError(offerErr)) {
+      throw new Error(offerErr.message || "Unable to record opening offer.");
+    }
+  }
+}
+async function appendNegotiationTurnWithChildren(db, params) {
+  const { updatedRecord, newMessages, newOffer } = params;
+  const existingOffers = [...updatedRecord.offers || fallbackOffersStore.get(updatedRecord.id) || []];
+  let createdOfferEntry = null;
+  if (newOffer) {
+    const resolvedAt = newOffer.status === "accepted" || newOffer.status === "rejected" ? newOffer.createdAt : null;
+    for (const prev of existingOffers) {
+      if (prev.status === "pending" || prev.status === "countered") {
+        prev.status = "superseded";
+        prev.resolved_at = newOffer.createdAt;
+      }
+    }
+    createdOfferEntry = {
+      id: crypto11.randomUUID(),
+      negotiation_id: updatedRecord.id,
+      car_id: updatedRecord.car_id,
+      dealer_id: updatedRecord.dealer_id,
+      source_message_id: newOffer.sourceMessageId,
+      actor_type: newOffer.actorType,
+      actor_user_id: newOffer.actorUserId,
+      offer_type: newOffer.offerType,
+      amount: newOffer.amount,
+      status: newOffer.status,
+      note: newOffer.note ?? null,
+      created_at: newOffer.createdAt,
+      resolved_at: resolvedAt
+    };
+    existingOffers.unshift(createdOfferEntry);
+  }
+  updatedRecord.offers = existingOffers;
+  fallbackNegotiationsStore.set(updatedRecord.id, updatedRecord);
+  fallbackMessagesStore.set(updatedRecord.id, [...updatedRecord.messages_json]);
+  fallbackOffersStore.set(updatedRecord.id, existingOffers);
+  const mutablePatch = {
+    latest_offer_amount: updatedRecord.latest_offer_amount,
+    dealer_counter_amount: updatedRecord.dealer_counter_amount,
+    agreed_price: updatedRecord.agreed_price,
+    status: updatedRecord.status,
+    ai_summary: updatedRecord.ai_summary,
+    dealer_decision_note: updatedRecord.dealer_decision_note,
+    decided_by_user_id: updatedRecord.decided_by_user_id,
+    decided_at: updatedRecord.decided_at,
+    updated_at: updatedRecord.updated_at
+  };
+  const { error: updateErr } = await db.from("vehicle_negotiations").update(mutablePatch).eq("id", updatedRecord.id);
+  if (updateErr) {
+    if (isMissingTableError(updateErr)) return;
+    throw new Error(updateErr.message || "Unable to update negotiation session.");
+  }
+  if (newMessages.length > 0) {
+    const msgRows = newMessages.map((m) => ({
+      id: m.id,
+      negotiation_id: updatedRecord.id,
+      car_id: updatedRecord.car_id,
+      dealer_id: updatedRecord.dealer_id,
+      sender_type: m.sender,
+      sender_user_id: m.senderUserId || null,
+      message_text: m.text,
+      offer_amount: m.offerAmount ?? null,
+      created_at: m.createdAt
+    }));
+    const { error: msgErr } = await db.from("vehicle_negotiation_messages").insert(msgRows);
+    if (msgErr && !isMissingTableError(msgErr)) {
+      throw new Error(msgErr.message || "Unable to append negotiation messages.");
+    }
+  }
+  if (createdOfferEntry) {
+    const supErrRes = await db.from("vehicle_negotiation_offers").update({
+      status: "superseded",
+      resolved_at: createdOfferEntry.created_at
+    }).eq("negotiation_id", updatedRecord.id).in("status", ["pending", "countered"]);
+    if (supErrRes.error && !isMissingTableError(supErrRes.error)) {
+      throw new Error(supErrRes.error.message || "Unable to update prior offer status.");
+    }
+    const { error: insOfferErr } = await db.from("vehicle_negotiation_offers").insert(createdOfferEntry);
+    if (insOfferErr && !isMissingTableError(insOfferErr)) {
+      throw new Error(insOfferErr.message || "Unable to store offer ledger entry.");
+    }
+  }
+}
+async function hydrateNegotiationsWithChildren(db, rows, includeSecret = false) {
+  if (rows.length === 0) return [];
+  const ids = rows.map((r) => String(r.id)).filter(Boolean);
+  const messagesByNeg = /* @__PURE__ */ new Map();
+  const offersByNeg = /* @__PURE__ */ new Map();
+  if (ids.length > 0) {
+    const msgRes = await db.from("vehicle_negotiation_messages").select("id, negotiation_id, sender_type, message_text, offer_amount, created_at").in("negotiation_id", ids).order("created_at", { ascending: true });
+    if (!msgRes.error && Array.isArray(msgRes.data)) {
+      for (const m of msgRes.data) {
+        const negId = String(m.negotiation_id);
+        const list = messagesByNeg.get(negId) || [];
+        list.push(mapDbMessageRowToClient(m));
+        messagesByNeg.set(negId, list);
+      }
+    }
+    const offerRes = await db.from("vehicle_negotiation_offers").select("*").in("negotiation_id", ids).order("created_at", { ascending: false });
+    if (!offerRes.error && Array.isArray(offerRes.data)) {
+      for (const o of offerRes.data) {
+        const negId = String(o.negotiation_id);
+        const list = offersByNeg.get(negId) || [];
+        list.push(o);
+        offersByNeg.set(negId, list);
+      }
+    }
+  }
+  return rows.map((row) => {
+    const negId = String(row.id);
+    const { session_secret_hash, ...rest } = row;
+    const hydratedMessages = messagesByNeg.get(negId) ?? (Array.isArray(row.messages_json) && row.messages_json.length > 0 ? row.messages_json : fallbackMessagesStore.get(negId) || []);
+    const hydratedOffers = offersByNeg.get(negId) ?? fallbackOffersStore.get(negId) ?? [];
+    return {
+      ...rest,
+      ...includeSecret && session_secret_hash ? { session_secret_hash } : {},
+      messages_json: hydratedMessages,
+      offers: hydratedOffers
+    };
+  });
+}
+async function loadNegotiationRecord(db, id, includeSecret = true) {
+  const selectCols = includeSecret ? NEGOTIATION_AUTH_COLUMNS : NEGOTIATION_READ_COLUMNS;
+  const { data, error } = await db.from("vehicle_negotiations").select(selectCols).eq("id", id).maybeSingle();
+  if (!error && data) {
+    const hydrated = await hydrateNegotiationsWithChildren(db, [data], includeSecret);
+    return hydrated[0] || null;
+  }
+  if (error && !isMissingTableError(error)) {
+    return null;
+  }
+  const fb = fallbackNegotiationsStore.get(id) || null;
+  if (!fb) return null;
+  if (includeSecret) return fb;
+  const { session_secret_hash: _ssh, ...safe } = fb;
+  return safe;
+}
+var carBuyerEngagementRouter = Router12();
+carBuyerEngagementRouter.post(
+  "/:slugOrId/reveal-phone",
+  optionalAuth,
+  phoneRevealLimiter,
+  async (req, res) => {
+    const db = getSupabaseAdminClient() ?? getSupabaseClient();
+    if (!db) {
+      res.status(503).json({ error: "Vehicle contact service is temporarily unavailable." });
+      return;
+    }
+    const resolved = await resolveTargetCarAndDealer(db, req.params.slugOrId);
+    if (resolved.status === "sold") {
+      res.status(409).json({
+        error: "This vehicle has been marked as SOLD. Direct dealer contact is disabled.",
+        code: "VEHICLE_SOLD",
+        isSold: true
+      });
+      return;
+    }
+    if (resolved.status !== "ok" || !resolved.car || !resolved.dealer) {
+      res.status(404).json({ error: "Vehicle listing not found or unavailable." });
+      return;
+    }
+    const normalized = normalizeDealerPhoneNumber(resolved.dealer.phone);
+    if (!normalized) {
+      res.json({
+        available: false,
+        dealerName: resolved.dealer.name,
+        carId: resolved.car.id,
+        reason: "No direct dealership phone number is on file for this vehicle. Please use Concierge enquiry or Bargain with AI."
+      });
+      return;
+    }
+    const auditMeta = await recordPhoneRevealEvent(db, req, {
+      carId: String(resolved.car.id),
+      dealerId: resolved.dealer.id,
+      channel: "phone"
+    });
+    res.json({
+      available: true,
+      carId: resolved.car.id,
+      dealerId: resolved.dealer.id,
+      dealerName: resolved.dealer.name,
+      phoneDisplay: normalized.display,
+      e164: normalized.e164,
+      telHref: normalized.telHref,
+      eventKind: auditMeta.eventKind,
+      deliveryStatus: auditMeta.deliveryStatus
+    });
+  }
+);
+carBuyerEngagementRouter.post(
+  "/:slugOrId/whatsapp-contact",
+  optionalAuth,
+  phoneRevealLimiter,
+  async (req, res) => {
+    const db = getSupabaseAdminClient() ?? getSupabaseClient();
+    if (!db) {
+      res.status(503).json({ error: "WhatsApp contact service is temporarily unavailable." });
+      return;
+    }
+    const resolved = await resolveTargetCarAndDealer(db, req.params.slugOrId);
+    if (resolved.status === "sold") {
+      res.status(409).json({
+        error: "This vehicle has been marked as SOLD. WhatsApp contact is disabled.",
+        code: "VEHICLE_SOLD",
+        isSold: true
+      });
+      return;
+    }
+    if (resolved.status !== "ok" || !resolved.car || !resolved.dealer) {
+      res.status(404).json({ error: "Vehicle listing not found or unavailable." });
+      return;
+    }
+    const normalized = normalizeDealerPhoneNumber(resolved.dealer.phone);
+    if (!normalized) {
+      res.json({
+        available: false,
+        dealerName: resolved.dealer.name,
+        carId: resolved.car.id,
+        reason: "WhatsApp contact is unavailable because this dealership has no verified phone number on file."
+      });
+      return;
+    }
+    const listingUrl = resolveSafeListingUrl(
+      req,
+      req.body?.listingUrl,
+      String(resolved.car.slug || resolved.car.id)
+    );
+    const prefilledText = buildVehicleWhatsAppMessage({
+      year: resolved.car.year,
+      make: resolved.car.make,
+      model: resolved.car.model,
+      title: resolved.car.title,
+      listingUrl
+    });
+    const whatsappUrl = `https://wa.me/${normalized.whatsappDigits}?text=${encodeURIComponent(
+      prefilledText
+    )}`;
+    const auditMeta = await recordPhoneRevealEvent(db, req, {
+      carId: String(resolved.car.id),
+      dealerId: resolved.dealer.id,
+      channel: "whatsapp"
+    });
+    res.json({
+      available: true,
+      carId: resolved.car.id,
+      dealerId: resolved.dealer.id,
+      dealerName: resolved.dealer.name,
+      whatsappUrl,
+      prefilledMessage: prefilledText,
+      eventKind: auditMeta.eventKind,
+      deliveryStatus: auditMeta.deliveryStatus
+    });
+  }
+);
+var StartNegotiationSchema = z10.object({
+  carIdOrSlug: z10.string().trim().min(1).max(200),
+  buyerName: z10.string().trim().min(2, "Please enter your full name.").max(120),
+  buyerEmail: z10.string().trim().email("Please provide a valid email address.").max(160),
+  buyerPhone: z10.string().trim().max(40).optional().default(""),
+  initialOffer: z10.coerce.number().finite().positive().max(2e9).nullable().optional(),
+  message: z10.string().trim().max(1500).optional().default("")
+});
+var SendNegotiationMessageSchema = z10.object({
+  sessionSecret: z10.string().trim().min(16, "Valid session verification is required.").max(128),
+  message: z10.string().trim().max(1500).optional().default(""),
+  offerAmount: z10.coerce.number().finite().positive().max(2e9).nullable().optional()
+});
+var DealerDecisionSchema = z10.object({
+  action: z10.enum(["accept", "reject", "counter"]),
+  counterAmount: z10.coerce.number().finite().positive().max(2e9).optional(),
+  note: z10.string().trim().max(1e3).optional().default("")
+});
+var negotiationsRouter = Router12();
+negotiationsRouter.post(
+  "/start",
+  optionalAuth,
+  negotiationSessionLimiter,
+  async (req, res) => {
+    const parsed = StartNegotiationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid negotiation details." });
+      return;
+    }
+    const db = getSupabaseAdminClient() ?? getSupabaseClient();
+    if (!db) {
+      res.status(503).json({ error: "Negotiation service is temporarily unavailable." });
+      return;
+    }
+    const resolved = await resolveTargetCarAndDealer(db, parsed.data.carIdOrSlug);
+    if (resolved.status === "sold") {
+      res.status(409).json({
+        error: "This vehicle has been marked as SOLD and is no longer open for negotiation.",
+        code: "VEHICLE_SOLD",
+        isSold: true
+      });
+      return;
+    }
+    if (resolved.status !== "ok" || !resolved.car || !resolved.dealer) {
+      res.status(404).json({ error: "Vehicle listing not found or unavailable." });
+      return;
+    }
+    const car = resolved.car;
+    const dealerId = resolved.dealer.id;
+    const askingPrice = Number(car.price) || 0;
+    const detectedOffer = parsed.data.initialOffer ?? parseOfferAmountFromText(parsed.data.message);
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const inquiryId = `inq-${crypto11.randomUUID()}`;
+    const negotiationId = crypto11.randomUUID();
+    const sessionSecret = crypto11.randomBytes(24).toString("hex");
+    const sessionSecretHash = hashSessionSecret(sessionSecret);
+    const initialNotes = detectedOffer ? `AI Bargaining Lead \xB7 Initial offer: ${formatNaira(detectedOffer)}${parsed.data.message ? ` \xB7 "${parsed.data.message}"` : ""}` : `AI Bargaining Lead started${parsed.data.message ? ` \xB7 "${parsed.data.message}"` : ""}`;
+    const inquiryInsert = {
+      id: inquiryId,
+      car_id: car.id,
+      car_title: car.title || `${car.year} ${car.make} ${car.model}`,
+      car_price: askingPrice,
+      dealer_id: dealerId,
+      full_name: parsed.data.buyerName,
+      phone_number: parsed.data.buyerPhone || "",
+      email: parsed.data.buyerEmail,
+      location: car.location || "Lagos",
+      preferred_contact: "email",
+      needs_financing: false,
+      needs_inspection: true,
+      notes: initialNotes,
+      status: "negotiating",
+      routing_mode: "ai_negotiation",
+      dealer_visibility: "released",
+      released_to_dealer_at: nowIso
+    };
+    let { error: inqErr } = await db.from("buyer_inquiries").insert(inquiryInsert);
+    if (inqErr && isMissingColumnError2(inqErr)) {
+      const legacyInsert = {
+        id: inquiryId,
+        car_id: car.id,
+        car_title: car.title || `${car.year} ${car.make} ${car.model}`,
+        car_price: askingPrice,
+        full_name: parsed.data.buyerName,
+        phone_number: parsed.data.buyerPhone || "",
+        email: parsed.data.buyerEmail,
+        location: car.location || "Lagos",
+        preferred_contact: "email",
+        needs_financing: false,
+        needs_inspection: true,
+        notes: initialNotes,
+        status: "negotiating"
+      };
+      const retry = await db.from("buyer_inquiries").insert(legacyInsert);
+      inqErr = retry.error;
+    }
+    if (inqErr) {
+      res.status(502).json({ error: `Unable to register buyer lead: ${inqErr.message}` });
+      return;
+    }
+    const posture = evaluateOfferPosture({
+      askingPrice,
+      minimumPrice: car.minimum_price ?? null,
+      offerAmount: detectedOffer ?? null
+    });
+    const buyerMessageId = parsed.data.message || detectedOffer ? crypto11.randomUUID() : null;
+    const initialMessages = [];
+    if (buyerMessageId) {
+      initialMessages.push({
+        id: buyerMessageId,
+        sender: "buyer",
+        senderUserId: req.auth?.user?.id || null,
+        text: parsed.data.message || `I would like to make an offer of ${formatNaira(detectedOffer || 0)} for this vehicle.`,
+        offerAmount: detectedOffer ?? null,
+        createdAt: nowIso
+      });
+    }
+    const aiTurn = await generateAiNegotiationTurn({
+      car,
+      dealerName: resolved.dealer.name,
+      buyerName: parsed.data.buyerName,
+      buyerMessage: parsed.data.message || (detectedOffer ? `Opening offer of ${formatNaira(detectedOffer)}` : "Started vehicle price negotiation session"),
+      offerAmount: detectedOffer ?? null,
+      posture,
+      history: initialMessages,
+      db,
+      userId: req.auth?.user?.id || null
+    });
+    const aiCreatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    initialMessages.push({
+      id: crypto11.randomUUID(),
+      sender: "ai",
+      senderUserId: null,
+      text: aiTurn.reply,
+      createdAt: aiCreatedAt
+    });
+    const record = {
+      id: negotiationId,
+      car_id: String(car.id),
+      car_title: String(car.title || `${car.year} ${car.make} ${car.model}`),
+      dealer_id: dealerId,
+      inquiry_id: inquiryId,
+      buyer_name: parsed.data.buyerName,
+      buyer_email: parsed.data.buyerEmail,
+      buyer_phone: parsed.data.buyerPhone || "",
+      asking_price: askingPrice,
+      latest_offer_amount: detectedOffer ?? null,
+      dealer_counter_amount: null,
+      agreed_price: null,
+      status: detectedOffer ? "offer_pending" : "active",
+      session_secret_hash: sessionSecretHash,
+      ai_summary: aiTurn.summary,
+      dealer_decision_note: null,
+      decided_by_user_id: null,
+      decided_at: null,
+      messages_json: initialMessages.map(({ senderUserId: _u, ...msg }) => msg),
+      created_at: nowIso,
+      updated_at: aiCreatedAt
+    };
+    try {
+      await createNegotiationWithChildren(db, {
+        record,
+        initialMessages,
+        initialOffer: detectedOffer ? {
+          amount: detectedOffer,
+          sourceMessageId: buyerMessageId,
+          actorUserId: req.auth?.user?.id || null,
+          createdAt: nowIso
+        } : null
+      });
+    } catch (saveErr) {
+      res.status(502).json({ error: saveErr?.message || "Unable to store negotiation session." });
+      return;
+    }
+    res.status(201).json({
+      sessionSecret,
+      negotiation: sanitizeNegotiationForBuyer(record, {
+        title: String(car.title || ""),
+        slug: String(car.slug || "")
+      })
+    });
+  }
+);
+negotiationsRouter.post(
+  "/:id/message",
+  optionalAuth,
+  offerSubmissionLimiter,
+  async (req, res) => {
+    const negotiationId = String(req.params.id || "").trim();
+    const parsed = SendNegotiationMessageSchema.safeParse(req.body);
+    if (!negotiationId || !parsed.success) {
+      res.status(400).json({ error: parsed.error?.issues[0]?.message || "Invalid negotiation message." });
+      return;
+    }
+    if (!parsed.data.message.trim() && !parsed.data.offerAmount) {
+      res.status(400).json({ error: "Enter a message or offer amount to continue." });
+      return;
+    }
+    const db = getSupabaseAdminClient() ?? getSupabaseClient();
+    if (!db) {
+      res.status(503).json({ error: "Negotiation service is temporarily unavailable." });
+      return;
+    }
+    const record = await loadNegotiationRecord(db, negotiationId, true);
+    if (!record) {
+      res.status(404).json({ error: "Negotiation session not found." });
+      return;
+    }
+    if (!verifySessionSecret(parsed.data.sessionSecret, record.session_secret_hash || "")) {
+      res.status(403).json({ error: "Unauthorized negotiation session token." });
+      return;
+    }
+    if (record.status === "accepted" || record.status === "rejected" || record.status === "closed") {
+      res.status(409).json({
+        error: `This negotiation has already been marked as ${record.status}.`,
+        code: "NEGOTIATION_FINALIZED"
+      });
+      return;
+    }
+    const resolved = await resolveTargetCarAndDealer(db, record.car_id);
+    if (resolved.status === "sold") {
+      res.status(409).json({
+        error: "This vehicle has been marked as SOLD and is no longer open for negotiation.",
+        code: "VEHICLE_SOLD",
+        isSold: true
+      });
+      return;
+    }
+    if (resolved.status !== "ok" || !resolved.car || !resolved.dealer) {
+      res.status(404).json({ error: "Target vehicle is no longer available." });
+      return;
+    }
+    const car = resolved.car;
+    if (String(car.dealer_id) !== String(record.dealer_id)) {
+      res.status(409).json({ error: "Vehicle dealership assignment mismatch." });
+      return;
+    }
+    const offerAmount = parsed.data.offerAmount ?? parseOfferAmountFromText(parsed.data.message) ?? null;
+    const posture = evaluateOfferPosture({
+      askingPrice: Number(car.price) || record.asking_price,
+      minimumPrice: car.minimum_price ?? null,
+      offerAmount
+    });
+    const buyerTurnText = parsed.data.message.trim() || (offerAmount ? `I am offering ${formatNaira(offerAmount)} for this vehicle.` : "");
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const buyerMsgId = crypto11.randomUUID();
+    const newBuyerMsg = {
+      id: buyerMsgId,
+      sender: "buyer",
+      senderUserId: req.auth?.user?.id || null,
+      text: buyerTurnText,
+      offerAmount,
+      createdAt: nowIso
+    };
+    const historyWithBuyer = [
+      ...record.messages_json,
+      {
+        id: buyerMsgId,
+        sender: "buyer",
+        text: buyerTurnText,
+        offerAmount,
+        createdAt: nowIso
+      }
+    ];
+    const aiTurn = await generateAiNegotiationTurn({
+      car,
+      dealerName: resolved.dealer.name,
+      buyerName: record.buyer_name,
+      buyerMessage: buyerTurnText,
+      offerAmount,
+      posture,
+      history: historyWithBuyer,
+      db,
+      userId: req.auth?.user?.id || null
+    });
+    const aiCreatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    const aiMsgId = crypto11.randomUUID();
+    const newAiMsg = {
+      id: aiMsgId,
+      sender: "ai",
+      senderUserId: null,
+      text: aiTurn.reply,
+      createdAt: aiCreatedAt
+    };
+    const updatedMessages = [
+      ...historyWithBuyer,
+      {
+        id: aiMsgId,
+        sender: "ai",
+        text: aiTurn.reply,
+        createdAt: aiCreatedAt
+      }
+    ];
+    const updatedRecord = {
+      ...record,
+      latest_offer_amount: offerAmount ?? record.latest_offer_amount,
+      status: offerAmount ? "offer_pending" : record.status === "countered" ? "active" : record.status,
+      ai_summary: aiTurn.summary,
+      messages_json: updatedMessages,
+      updated_at: aiCreatedAt
+    };
+    try {
+      await appendNegotiationTurnWithChildren(db, {
+        updatedRecord,
+        newMessages: [newBuyerMsg, newAiMsg],
+        newOffer: offerAmount ? {
+          actorType: "buyer",
+          actorUserId: req.auth?.user?.id || null,
+          offerType: "buyer_offer",
+          amount: offerAmount,
+          status: "pending",
+          sourceMessageId: buyerMsgId,
+          createdAt: nowIso
+        } : null
+      });
+    } catch (saveErr) {
+      res.status(502).json({ error: saveErr?.message || "Unable to update negotiation session." });
+      return;
+    }
+    if (record.inquiry_id && offerAmount) {
+      await db.from("buyer_inquiries").update({
+        notes: `AI Bargaining \xB7 Latest buyer offer: ${formatNaira(offerAmount)} \xB7 ${aiTurn.summary}`,
+        status: "negotiating"
+      }).eq("id", record.inquiry_id);
+    }
+    res.json({
+      negotiation: sanitizeNegotiationForBuyer(updatedRecord, {
+        title: String(car.title || ""),
+        slug: String(car.slug || "")
+      }),
+      reply: aiTurn.reply
+    });
+  }
+);
+var dealerNegotiationsRouter = Router12();
+dealerNegotiationsRouter.get(
+  "/",
+  requireApprovedDealer,
+  standardApiLimiter,
+  async (req, res) => {
+    const dealerId = req.auth?.dealerId;
+    const db = getSupabaseAdminClient() ?? req.auth?.supabase;
+    if (!dealerId || !db) {
+      res.status(403).json({ error: "Approved dealership authorization required." });
+      return;
+    }
+    const { data, error } = await db.from("vehicle_negotiations").select(NEGOTIATION_READ_COLUMNS).eq("dealer_id", dealerId).order("updated_at", { ascending: false });
+    let rows = [];
+    if (!error && Array.isArray(data)) {
+      rows = await hydrateNegotiationsWithChildren(db, data, false);
+    } else if (!error || isMissingTableError(error)) {
+      rows = Array.from(fallbackNegotiationsStore.values()).filter((n) => String(n.dealer_id) === String(dealerId)).sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at)).map((n) => {
+        const { session_secret_hash: _ssh, ...safe } = n;
+        return safe;
+      });
+    } else {
+      res.status(502).json({ error: `Unable to load negotiations: ${error.message}` });
+      return;
+    }
+    const carIds = Array.from(new Set(rows.map((r) => String(r.car_id)).filter(Boolean)));
+    const carMap = /* @__PURE__ */ new Map();
+    if (carIds.length > 0) {
+      const carRes = await db.from("cars").select("id, title, slug, price, minimum_price, status, dealer_id").in("id", carIds).eq("dealer_id", dealerId);
+      let carRows = Array.isArray(carRes.data) ? carRes.data : [];
+      if (carRes.error && isMissingColumnError2(carRes.error)) {
+        const fallbackCarRes = await db.from("cars").select("id, title, slug, price, status, dealer_id").in("id", carIds).eq("dealer_id", dealerId);
+        carRows = Array.isArray(fallbackCarRes.data) ? fallbackCarRes.data : [];
+      }
+      for (const c of carRows) {
+        carMap.set(String(c.id), c);
+      }
+    }
+    res.json({
+      negotiations: rows.map((row) => {
+        const car = carMap.get(String(row.car_id));
+        const { session_secret_hash: _ssh, ...safe } = row;
+        return {
+          ...safe,
+          car_title: car?.title || row.car_title || "Dealership Vehicle",
+          car_slug: car?.slug || "",
+          car_status: car?.status || "PUBLISHED",
+          minimum_price: car?.minimum_price ?? null
+        };
+      })
+    });
+  }
+);
+dealerNegotiationsRouter.patch(
+  "/:id/decision",
+  requireApprovedDealer,
+  standardApiLimiter,
+  async (req, res) => {
+    const negotiationId = String(req.params.id || "").trim();
+    const dealerId = req.auth?.dealerId;
+    const userId = req.auth?.user?.id;
+    const db = getSupabaseAdminClient() ?? req.auth?.supabase;
+    if (!dealerId || !userId || !db) {
+      res.status(403).json({ error: "Approved dealership authorization required." });
+      return;
+    }
+    const parsed = DealerDecisionSchema.safeParse(req.body);
+    if (!negotiationId || !parsed.success) {
+      res.status(400).json({ error: parsed.error?.issues[0]?.message || "Invalid dealer decision." });
+      return;
+    }
+    if (parsed.data.action === "counter" && (!parsed.data.counterAmount || parsed.data.counterAmount <= 0)) {
+      res.status(400).json({ error: "A valid positive counter-offer amount (NGN) is required." });
+      return;
+    }
+    const existing = await loadNegotiationRecord(db, negotiationId, false);
+    if (!existing) {
+      res.status(404).json({ error: "Negotiation session not found." });
+      return;
+    }
+    if (String(existing.dealer_id) !== String(dealerId)) {
+      res.status(403).json({ error: "Unauthorized: Negotiation belongs to another dealership." });
+      return;
+    }
+    if (existing.status === "accepted" || existing.status === "rejected" || existing.status === "closed") {
+      res.status(409).json({
+        error: `Negotiation is already ${existing.status} and cannot be modified.`,
+        code: "NEGOTIATION_FINALIZED"
+      });
+      return;
+    }
+    const { data: carRow, error: carErr } = await db.from("cars").select("id, dealer_id, status").eq("id", existing.car_id).maybeSingle();
+    if (carErr || !carRow) {
+      res.status(404).json({ error: "Associated vehicle not found." });
+      return;
+    }
+    if (String(carRow.dealer_id) !== String(dealerId)) {
+      res.status(403).json({ error: "Unauthorized: Target vehicle belongs to another dealership." });
+      return;
+    }
+    if (String(carRow.status || "").toUpperCase() === "SOLD") {
+      res.status(409).json({
+        error: "Vehicle is already marked as SOLD; negotiation decisions are locked.",
+        code: "VEHICLE_SOLD"
+      });
+      return;
+    }
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    let nextStatus = existing.status;
+    let agreedPrice = existing.agreed_price;
+    let dealerCounter = existing.dealer_counter_amount;
+    let decisionText = "";
+    let nextInquiryStatus = "negotiating";
+    let offerType;
+    let offerStatus;
+    let offerAmount;
+    if (parsed.data.action === "accept") {
+      nextStatus = "accepted";
+      agreedPrice = existing.latest_offer_amount ?? existing.dealer_counter_amount ?? existing.asking_price;
+      decisionText = `Dealer accepted offer at ${formatNaira(agreedPrice)}.${parsed.data.note ? ` Note: ${parsed.data.note}` : ""}`;
+      nextInquiryStatus = "won";
+      offerType = "dealer_accept";
+      offerStatus = "accepted";
+      offerAmount = agreedPrice;
+    } else if (parsed.data.action === "reject") {
+      nextStatus = "rejected";
+      decisionText = `Dealer declined the current offer.${parsed.data.note ? ` Note: ${parsed.data.note}` : ""}`;
+      nextInquiryStatus = "closed";
+      offerType = "dealer_reject";
+      offerStatus = "rejected";
+      offerAmount = existing.latest_offer_amount ?? null;
+    } else {
+      nextStatus = "countered";
+      dealerCounter = parsed.data.counterAmount ?? existing.asking_price;
+      decisionText = `Dealer issued a counter-offer of ${formatNaira(dealerCounter)}.${parsed.data.note ? ` Note: ${parsed.data.note}` : ""}`;
+      nextInquiryStatus = "negotiating";
+      offerType = "dealer_counter";
+      offerStatus = "countered";
+      offerAmount = dealerCounter;
+    }
+    const dealerMsgId = crypto11.randomUUID();
+    const dealerMsg = {
+      id: dealerMsgId,
+      sender: "dealer",
+      senderUserId: userId,
+      text: decisionText,
+      offerAmount: parsed.data.action === "counter" ? dealerCounter : agreedPrice,
+      createdAt: nowIso
+    };
+    const updatedMessages = [
+      ...existing.messages_json,
+      {
+        id: dealerMsgId,
+        sender: "dealer",
+        text: decisionText,
+        offerAmount: dealerMsg.offerAmount,
+        createdAt: nowIso
+      }
+    ];
+    const updated = {
+      ...existing,
+      status: nextStatus,
+      dealer_counter_amount: dealerCounter,
+      agreed_price: agreedPrice,
+      dealer_decision_note: parsed.data.note || decisionText,
+      decided_by_user_id: userId,
+      decided_at: nowIso,
+      messages_json: updatedMessages,
+      updated_at: nowIso
+    };
+    try {
+      await appendNegotiationTurnWithChildren(db, {
+        updatedRecord: updated,
+        newMessages: [dealerMsg],
+        newOffer: {
+          actorType: "dealer",
+          actorUserId: userId,
+          offerType,
+          amount: offerAmount,
+          status: offerStatus,
+          sourceMessageId: dealerMsgId,
+          note: parsed.data.note || null,
+          createdAt: nowIso
+        }
+      });
+    } catch (saveErr) {
+      res.status(502).json({ error: saveErr?.message || "Unable to persist dealer decision." });
+      return;
+    }
+    if (existing.inquiry_id) {
+      await db.from("buyer_inquiries").update({
+        status: nextInquiryStatus,
+        notes: decisionText
+      }).eq("id", existing.inquiry_id);
+    }
+    const { session_secret_hash: _ssh, ...safe } = updated;
+    res.json({ negotiation: safe });
+  }
+);
+var adminNegotiationsRouter = Router12();
+adminNegotiationsRouter.get(
+  "/",
+  requireAdmin,
+  standardApiLimiter,
+  async (req, res) => {
+    const db = getSupabaseAdminClient() ?? req.auth?.supabase;
+    if (!db) {
+      res.status(503).json({ error: "Database service unavailable." });
+      return;
+    }
+    const { data, error } = await db.from("vehicle_negotiations").select(NEGOTIATION_READ_COLUMNS).order("updated_at", { ascending: false });
+    let rows = [];
+    if (!error && Array.isArray(data)) {
+      rows = await hydrateNegotiationsWithChildren(db, data, false);
+    } else if (!error || isMissingTableError(error)) {
+      rows = Array.from(fallbackNegotiationsStore.values()).sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at)).map((n) => {
+        const { session_secret_hash: _ssh, ...safe } = n;
+        return safe;
+      });
+    } else {
+      res.status(502).json({ error: `Unable to load negotiations: ${error.message}` });
+      return;
+    }
+    const carIds = Array.from(new Set(rows.map((r) => String(r.car_id)).filter(Boolean)));
+    const dealerIds = Array.from(new Set(rows.map((r) => String(r.dealer_id)).filter(Boolean)));
+    let carRows = [];
+    if (carIds.length > 0) {
+      const carsRes = await db.from("cars").select("id, title, slug, price, minimum_price, status").in("id", carIds);
+      if (carsRes.error && isMissingColumnError2(carsRes.error)) {
+        const fallbackCarsRes = await db.from("cars").select("id, title, slug, price, status").in("id", carIds);
+        carRows = Array.isArray(fallbackCarsRes.data) ? fallbackCarsRes.data : [];
+      } else if (Array.isArray(carsRes.data)) {
+        carRows = carsRes.data;
+      }
+    }
+    const dealersRes = dealerIds.length > 0 ? await db.from("dealers").select("id, business_name, name, city, state").in("id", dealerIds) : { data: [] };
+    const carMap = /* @__PURE__ */ new Map();
+    for (const c of carRows) {
+      carMap.set(String(c.id), c);
+    }
+    const dealerMap = /* @__PURE__ */ new Map();
+    for (const d of dealersRes?.data || []) {
+      dealerMap.set(String(d.id), d);
+    }
+    res.json({
+      negotiations: rows.map((row) => {
+        const car = carMap.get(String(row.car_id));
+        const dealer = dealerMap.get(String(row.dealer_id));
+        const { session_secret_hash: _ssh, ...safe } = row;
+        return {
+          ...safe,
+          car_title: car?.title || row.car_title || "Vehicle",
+          car_slug: car?.slug || "",
+          car_status: car?.status || "PUBLISHED",
+          minimum_price: car?.minimum_price ?? null,
+          dealer_name: dealer?.business_name || dealer?.name || "Dealership",
+          dealer_location: [dealer?.city, dealer?.state].filter(Boolean).join(", ")
+        };
+      })
+    });
+  }
+);
+
 // server/app.ts
 function createApp() {
   getServerEnv();
@@ -11251,10 +13055,14 @@ function createApp() {
   app2.use("/api/dealers", dealersRouter);
   app2.use("/api/dealer/vehicles/images", vehicleImagesRouter);
   app2.use("/api/dealer/enquiries", dealerEnquiriesRouter);
+  app2.use("/api/dealer/negotiations", dealerNegotiationsRouter);
   app2.use("/api/dealer/cars", dealerCarsRouter);
   app2.use("/api/admin/cars", adminCarsRouter);
+  app2.use("/api/admin/negotiations", adminNegotiationsRouter);
+  app2.use("/api/negotiations", negotiationsRouter);
   app2.use("/api/sales", salesRouter);
   app2.use("/api/inquiries", inquiriesRouter);
+  app2.use("/api/cars", carBuyerEngagementRouter);
   app2.use("/api/cars", carsRouter);
   app2.use("/api/ai", aiRouter);
   app2.use("/api", (_req, res) => {

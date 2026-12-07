@@ -45,6 +45,7 @@ import {
   ShieldAlert,
   Megaphone,
   Flag,
+  CreditCard,
 } from 'lucide-react';
 import { AdminMarketIntelligenceView } from '../../components/admin/AdminMarketIntelligenceView';
 import { AdminAiControlCentreView } from '../../components/admin/AdminAiControlCentreView';
@@ -54,6 +55,7 @@ import { AdminBillboardView } from '../../components/admin/AdminBillboardView';
 import { AdminMissionsView } from '../../components/admin/AdminMissionsView';
 import { AdminDealersView } from '../../components/admin/AdminDealersView';
 import { AdminDealerManagement } from '../../components/admin/AdminDealerManagement';
+import { AdminSubscriptionsView } from '../../components/admin/AdminSubscriptionsView';
 import { WatermarkedVehicleImage } from '../../components/WatermarkedVehicleImage';
 import { useAuth } from '../../context/AuthContext';
 import { FORMAT_CURRENCY, FORMAT_NUMBER } from '../../data/mockCars';
@@ -72,6 +74,10 @@ import { inquiryService, InquiryRecord, InquiryDetailedStatus } from '../../serv
 import { carHuntService, CarHuntRequestRecord } from '../../services/carHuntService';
 import { inspectionService, InspectionRecord } from '../../services/inspectionService';
 import { salesService, SaleRecord, CommissionRecord } from '../../services/salesService';
+import {
+  buyerEngagementService,
+  DealerNegotiationRecord,
+} from '../../services/buyerEngagementService';
 import {
   commissionService,
   CommissionRule,
@@ -101,6 +107,7 @@ export type AdminTabType =
   | 'moderation'
   | 'billboards'
   | 'missions'
+  | 'subscriptions'
   | 'settings';
 
 interface AdminDashboardPageProps {
@@ -134,6 +141,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     if (route.startsWith('/admin/moderation')) return 'moderation';
     if (route.startsWith('/admin/billboards')) return 'billboards';
     if (route.startsWith('/admin/missions')) return 'missions';
+    if (route.startsWith('/admin/subscriptions')) return 'subscriptions';
     if (route.startsWith('/admin/settings')) return 'settings';
     return defaultTab;
   };
@@ -168,6 +176,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       moderation: '/admin/moderation',
       billboards: '/admin/billboards',
       missions: '/admin/missions',
+      subscriptions: '/admin/subscriptions',
       settings: '/admin/settings',
     };
     navigate(routeMap[tab]);
@@ -188,6 +197,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   });
   const [sales, setSales] = useState<SaleRecord[]>([]);
   const [commissions, setCommissions] = useState<CommissionRecord[]>([]);
+  const [adminNegotiations, setAdminNegotiations] = useState<DealerNegotiationRecord[]>([]);
 
   // Commission Control State (Phase 4 Requirement)
   const [commissionRules, setCommissionRules] = useState<CommissionRule[]>([]);
@@ -343,6 +353,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         salesRes,
         commRes,
         rulesRes,
+        negRes,
       ] = await Promise.allSettled([
         inquiryService.getInquiries(),
         carHuntService.getRequests(),
@@ -353,6 +364,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         salesService.getSales(),
         salesService.getCommissions(),
         commissionService.getRules(),
+        buyerEngagementService.getAdminNegotiations(),
       ]);
 
       if (inqRes.status === 'fulfilled') setInquiries(inqRes.value);
@@ -364,6 +376,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       if (salesRes.status === 'fulfilled') setSales(salesRes.value);
       if (commRes.status === 'fulfilled') setCommissions(commRes.value);
       if (rulesRes.status === 'fulfilled') setCommissionRules(rulesRes.value);
+      if (negRes.status === 'fulfilled') setAdminNegotiations(negRes.value);
     } catch (e: any) {
       console.warn('Notice loading Supabase auxiliary datasets:', e.message);
     } finally {
@@ -1234,6 +1247,18 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
             </button>
 
             <button
+              onClick={() => handleTabChange('subscriptions')}
+              className={`py-3 px-1 border-b-2 font-bold text-xs sm:text-sm flex items-center gap-2 transition cursor-pointer ${
+                activeTab === 'subscriptions'
+                  ? 'border-[#EF233C] text-[#EF233C]'
+                  : 'border-transparent text-gray-500 hover:text-gray-900'
+              }`}
+            >
+              <CreditCard className="w-4 h-4" />
+              <span>Subscriptions</span>
+            </button>
+
+            <button
               onClick={() => handleTabChange('settings')}
               className={`py-3 px-1 border-b-2 font-bold text-xs sm:text-sm flex items-center gap-2 transition cursor-pointer ${
                 activeTab === 'settings'
@@ -1657,6 +1682,69 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                         >
                           Call Buyer
                         </a>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* AI BARGAINING NEGOTIATION LEADS (public.vehicle_negotiations) */}
+            <div className="bg-white rounded-2xl border border-gray-200 shadow-sm overflow-hidden">
+              <div className="p-4 sm:p-5 border-b border-gray-100 flex items-center justify-between">
+                <div>
+                  <h3 className="font-bold text-gray-900 text-sm">
+                    AI Price Negotiations &amp; Offers (public.vehicle_negotiations)
+                  </h3>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    Buyer negotiation sessions initiated from vehicle detail pages, routed to each owning dealer.
+                  </p>
+                </div>
+                <span className="text-xs font-semibold text-gray-600 bg-gray-100 px-2.5 py-1 rounded">
+                  Total: {adminNegotiations.length}
+                </span>
+              </div>
+
+              {adminNegotiations.length === 0 ? (
+                <div className="p-8 text-center text-xs text-gray-500">
+                  No AI vehicle negotiation sessions logged yet.
+                </div>
+              ) : (
+                <div className="divide-y divide-gray-100">
+                  {adminNegotiations.map((neg) => (
+                    <div
+                      key={neg.id}
+                      className="p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 hover:bg-gray-50/60 transition"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-gray-900 text-sm">{neg.buyer_name}</span>
+                          <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-amber-100 text-amber-800">
+                            {neg.status}
+                          </span>
+                          <span className="text-xs font-semibold text-[#EF233C]">
+                            {neg.car_title}
+                          </span>
+                          {neg.dealer_name && (
+                            <span className="text-xs text-gray-500">· Dealer: {neg.dealer_name}</span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-gray-500 tabular-nums">
+                          <span>Email: <strong className="text-gray-800">{neg.buyer_email}</strong></span>
+                          <span>Asking: <strong className="text-gray-800">₦{Number(neg.asking_price).toLocaleString()}</strong></span>
+                          {neg.latest_offer_amount && (
+                            <span>Buyer Offer: <strong className="text-emerald-700">₦{Number(neg.latest_offer_amount).toLocaleString()}</strong></span>
+                          )}
+                          {neg.dealer_counter_amount && (
+                            <span>Dealer Counter: <strong className="text-blue-700">₦{Number(neg.dealer_counter_amount).toLocaleString()}</strong></span>
+                          )}
+                          {neg.minimum_price && (
+                            <span>Private Floor: <strong className="text-amber-700">₦{Number(neg.minimum_price).toLocaleString()}</strong></span>
+                          )}
+                        </div>
+                        {neg.ai_summary && (
+                          <p className="text-xs text-gray-500 italic">{neg.ai_summary}</p>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -2449,6 +2537,11 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         {/* TAB 9E: GAME MISSIONS CONFIGURATION */}
         {activeTab === 'missions' && (
           <AdminMissionsView />
+        )}
+
+        {/* TAB 9F: DEALER SUBSCRIPTIONS & PLANS */}
+        {activeTab === 'subscriptions' && (
+          <AdminSubscriptionsView onNotify={(msg) => setStatusNotification(msg)} />
         )}
 
         {/* TAB 10: DATABASE & SETTINGS */}

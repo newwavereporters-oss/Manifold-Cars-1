@@ -299,3 +299,70 @@ WHERE c.table_schema = 'public'
   AND c.column_name IN ('id', 'dealer_id', 'car_id', 'user_id')
 ORDER BY c.table_name, c.ordinal_position;
 
+-- 13. Sales & commissions ID/FK column types (all 6 key/FK columns)
+SELECT
+  c.table_name,
+  c.column_name,
+  c.data_type,
+  c.udt_name,
+  c.is_nullable
+FROM information_schema.columns c
+WHERE c.table_schema = 'public'
+  AND c.table_name IN ('sales', 'commissions')
+  AND c.column_name IN ('id', 'car_id', 'sale_id', 'dealer_id')
+ORDER BY c.table_name, c.ordinal_position;
+
+-- 14. Existing buyer_inquiries rows & lead-routing state (when table exists)
+SELECT
+  COUNT(*) AS total_inquiries,
+  COUNT(*) FILTER (WHERE car_id IS NOT NULL) AS vehicle_linked_inquiries,
+  COUNT(*) FILTER (WHERE car_id IS NULL) AS general_inquiries
+FROM public.buyer_inquiries;
+
+-- 15. AI & rate-limit tables RLS / FORCE RLS state and Phase 2A.1 RPC functions
+SELECT
+  c.relname AS object_name,
+  c.relrowsecurity AS rls_enabled,
+  c.relforcerowsecurity AS rls_forced
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public'
+  AND c.relname IN ('ai_usage_logs', 'ai_search_analytics', 'ai_feature_settings', 'api_rate_limits')
+ORDER BY c.relname;
+
+SELECT
+  p.proname AS function_name,
+  pg_catalog.pg_get_function_identity_arguments(p.oid) AS arguments,
+  p.prosecdef AS security_definer,
+  p.proconfig AS config_settings
+FROM pg_catalog.pg_proc p
+JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = 'public'
+  AND p.proname IN (
+    'consume_rate_limit',
+    'admin_finalize_vehicle_sale',
+    'enforce_buyer_inquiries_column_governance',
+    'get_dealer_search_analytics_summary',
+    'get_public_ai_feature_flags',
+    'is_car_published',
+    'get_public_cars'
+  )
+ORDER BY p.proname;
+
+-- 16. public_cars view options (security_invoker) and exposed columns
+SELECT
+  c.relname AS view_name,
+  c.reloptions AS view_options
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public'
+  AND c.relname = 'public_cars';
+
+SELECT
+  c.column_name,
+  c.data_type,
+  c.ordinal_position
+FROM information_schema.columns c
+WHERE c.table_schema = 'public'
+  AND c.table_name = 'public_cars'
+ORDER BY c.ordinal_position;

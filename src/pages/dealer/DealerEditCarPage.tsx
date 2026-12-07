@@ -42,10 +42,16 @@ import {
   ShieldAlert,
   TrendingUp,
   Lock,
+  CreditCard,
+  AlertTriangle,
 } from 'lucide-react';
 import { CarBrand, BodyTypeCategory } from '../../types';
 import { commissionService, CommissionCalculationResult } from '../../services/commissionService';
 import { resolveDealerApprovalState } from '../../services/dealerOnboardingService';
+import {
+  DealerSubscriptionOverview,
+  subscriptionService,
+} from '../../services/subscriptionService';
 import { PriceIntelligenceCard } from '../../components/ai/PriceIntelligenceCard';
 import { DealerListingAiPanel } from '../../components/ai/DealerListingAiPanel';
 
@@ -104,6 +110,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
   // Pricing
   const [price, setPrice] = useState('');
   const [previousPrice, setPreviousPrice] = useState('');
+  const [minimumPrice, setMinimumPrice] = useState('');
 
   // Location
   const [location, setLocation] = useState('Lagos');
@@ -125,6 +132,9 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
   const [currentStep, setCurrentStep] = useState<number>(1);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitLimitReached, setSubmitLimitReached] = useState(false);
+  const [subscriptionOverview, setSubscriptionOverview] =
+    useState<DealerSubscriptionOverview | null>(null);
   const [priceCalc, setPriceCalc] = useState<CommissionCalculationResult | null>(null);
   const [restoredNotice, setRestoredNotice] = useState<string | null>(null);
   const [autosaveState, setAutosaveState] = useState<DraftAutosaveState>({
@@ -172,6 +182,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
       doors,
       price,
       previousPrice,
+      minimumPrice,
       location,
       state,
       description,
@@ -201,6 +212,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
       doors,
       price,
       previousPrice,
+      minimumPrice,
       location,
       state,
       description,
@@ -242,6 +254,21 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
       controller.dispose();
     };
   }, [carId]);
+
+  useEffect(() => {
+    let mounted = true;
+    if (dealerAccount?.dealerId) {
+      subscriptionService
+        .getDealerSubscription()
+        .then((data) => {
+          if (mounted) setSubscriptionOverview(data);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      mounted = false;
+    };
+  }, [dealerAccount?.dealerId]);
 
   useEffect(() => {
     let mounted = true;
@@ -376,6 +403,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
           doors: car.doors || 4,
           price: car.price ? car.price.toLocaleString() : '',
           previousPrice: car.previous_price ? car.previous_price.toLocaleString() : '',
+          minimumPrice: car.minimum_price ? car.minimum_price.toLocaleString() : '',
           location: car.location,
           state: car.state,
           description: car.description,
@@ -425,6 +453,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
         setDoors(effectivePayload.doors || 4);
         setPrice(effectivePayload.price);
         setPreviousPrice(effectivePayload.previousPrice);
+        setMinimumPrice(effectivePayload.minimumPrice || '');
         setLocation(effectivePayload.location);
         setState(effectivePayload.state);
         setDescription(effectivePayload.description);
@@ -693,6 +722,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
       doors: originalCar.doors || 4,
       price: originalCar.price ? originalCar.price.toLocaleString() : '',
       previousPrice: originalCar.previous_price ? originalCar.previous_price.toLocaleString() : '',
+      minimumPrice: originalCar.minimum_price ? originalCar.minimum_price.toLocaleString() : '',
       location: originalCar.location,
       state: originalCar.state,
       description: originalCar.description,
@@ -725,6 +755,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
     setDoors(baselinePayload.doors);
     setPrice(baselinePayload.price);
     setPreviousPrice(baselinePayload.previousPrice);
+    setMinimumPrice(baselinePayload.minimumPrice || '');
     setLocation(baselinePayload.location);
     setState(baselinePayload.state);
     setDescription(baselinePayload.description);
@@ -814,6 +845,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
   const preparePayload = (): DealerCarFormInput => {
     const cleanPrice = Number(price.replace(/[^0-9.]/g, '')) || 0;
     const cleanPrevPrice = previousPrice ? Number(previousPrice.replace(/[^0-9.]/g, '')) : null;
+    const cleanMinPrice = minimumPrice ? Number(minimumPrice.replace(/[^0-9.]/g, '')) : null;
     const cleanMileage = Number(mileage.replace(/[^0-9.]/g, '')) || 0;
     const cleanHp = horsepower ? Number(horsepower.replace(/[^0-9.]/g, '')) : null;
 
@@ -838,6 +870,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
       doors: Number(doors) || 4,
       price: cleanPrice,
       previous_price: cleanPrevPrice,
+      minimum_price: cleanMinPrice && cleanMinPrice > 0 ? cleanMinPrice : null,
       location: location.trim() || 'Lagos',
       state: state.trim() || 'Lagos',
       description: description.trim(),
@@ -886,10 +919,18 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
       }
     }
 
+    const editPriceVal = Number(price.replace(/[^0-9.]/g, '')) || 0;
+    const editMinPriceVal = minimumPrice ? Number(minimumPrice.replace(/[^0-9.]/g, '')) : 0;
+    if (editMinPriceVal > 0 && editMinPriceVal > editPriceVal) {
+      setSubmitError('Private minimum selling price cannot exceed the vehicle asking price.');
+      return;
+    }
+
     submitLockRef.current = true;
     isPublishingRef.current = true;
     setSubmitting(true);
     setSubmitError(null);
+    setSubmitLimitReached(false);
 
     try {
       const payload = preparePayload();
@@ -898,6 +939,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
       if (res.error || !res.car?.id) {
         isPublishingRef.current = false;
         setSubmitError(res.error || 'Unable to save vehicle changes. Please try again.');
+        setSubmitLimitReached(res.errorCode === 'LISTING_LIMIT_REACHED');
       } else {
         if (user?.id) {
           const cleanupRes = await cleanupCarListingDraftAfterPublish({
@@ -1021,12 +1063,76 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
           </div>
         )}
 
-        {submitError && (
-          <div className="p-4 rounded-2xl bg-red-50 border border-red-200 flex items-start gap-3">
-            <AlertCircle className="w-5 h-5 text-[#EF233C] shrink-0 mt-0.5" />
-            <div className="flex-1 min-w-0">
-              <p className="text-xs text-red-800 font-semibold leading-relaxed">{submitError}</p>
+        {subscriptionOverview &&
+          subscriptionOverview.usage.isAtLimit &&
+          (originalCar?.status === 'DRAFT' || originalCar?.status === 'ARCHIVED') && (
+            <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="w-5 h-5 text-[#EF233C] shrink-0 mt-0.5" />
+                <div className="text-xs text-amber-950 space-y-0.5">
+                  <p className="font-bold">
+                    Upgrade Required to Publish This {originalCar.status} Vehicle
+                  </p>
+                  <p>
+                    Your dealership is at its {subscriptionOverview.usage.usedListings} /{' '}
+                    {subscriptionOverview.usage.listingLimit} listing limit ({subscriptionOverview.currentPlan.name}). Saving as Draft remains available, or upgrade your plan to publish live.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => navigate('/dealer/subscription-plans')}
+                className="px-3.5 py-2 rounded-xl bg-[#EF233C] hover:bg-[#D90429] text-white text-xs font-bold uppercase tracking-wider shrink-0 transition"
+              >
+                Upgrade Plan
+              </button>
             </div>
+          )}
+
+        {subscriptionOverview &&
+          !(
+            subscriptionOverview.usage.isAtLimit &&
+            (originalCar?.status === 'DRAFT' || originalCar?.status === 'ARCHIVED')
+          ) && (
+            <div className="p-3.5 rounded-2xl bg-white border border-gray-200 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-xs text-gray-700">
+                <CreditCard className="w-4 h-4 text-[#071A2B] shrink-0" />
+                <span>
+                  <strong>{subscriptionOverview.currentPlan.name}</strong> ·{' '}
+                  <span className="tabular-nums font-bold text-[#071A2B]">
+                    {subscriptionOverview.usage.usedListings} /{' '}
+                    {subscriptionOverview.usage.listingLimit}
+                  </span>{' '}
+                  qualifying listings used
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => navigate('/dealer/subscription-plans')}
+                className="text-xs font-bold text-[#071A2B] hover:text-[#EF233C] transition shrink-0"
+              >
+                Manage Subscription →
+              </button>
+            </div>
+          )}
+
+        {submitError && (
+          <div className="p-4 rounded-2xl bg-red-50 border border-red-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3 flex-1 min-w-0">
+              <AlertCircle className="w-5 h-5 text-[#EF233C] shrink-0 mt-0.5" />
+              <div className="flex-1 min-w-0">
+                <p className="text-xs text-red-800 font-semibold leading-relaxed">{submitError}</p>
+              </div>
+            </div>
+            {submitLimitReached && (
+              <button
+                type="button"
+                onClick={() => navigate('/dealer/subscription-plans')}
+                className="px-4 py-2 rounded-xl bg-[#EF233C] hover:bg-[#D90429] text-white text-xs font-bold uppercase tracking-wider shrink-0 transition"
+              >
+                Upgrade Subscription Plan
+              </button>
+            )}
           </div>
         )}
 
@@ -1374,6 +1480,27 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
                     value={previousPrice}
                     onChange={(e) => setPreviousPrice(e.target.value)}
                     className="w-full h-10 pl-8 pr-3 text-xs bg-gray-50 border border-gray-200 rounded-xl font-semibold text-gray-600 focus:outline-none focus:border-[#EF233C]"
+                  />
+                </div>
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5">
+                  Private Minimum Selling Price (Floor Price, NGN){' '}
+                  <span className="text-gray-400 font-normal lowercase">
+                    (confidential — never displayed to buyers)
+                  </span>
+                </label>
+                <div className="relative">
+                  <span className="absolute inset-y-0 left-0 pl-3.5 flex items-center text-xs font-bold text-gray-500">
+                    ₦
+                  </span>
+                  <input
+                    type="text"
+                    value={minimumPrice}
+                    onChange={(e) => setMinimumPrice(e.target.value)}
+                    placeholder="e.g. 42,500,000 (used privately to guide AI bargaining)"
+                    className="w-full h-10 pl-8 pr-3 text-xs bg-amber-50/40 border border-amber-200 rounded-xl font-semibold text-gray-800 focus:outline-none focus:border-[#071A2B]"
                   />
                 </div>
               </div>

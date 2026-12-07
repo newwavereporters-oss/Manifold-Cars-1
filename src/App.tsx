@@ -30,6 +30,7 @@ import { DealerEditCarPage } from './pages/dealer/DealerEditCarPage';
 import { DealerOfferPage } from './pages/dealer/DealerOfferPage';
 import { DealerEnquiriesPage } from './pages/dealer/DealerEnquiriesPage';
 import { DealerBusinessProfilePage } from './pages/dealer/DealerBusinessProfilePage';
+import { DealerSubscriptionPlansPage } from './pages/dealer/DealerSubscriptionPlansPage';
 import { carService, isPublicMarketplaceCar } from './services/carService';
 import { InquiryModal } from './components/InquiryModal';
 import { VideoPlayerModal } from './components/VideoPlayerModal';
@@ -364,6 +365,8 @@ export function App() {
               <DealerEditCarPage carId={dealerEditingCarId} navigate={navigate} />
             ) : currentRoute === '/dealer/cars' ? (
               <DealerCarsPage navigate={navigate} />
+            ) : currentRoute === '/dealer/subscription' || currentRoute === '/dealer/subscription-plans' ? (
+              <DealerSubscriptionPlansPage navigate={navigate} />
             ) : (
               <DealerDashboardPage navigate={navigate} />
             )}

@@ -28,9 +28,14 @@ import {
   Link2,
   Copy,
   Check,
+  CreditCard,
 } from 'lucide-react';
 import { resolveDealerApprovalState } from '../../services/dealerOnboardingService';
 import { dealerService } from '../../services/dealerService';
+import {
+  DealerSubscriptionOverview,
+  subscriptionService,
+} from '../../services/subscriptionService';
 import { slugifyBusinessName } from '../../utils/dealerSlug';
 import { WatermarkedVehicleImage } from '../../components/WatermarkedVehicleImage';
 
@@ -54,6 +59,8 @@ export const DealerCarsPage: React.FC<DealerCarsPageProps> = ({ navigate }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [billboardState, setBillboardState] = useState<DealerBillboardState | null>(null);
+  const [subscriptionOverview, setSubscriptionOverview] =
+    useState<DealerSubscriptionOverview | null>(null);
   const [assigningCarId, setAssigningCarId] = useState<string | null>(null);
   const [replacePromptCar, setReplacePromptCar] = useState<DealerCarRecord | null>(null);
   const [billboardToast, setBillboardToast] = useState<string | null>(null);
@@ -98,13 +105,15 @@ export const DealerCarsPage: React.FC<DealerCarsPageProps> = ({ navigate }) => {
     async function loadCars() {
       if (dealerAccount?.dealerId) {
         setLoading(true);
-        const [list, bState] = await Promise.all([
+        const [list, bState, subData] = await Promise.all([
           dealerVehicleService.getDealerCars(dealerAccount.dealerId),
           billboardService.getMyDealerBillboardState().catch(() => null),
+          subscriptionService.getDealerSubscription().catch(() => null),
         ]);
         if (mounted) {
           setCars(list);
           if (bState) setBillboardState(bState);
+          if (subData) setSubscriptionOverview(subData);
           setLoading(false);
         }
       } else {
@@ -331,6 +340,51 @@ export const DealerCarsPage: React.FC<DealerCarsPageProps> = ({ navigate }) => {
             <span>CHAT WITH ADMIN ON WHATSAPP</span>
           </a>
         </div>
+
+        {/* DEALER LISTING SUBSCRIPTION QUOTA BAR */}
+        {subscriptionOverview && (
+          <div
+            className={`rounded-2xl p-4 sm:p-5 border shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4 ${
+              subscriptionOverview.usage.isAtLimit
+                ? 'bg-red-50 border-red-200'
+                : 'bg-white border-gray-200'
+            }`}
+          >
+            <div className="flex items-start sm:items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#071A2B] text-white flex items-center justify-center shrink-0">
+                <CreditCard className="w-5 h-5 text-[#EF233C]" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-[#071A2B] tabular-nums">
+                    Listing Allowance: {subscriptionOverview.usage.usedListings} /{' '}
+                    {subscriptionOverview.usage.listingLimit} Used
+                  </span>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                    {subscriptionOverview.currentPlan.name}
+                  </span>
+                </div>
+                <p className="text-[11px] text-gray-600 mt-0.5">
+                  {subscriptionOverview.usage.isAtLimit
+                    ? 'Publishing limit reached (SOLD vehicles count while DRAFT & ARCHIVED do not). Upgrade your plan to publish additional vehicles.'
+                    : `${subscriptionOverview.usage.remainingListings} qualifying slots remaining (${subscriptionOverview.usage.soldCount} sold, ${subscriptionOverview.usage.draftCount} draft, ${subscriptionOverview.usage.archivedCount} archived).`}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => navigate('/dealer/subscription-plans')}
+              className={`px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-wider shrink-0 self-start md:self-center transition ${
+                subscriptionOverview.usage.isAtLimit
+                  ? 'bg-[#EF233C] hover:bg-[#D90429] text-white'
+                  : 'bg-[#071A2B] hover:bg-[#0B2239] text-white'
+              }`}
+            >
+              {subscriptionOverview.usage.isAtLimit ? 'Upgrade Plan' : 'Subscription & Plans'}
+            </button>
+          </div>
+        )}
 
         {persistenceNotice && (
           <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-950 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">

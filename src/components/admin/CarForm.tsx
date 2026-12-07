@@ -55,6 +55,9 @@ export const CarForm: React.FC<CarFormProps> = ({
   const [originalPrice, setOriginalPrice] = useState<string>(
     initialCar?.original_price ? String(initialCar.original_price) : ''
   );
+  const [minimumPrice, setMinimumPrice] = useState<string>(
+    initialCar?.minimum_price ? String(initialCar.minimum_price) : ''
+  );
   const [mileage, setMileage] = useState<string>(
     initialCar?.mileage ? String(initialCar.mileage) : '32000'
   );
@@ -254,6 +257,7 @@ export const CarForm: React.FC<CarFormProps> = ({
     year,
     price,
     originalPrice,
+    minimumPrice,
     mileage,
     condition,
     bodyType,
@@ -341,6 +345,13 @@ export const CarForm: React.FC<CarFormProps> = ({
     const parsedOriginalPrice = originalPrice
       ? parseInt(String(originalPrice).replace(/[^0-9]/g, ''), 10)
       : undefined;
+    const parsedMinimumPrice = minimumPrice
+      ? parseInt(String(minimumPrice).replace(/[^0-9]/g, ''), 10)
+      : null;
+    if (parsedMinimumPrice && parsedMinimumPrice > parsedPrice) {
+      setValidationError('Private minimum selling price cannot exceed the vehicle asking price.');
+      return;
+    }
     const parsedMileage = parseInt(String(mileage).replace(/[^0-9]/g, ''), 10) || 0;
 
     const carPayload: Partial<Car> = {
@@ -352,6 +363,7 @@ export const CarForm: React.FC<CarFormProps> = ({
       year: Number(year),
       price: parsedPrice,
       original_price: parsedOriginalPrice,
+      minimum_price: parsedMinimumPrice && parsedMinimumPrice > 0 ? parsedMinimumPrice : null,
       is_price_reduced: !!(parsedOriginalPrice && parsedOriginalPrice > parsedPrice),
       mileage: parsedMileage,
       condition,
@@ -601,6 +613,20 @@ export const CarForm: React.FC<CarFormProps> = ({
               onChange={(e) => setOriginalPrice(e.target.value)}
               placeholder="e.g. 26000000 (shows strike-through)"
               className="w-full h-11 px-3.5 bg-gray-50 border border-gray-200 rounded-lg text-sm text-gray-900 focus:bg-white focus:border-[#071A2B] outline-none tabular-nums"
+            />
+          </div>
+
+          {/* Private Minimum Selling Price (Optional, Confidential) */}
+          <div>
+            <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-700 mb-1.5">
+              Private Minimum Price (NGN)
+            </label>
+            <input
+              type="text"
+              value={minimumPrice}
+              onChange={(e) => setMinimumPrice(e.target.value)}
+              placeholder="Confidential AI floor price (hidden from buyers)"
+              className="w-full h-11 px-3.5 bg-amber-50/40 border border-amber-200 rounded-lg text-sm text-gray-900 focus:bg-white focus:border-[#071A2B] outline-none tabular-nums"
             />
           </div>
 

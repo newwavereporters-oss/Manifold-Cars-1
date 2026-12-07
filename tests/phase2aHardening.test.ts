@@ -21,6 +21,8 @@ interface MockDbState {
   commissions: any[];
   buyer_inquiries: any[];
   ai_search_analytics: any[];
+  ai_usage_logs: any[];
+  ai_feature_settings: any[];
   audit_logs: any[];
   car_media: any[];
   car_images: any[];
@@ -28,6 +30,7 @@ interface MockDbState {
   simulateConsumeRateLimitRpc?: boolean;
   consumeRateLimitDecision?: { allowed: boolean; request_count: number; remaining: number };
   simulateSaleRpc?: boolean;
+  simulatePublicCarsDenied?: boolean;
 }
 
 const IDS = {
@@ -298,8 +301,39 @@ function createInitialDb(): MockDbState {
       {
         id: IDS.analyticsId,
         query_text: 'lexus rx 350 lagos',
+        parsed_make: 'Lexus',
+        parsed_model: 'RX 350',
+        parsed_body_type: 'SUV',
+        parsed_location: 'Lagos',
+        parsed_condition: 'Foreign Used',
+        zero_results: false,
         clicked_car_id: null,
         enquiry_converted: false,
+      },
+      {
+        id: 'ffffffff-ffff-4fff-8fff-fffffffffff6',
+        query_text: 'john doe private phone 08012345678 porsche gt3',
+        parsed_make: 'Porsche',
+        parsed_model: '911',
+        parsed_body_type: 'Coupe',
+        parsed_location: 'Abuja',
+        parsed_condition: 'Foreign Used',
+        zero_results: true,
+        clicked_car_id: null,
+        enquiry_converted: false,
+      },
+    ],
+    ai_usage_logs: [],
+    ai_feature_settings: [
+      {
+        module_key: 'vehicle_search',
+        display_name: 'Vehicle Intelligence Search',
+        description: 'Natural-language search',
+        enabled: true,
+        model_override: 'gpt-4o-mini',
+        max_requests_per_min: 40,
+        max_output_tokens: 600,
+        monthly_budget_usd: 999,
       },
     ],
     audit_logs: [],
@@ -480,7 +514,17 @@ function installSupabaseFetchMock(dbStateRef: { current: MockDbState }) {
             headers: { 'Content-Type': 'application/json' },
           });
         }
-        car.status = 'SOLD';
+        const reqStatus = String(body.p_status || 'completed').toLowerCase();
+        const hasCompleted = db.sales.some((s) => s.car_id === car.id && s.status === 'completed');
+        if (String(car.status).toUpperCase() === 'SOLD' || (reqStatus === 'completed' && hasCompleted)) {
+          return new Response(
+            JSON.stringify({ code: '23505', message: 'Vehicle already has a finalized completed sale.' }),
+            { status: 409, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (reqStatus === 'completed') {
+          car.status = 'SOLD';
+        }
         const sale = {
           id: body.p_sale_id,
           car_id: car.id,
@@ -488,8 +532,9 @@ function installSupabaseFetchMock(dbStateRef: { current: MockDbState }) {
           dealer_id: car.dealer_id,
           buyer_name: body.p_buyer_name,
           sale_price: body.p_sale_price,
-          status: body.p_status || 'completed',
+          status: reqStatus,
         };
+        const commStatus = reqStatus === 'cancelled' ? 'cancelled' : 'pending';
         const commission = {
           id: `comm-${body.p_sale_id}`,
           sale_id: body.p_sale_id,
@@ -498,14 +543,59 @@ function installSupabaseFetchMock(dbStateRef: { current: MockDbState }) {
           commission_rate: 1.25,
           commission_amount: Math.round((body.p_sale_price * 1.25) / 100),
           currency: 'NGN',
-          status: 'pending',
+          status: commStatus,
         };
         db.sales.push(sale);
         db.commissions.push(commission);
+        db.audit_logs.push({
+          user_id: body.p_actor_user_id || null,
+          action: 'ADMIN_FINALIZE_SALE',
+          entity_type: 'sales',
+          entity_id: sale.id,
+          details: { actor_user_id: body.p_actor_user_id || null, sale_status: reqStatus },
+        });
         return new Response(JSON.stringify({ sale, commission }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
+      }
+
+      if (fnName === 'get_public_cars') {
+        return new Response(JSON.stringify(db.cars.filter((c) => c.status === 'PUBLISHED')), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (fnName === 'get_dealer_search_analytics_summary') {
+        return new Response(
+          JSON.stringify(
+            db.ai_search_analytics.map((r) => ({
+              parsed_make: r.parsed_make || null,
+              parsed_model: r.parsed_model || null,
+              parsed_body_type: r.parsed_body_type || null,
+              parsed_location: r.parsed_location || null,
+              parsed_condition: r.parsed_condition || null,
+              search_count: 1,
+              zero_result_count: r.zero_results ? 1 : 0,
+            }))
+          ),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (fnName === 'get_public_ai_feature_flags') {
+        return new Response(
+          JSON.stringify(
+            db.ai_feature_settings.map((f) => ({
+              module_key: f.module_key,
+              display_name: f.display_name,
+              description: f.description,
+              enabled: f.enabled,
+            }))
+          ),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
       }
 
       return new Response(JSON.stringify(false), {
@@ -519,6 +609,13 @@ function installSupabaseFetchMock(dbStateRef: { current: MockDbState }) {
     const acceptHeader = headersObj.accept || '';
     const isSingleObject = acceptHeader.includes('application/vnd.pgrst.object+json');
     const selectParam = url.searchParams.get('select');
+
+    if (table === 'public_cars' && db.simulatePublicCarsDenied) {
+      return new Response(
+        JSON.stringify({ code: '42501', message: 'permission denied for table cars' }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
 
     const getTableArray = (name: string): any[] | null => {
       if (name === 'public_dealers') return db.dealers;
@@ -666,9 +763,12 @@ async function main() {
   const dbRef = { current: createInitialDb() };
   const restoreFetch = installSupabaseFetchMock(dbRef);
   const { createApp } = await import('../server/app');
-  const { createRateLimiter, normalizeClientIp, resetRateLimitDbBackoff } = await import(
-    '../server/middleware/rateLimit'
-  );
+  const {
+    createRateLimiter,
+    createSignedRateLimitSessionToken,
+    normalizeClientIp,
+    resetRateLimitDbBackoff,
+  } = await import('../server/middleware/rateLimit');
   const app = createApp();
   const { baseUrl, close } = await startTestServer(app);
 
@@ -763,8 +863,8 @@ async function main() {
     console.log('✓ Test 3: Production localStorage credential override guard & modal SQL hygiene passed');
 
     // ------------------------------------------------------------------------
-    // TEST 4: Rate limiter resists X-Forwarded-For spoofing, isolates sessions,
-    //         and supports PostgreSQL RPC + in-memory fallback
+    // TEST 4: Rate limiter rejects forged session rotation, enforces HMAC sessions,
+    //         resists X-Forwarded-For spoofing, and fails closed (503) when configured
     // ------------------------------------------------------------------------
     const rlApp = express();
     rlApp.set('trust proxy', 1);
@@ -780,8 +880,16 @@ async function main() {
       keyPrefix: 'phase2a-sess-test',
       keyMode: 'session_or_ip',
     });
+    const failClosedLimiter = createRateLimiter({
+      windowMs: 60_000,
+      maxRequests: 5,
+      keyPrefix: 'phase2a-failclosed-test',
+      keyMode: 'ip',
+      failClosed: true,
+    });
     rlApp.get('/ip-test', ipLimiter, (_req, res) => res.json({ ok: true }));
     rlApp.post('/sess-test', sessionLimiter, (_req, res) => res.json({ ok: true }));
+    rlApp.post('/failclosed-test', failClosedLimiter, (_req, res) => res.json({ ok: true }));
     const rlServer = await startTestServer(rlApp);
 
     try {
@@ -801,22 +909,47 @@ async function main() {
       assert.equal(normalizeClientIp('::ffff:192.0.2.1'), '192.0.2.1');
       assert.equal(normalizeClientIp('::1'), '127.0.0.1');
 
-      // Session-keyed isolation
-      const s1 = await fetch(`${rlServer.baseUrl}/sess-test`, {
+      // Forged/arbitrary x-manifold-session strings CANNOT rotate quota on session_or_ip
+      const forged1 = await fetch(`${rlServer.baseUrl}/sess-test`, {
         method: 'POST',
-        headers: { 'x-manifold-session': 'buyer-session-A' },
+        headers: { 'x-manifold-session': 'forged-session-A', 'x-forwarded-for': '198.51.100.88' },
       });
-      const s2 = await fetch(`${rlServer.baseUrl}/sess-test`, {
+      const forged2 = await fetch(`${rlServer.baseUrl}/sess-test`, {
         method: 'POST',
-        headers: { 'x-manifold-session': 'buyer-session-B' },
+        headers: { 'x-manifold-session': 'forged-session-B', 'x-forwarded-for': '198.51.100.88' },
       });
-      const s3 = await fetch(`${rlServer.baseUrl}/sess-test`, {
+      assert.equal(forged1.status, 200);
+      assert.equal(
+        forged2.status,
+        429,
+        'Unsigned/forged x-manifold-session headers must NOT bypass IP quota on session_or_ip'
+      );
+
+      // Valid HMAC-signed token on distinct IP isolates session bucket AND enforces IP bucket
+      const signedTok = createSignedRateLimitSessionToken('buyer-session-verified');
+      const signedOk = await fetch(`${rlServer.baseUrl}/sess-test`, {
         method: 'POST',
-        headers: { 'x-manifold-session': 'buyer-session-A' },
+        headers: { 'x-manifold-session': signedTok, 'x-forwarded-for': '198.51.100.89' },
       });
-      assert.equal(s1.status, 200);
-      assert.equal(s2.status, 200, 'Distinct buyer session token gets its own quota');
-      assert.equal(s3.status, 429, 'Repeated call on same session hits 429');
+      const signedRepeat = await fetch(`${rlServer.baseUrl}/sess-test`, {
+        method: 'POST',
+        headers: { 'x-manifold-session': signedTok, 'x-forwarded-for': '198.51.100.90' },
+      });
+      assert.equal(signedOk.status, 200);
+      assert.equal(signedRepeat.status, 429, 'Verified HMAC session token enforces per-session ceiling across IPs');
+
+      // Fail-closed limiter returns 503 when PostgreSQL store is unavailable
+      resetRateLimitDbBackoff();
+      dbRef.current.simulateConsumeRateLimitRpc = false;
+      const fcUnavailableRes = await fetch(`${rlServer.baseUrl}/failclosed-test`, {
+        method: 'POST',
+        headers: { 'x-forwarded-for': '198.51.100.91' },
+      });
+      assert.equal(
+        fcUnavailableRes.status,
+        503,
+        'failClosed rate limiter must return HTTP 503 when distributed store RPC is unavailable'
+      );
 
       // Distributed PostgreSQL consume_rate_limit RPC enforcement (when enabled)
       resetRateLimitDbBackoff();
@@ -840,7 +973,7 @@ async function main() {
     } finally {
       await rlServer.close();
     }
-    console.log('✓ Test 4: Rate limiter spoof-resistance, session isolation & DB RPC/fallback passed');
+    console.log('✓ Test 4: Rate limiter HMAC session integrity, spoof-resistance & fail-closed 503 passed');
 
     // ------------------------------------------------------------------------
     // TEST 5: POST /api/sales enforces admin auth, ignores forged client rate/dealer,
@@ -1210,9 +1343,9 @@ async function main() {
       'CREATE TABLE IF NOT EXISTS public.api_rate_limits',
       'CREATE OR REPLACE FUNCTION public.consume_rate_limit',
       'CREATE OR REPLACE FUNCTION public.admin_finalize_vehicle_sale',
-      'REVOKE ALL ON public.buyer_inquiries FROM PUBLIC, anon',
-      'REVOKE INSERT ON public.buyer_inquiries FROM authenticated',
-      'CREATE VIEW public.public_cars',
+      'REVOKE ALL ON public.buyer_inquiries FROM PUBLIC, anon, authenticated',
+      'GRANT UPDATE (status, updated_at) ON public.buyer_inquiries TO authenticated',
+      'CREATE VIEW public.public_cars WITH (security_invoker = true)',
       'GRANT ALL ON public.ai_usage_logs TO service_role',
       'GRANT ALL ON public.ai_search_analytics TO service_role',
     ]) {
@@ -1230,7 +1363,150 @@ async function main() {
     );
     console.log('✓ Test 11: SQL migration coverage & UI copy hygiene checks passed');
 
-    console.log('\nALL PHASE 2A SERVER-AUTHORITY & APPLICATION HARDENING TESTS PASSED.');
+    // ------------------------------------------------------------------------
+    // TEST 12: Phase 2A.1 RPC sales state machine, public_cars fallback,
+    //          AI usage service_role isolation & dealer analytics privacy
+    // ------------------------------------------------------------------------
+    // 12A. RPC sales path passes p_actor_user_id and respects pending / cancelled / completed
+    dbRef.current.simulateSaleRpc = true;
+    dbRef.current.cars.find((c) => c.id === IDS.publishedCarAId).status = 'PUBLISHED';
+    dbRef.current.sales = dbRef.current.sales.filter((s) => s.car_id !== IDS.publishedCarAId);
+
+    const pendingSaleRes = await fetch(`${baseUrl}/api/sales`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-admin',
+      },
+      body: JSON.stringify({
+        car_id: IDS.publishedCarAId,
+        buyer_name: 'Pending Buyer',
+        sale_price: 25000000,
+        status: 'pending',
+      }),
+    });
+    assert.equal(pendingSaleRes.status, 201);
+    const pendingSaleJson = (await pendingSaleRes.json()) as any;
+    assert.equal(pendingSaleJson.sale.status, 'pending');
+    assert.equal(pendingSaleJson.commission.status, 'pending');
+    assert.equal(
+      dbRef.current.cars.find((c) => c.id === IDS.publishedCarAId)?.status,
+      'PUBLISHED',
+      'Pending sale must NOT mark vehicle SOLD'
+    );
+
+    const cancelledSaleRes = await fetch(`${baseUrl}/api/sales`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-admin',
+      },
+      body: JSON.stringify({
+        car_id: IDS.publishedCarAId,
+        buyer_name: 'Cancelled Buyer',
+        sale_price: 25000000,
+        status: 'cancelled',
+      }),
+    });
+    assert.equal(cancelledSaleRes.status, 201);
+    const cancelledSaleJson = (await cancelledSaleRes.json()) as any;
+    assert.equal(cancelledSaleJson.sale.status, 'cancelled');
+    assert.equal(cancelledSaleJson.commission.status, 'cancelled');
+    assert.equal(
+      dbRef.current.cars.find((c) => c.id === IDS.publishedCarAId)?.status,
+      'PUBLISHED',
+      'Cancelled sale must NOT mark vehicle SOLD'
+    );
+
+    const completedRpcSaleRes = await fetch(`${baseUrl}/api/sales`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-admin',
+      },
+      body: JSON.stringify({
+        car_id: IDS.publishedCarAId,
+        buyer_name: 'Final Buyer',
+        sale_price: 25000000,
+        status: 'completed',
+      }),
+    });
+    assert.equal(completedRpcSaleRes.status, 201);
+    assert.ok(
+      dbRef.current.audit_logs.some(
+        (a) => a.action === 'ADMIN_FINALIZE_SALE' && a.details?.actor_user_id === IDS.adminUid
+      ),
+      'RPC sale must pass p_actor_user_id into audit log'
+    );
+    dbRef.current.simulateSaleRpc = false;
+
+    // 12B. public_cars 42501 fallback via get_public_cars() RPC preserves public /api/cars
+    dbRef.current.cars.find((c) => c.id === IDS.publishedCarAId).status = 'PUBLISHED';
+    dbRef.current.simulatePublicCarsDenied = true;
+    const rpcCarsRes = await fetch(`${baseUrl}/api/cars`);
+    assert.equal(rpcCarsRes.status, 200, '/api/cars must recover via get_public_cars() RPC on 42501');
+    const rpcCarsJson = (await rpcCarsRes.json()) as any;
+    assert.ok(Array.isArray(rpcCarsJson.cars) && rpcCarsJson.cars.length >= 1);
+    assert.equal(rpcCarsJson.cars[0].minimum_price, undefined);
+    dbRef.current.simulatePublicCarsDenied = false;
+
+    // 12C. Dealer Market Intelligence uses get_dealer_search_analytics_summary() with zero query_text leak
+    const { generateMarketIntelligenceInsights } = await import(
+      '../server/services/ai/marketIntelligenceService'
+    );
+    const { getSupabaseClient } = await import('../server/lib/supabaseServer');
+    const dealerClient = getSupabaseClient('Bearer token-dealer-a');
+    const dealerInsights = await generateMarketIntelligenceInsights({
+      role: 'dealer',
+      dealerId: IDS.dealerAId,
+      dealerBusinessName: 'Alpha Motors Lekki',
+      includeAiSummary: false,
+      supabase: dealerClient,
+    });
+    assert.equal(
+      dealerInsights.internalPlatformData.topUnmetQueries.length,
+      0,
+      'Dealer market intelligence must NOT expose raw buyer query_text strings'
+    );
+    assert.ok(
+      dealerInsights.internalPlatformData.searchVolumeTracked >= 2,
+      'Dealer market intelligence must still receive grouped search demand volume from RPC'
+    );
+    assert.equal(
+      JSON.stringify(dealerInsights).includes('john doe private phone'),
+      false,
+      'Raw search query PII must never appear in dealer insights payload'
+    );
+
+    // 12D. aiUsageService: recordAiUsage requires service_role & non-admin getModuleSetting hides monthly_budget_usd
+    const { recordAiUsage, getModuleSetting } = await import('../server/services/ai/aiUsageService');
+    const prevSrk = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    try {
+      const skipped = await recordAiUsage({
+        request_id: 'ai_test_no_srk',
+        user_role: 'anonymous',
+        feature_module: 'vehicle_search',
+        model: 'gpt-4o-mini',
+        input_tokens: 10,
+        output_tokens: 10,
+        total_tokens: 20,
+        latency_ms: 50,
+        success: true,
+      });
+      assert.equal(skipped.recorded, false);
+      assert.equal(skipped.error, 'SUPABASE_SERVICE_ROLE_KEY_MISSING');
+
+      const publicSetting = await getModuleSetting('vehicle_search', dealerClient, { isAdmin: false });
+      assert.equal(publicSetting.monthly_budget_usd, 0);
+      assert.equal(publicSetting.model_override, null);
+    } finally {
+      if (prevSrk !== undefined) process.env.SUPABASE_SERVICE_ROLE_KEY = prevSrk;
+    }
+
+    console.log('✓ Test 12: Phase 2A.1 RPC sale state machine, public_cars RPC fallback & AI privacy passed');
+
+    console.log('\nALL PHASE 2A & 2A.1 SERVER-AUTHORITY & APPLICATION HARDENING TESTS PASSED.');
   } finally {
     await close();
     restoreFetch();

@@ -127,7 +127,7 @@ export async function runAutomotiveAssistant(params: {
       }
     }
 
-    if (params.role === 'dealer' && params.dealerId) {
+    if (params.role === 'dealer' && params.dealerId && supabase) {
       const { data: ownCars } = await supabase
         .from('cars')
         .select('id, slug, title, year, make, model, price, status, location, views_count')

@@ -12,6 +12,10 @@ import {
 import { standardApiLimiter } from '../middleware/rateLimit.js';
 import { isVerifiedManifoldStorageImageUrl } from '../../src/utils/vehicleImageUrl.js';
 import { extractMissingColumnFromError } from '../../src/utils/publicCarColumns.js';
+import {
+  checkDealerPublishEligibility,
+  isListingLimitReachedError,
+} from '../services/subscriptionService.js';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -37,6 +41,7 @@ const DealerCarPayloadSchema = z.object({
   doors: z.coerce.number().int().min(1).max(8).optional().default(4),
   price: z.coerce.number().finite().min(0, 'Price cannot be negative.').default(0),
   previous_price: z.coerce.number().finite().min(0).nullable().optional(),
+  minimum_price: z.coerce.number().finite().min(0, 'Minimum selling price cannot be negative.').nullable().optional(),
   location: z.string().trim().max(120).default('Lagos'),
   state: z.string().trim().max(80).optional().default('Lagos'),
   description: z.string().trim().max(6000).optional().default(''),
@@ -46,6 +51,40 @@ const DealerCarPayloadSchema = z.object({
   gallery_image_1_url: z.string().trim().max(1000).nullable().optional(),
   gallery_image_2_url: z.string().trim().max(1000).nullable().optional(),
   isDraft: z.boolean().optional().default(false),
+});
+
+const DealerCarPatchPayloadSchema = z.object({
+  submissionId: z.string().trim().optional(),
+  brand_id: z.string().trim().nullable().optional(),
+  make: z.string().trim().max(80).optional(),
+  model: z.string().trim().max(120).optional(),
+  trim: z.string().trim().max(120).nullable().optional(),
+  year: z.coerce.number().int().min(1980).max(2030).optional(),
+  type_id: z.string().trim().nullable().optional(),
+  body_type: z.string().trim().max(60).optional(),
+  condition: z.string().trim().max(60).optional(),
+  mileage: z.coerce.number().finite().min(0, 'Mileage cannot be negative.').optional(),
+  fuel_type: z.string().trim().max(40).optional(),
+  transmission: z.string().trim().max(40).optional(),
+  drive_type: z.string().trim().max(40).optional(),
+  engine: z.string().trim().max(80).nullable().optional(),
+  horsepower: z.coerce.number().finite().min(0).max(3000).nullable().optional(),
+  exterior_color: z.string().trim().max(60).optional(),
+  interior_color: z.string().trim().max(60).optional(),
+  seats: z.coerce.number().int().min(1).max(20).optional(),
+  doors: z.coerce.number().int().min(1).max(8).optional(),
+  price: z.coerce.number().finite().min(0, 'Price cannot be negative.').optional(),
+  previous_price: z.coerce.number().finite().min(0).nullable().optional(),
+  minimum_price: z.coerce.number().finite().min(0, 'Minimum selling price cannot be negative.').nullable().optional(),
+  location: z.string().trim().max(120).optional(),
+  state: z.string().trim().max(80).optional(),
+  description: z.string().trim().max(6000).optional(),
+  youtube_url: z.string().trim().max(500).nullable().optional(),
+  youtube_title: z.string().trim().max(200).optional(),
+  youtube_description: z.string().trim().max(2000).optional(),
+  gallery_image_1_url: z.string().trim().max(1000).nullable().optional(),
+  gallery_image_2_url: z.string().trim().max(1000).nullable().optional(),
+  isDraft: z.boolean().optional(),
 });
 
 const AdminCarPayloadSchema = z.object({
@@ -64,6 +103,7 @@ const AdminCarPayloadSchema = z.object({
   price: z.coerce.number().finite().min(0, 'Price cannot be negative.').optional(),
   original_price: z.coerce.number().finite().min(0).nullable().optional(),
   previous_price: z.coerce.number().finite().min(0).nullable().optional(),
+  minimum_price: z.coerce.number().finite().min(0).nullable().optional(),
   mileage: z.coerce.number().finite().min(0, 'Mileage cannot be negative.').optional(),
   transmission: z.string().trim().max(40).optional(),
   fuel_type: z.string().trim().max(40).optional(),
@@ -110,6 +150,23 @@ function normalizeCondition(raw?: string): string {
   if (lower.includes('brand') || lower.includes('new')) return 'Brand New';
   if (lower.includes('nigerian') || lower.includes('local')) return 'Nigerian Used';
   return 'Foreign Used';
+}
+
+function validateMinimumPriceAgainstAskingPrice(
+  askingPrice: number,
+  minimumPrice: number | null | undefined
+): string | null {
+  if (minimumPrice === null || minimumPrice === undefined) return null;
+  if (!Number.isFinite(minimumPrice) || minimumPrice < 0) {
+    return 'Minimum selling price cannot be negative.';
+  }
+  if (minimumPrice > 0 && askingPrice <= 0) {
+    return 'Set a positive vehicle asking price before setting a private minimum selling price.';
+  }
+  if (minimumPrice > askingPrice) {
+    return 'Private minimum selling price cannot exceed the vehicle asking price.';
+  }
+  return null;
 }
 
 async function writeVehicleAuditLog(
@@ -243,6 +300,32 @@ dealerCarsRouter.post(
         res.status(400).json({ error: 'A valid positive retail price (NGN) is required.' });
         return;
       }
+
+      try {
+        const eligibility = await checkDealerPublishEligibility(
+          db,
+          req.auth.supabase ?? db,
+          dealerId,
+          null
+        );
+        if (!eligibility.allowed) {
+          res.status(403).json({
+            error: eligibility.error,
+            code: 'LISTING_LIMIT_REACHED',
+            usage: eligibility.overview.usage,
+            currentPlan: eligibility.overview.currentPlan,
+          });
+          return;
+        }
+      } catch (eligibilityErr) {
+        console.warn('[manageCars] Subscription pre-check skipped, relying on DB trigger:', eligibilityErr);
+      }
+    }
+
+    const minPriceError = validateMinimumPriceAgainstAskingPrice(input.price, input.minimum_price);
+    if (minPriceError) {
+      res.status(400).json({ error: minPriceError });
+      return;
     }
 
     const configuredUrl = getServerEnv().supabaseUrl || null;
@@ -292,6 +375,7 @@ dealerCarsRouter.post(
       price: input.price,
       previous_price: input.previous_price ?? null,
       original_price: input.previous_price ?? null,
+      minimum_price: input.minimum_price ?? null,
       currency: 'NGN',
       mileage: input.mileage,
       condition: normalizeCondition(input.condition),
@@ -337,6 +421,13 @@ dealerCarsRouter.post(
     }
 
     if (insertErr || !createdRow) {
+      if (isListingLimitReachedError(insertErr)) {
+        res.status(403).json({
+          error: insertErr?.message || 'Listing limit reached. Upgrade your subscription plan to publish more vehicles.',
+          code: 'LISTING_LIMIT_REACHED',
+        });
+        return;
+      }
       res.status(502).json({ error: insertErr?.message || 'Unable to create vehicle listing.' });
       return;
     }
@@ -413,7 +504,7 @@ dealerCarsRouter.patch(
       return;
     }
 
-    const parsed = DealerCarPayloadSchema.partial().safeParse(req.body);
+    const parsed = DealerCarPatchPayloadSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid vehicle updates.' });
       return;
@@ -421,7 +512,7 @@ dealerCarsRouter.patch(
 
     const { data: existingCar, error: existingErr } = await db
       .from('cars')
-      .select('id, dealer_id, status, price')
+      .select('id, dealer_id, status, price, minimum_price')
       .eq('id', carId)
       .maybeSingle();
 
@@ -449,9 +540,43 @@ dealerCarsRouter.patch(
         ? 'PUBLISHED'
         : 'DRAFT';
     const effectivePrice = input.price !== undefined ? input.price : Number(existingCar.price);
+    const effectiveMinPrice =
+      input.minimum_price !== undefined
+        ? input.minimum_price
+        : existingCar.minimum_price !== null && existingCar.minimum_price !== undefined
+        ? Number(existingCar.minimum_price)
+        : null;
 
     if (nextStatus === 'PUBLISHED' && (!effectivePrice || effectivePrice <= 0)) {
       res.status(400).json({ error: 'Published vehicles must have a valid positive price.' });
+      return;
+    }
+
+    if (nextStatus !== 'DRAFT') {
+      try {
+        const eligibility = await checkDealerPublishEligibility(
+          db,
+          req.auth.supabase ?? db,
+          dealerId,
+          String(existingCar.status || '')
+        );
+        if (!eligibility.allowed) {
+          res.status(403).json({
+            error: eligibility.error,
+            code: 'LISTING_LIMIT_REACHED',
+            usage: eligibility.overview.usage,
+            currentPlan: eligibility.overview.currentPlan,
+          });
+          return;
+        }
+      } catch (eligibilityErr) {
+        console.warn('[manageCars] Subscription pre-check skipped on PATCH, relying on DB trigger:', eligibilityErr);
+      }
+    }
+
+    const minPriceError = validateMinimumPriceAgainstAskingPrice(effectivePrice, effectiveMinPrice);
+    if (minPriceError) {
+      res.status(400).json({ error: minPriceError });
       return;
     }
 
@@ -500,6 +625,7 @@ dealerCarsRouter.patch(
     if (input.body_type !== undefined) updates.body_type = input.body_type;
     if (input.year !== undefined) updates.year = input.year;
     if (input.price !== undefined) updates.price = input.price;
+    if (input.minimum_price !== undefined) updates.minimum_price = input.minimum_price;
     if (input.previous_price !== undefined) {
       updates.previous_price = input.previous_price;
       updates.original_price = input.previous_price;
@@ -550,6 +676,13 @@ dealerCarsRouter.patch(
     }
 
     if (updateErr || !updatedRow) {
+      if (isListingLimitReachedError(updateErr)) {
+        res.status(403).json({
+          error: updateErr?.message || 'Listing limit reached. Upgrade your subscription plan to publish more vehicles.',
+          code: 'LISTING_LIMIT_REACHED',
+        });
+        return;
+      }
       res.status(502).json({ error: updateErr?.message || 'Failed to update vehicle.' });
       return;
     }
@@ -642,6 +775,11 @@ adminCarsRouter.post(
       res.status(400).json({ error: 'Published vehicles must have a positive retail price.' });
       return;
     }
+    const minPriceError = validateMinimumPriceAgainstAskingPrice(price, input.minimum_price);
+    if (minPriceError) {
+      res.status(400).json({ error: minPriceError });
+      return;
+    }
 
     const id = input.id && UUID_REGEX.test(input.id) ? input.id : crypto.randomUUID();
     const make = input.make?.trim() || 'Toyota';
@@ -670,6 +808,7 @@ adminCarsRouter.post(
       price,
       previous_price: input.previous_price ?? input.original_price ?? null,
       original_price: input.original_price ?? input.previous_price ?? null,
+      minimum_price: input.minimum_price ?? null,
       currency: 'NGN',
       mileage: input.mileage ?? 0,
       transmission: input.transmission || 'Automatic',
@@ -800,7 +939,7 @@ adminCarsRouter.patch(
 
     const { data: existing, error: fetchErr } = await db
       .from('cars')
-      .select('id, price, status')
+      .select('id, price, minimum_price, status')
       .eq('id', carId)
       .maybeSingle();
 
@@ -816,8 +955,19 @@ adminCarsRouter.patch(
     const input = parsed.data;
     const effectiveStatus = input.status ?? existing.status;
     const effectivePrice = input.price ?? Number(existing.price);
+    const effectiveMinPrice =
+      input.minimum_price !== undefined
+        ? input.minimum_price
+        : existing.minimum_price !== null && existing.minimum_price !== undefined
+        ? Number(existing.minimum_price)
+        : null;
     if (String(effectiveStatus).toUpperCase() === 'PUBLISHED' && (!effectivePrice || effectivePrice <= 0)) {
       res.status(400).json({ error: 'Published vehicles must have a positive retail price.' });
+      return;
+    }
+    const minPriceError = validateMinimumPriceAgainstAskingPrice(effectivePrice, effectiveMinPrice);
+    if (minPriceError) {
+      res.status(400).json({ error: minPriceError });
       return;
     }
 
@@ -835,6 +985,7 @@ adminCarsRouter.patch(
       'type_id',
       'condition',
       'price',
+      'minimum_price',
       'mileage',
       'transmission',
       'fuel_type',

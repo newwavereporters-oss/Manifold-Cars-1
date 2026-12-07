@@ -5,18 +5,31 @@ import {
   Play,
   Heart,
   Share2,
+  Phone,
   PhoneCall,
+  MessageCircle,
+  Sparkles,
   FileCheck,
   ArrowLeft,
   Video,
   Image as ImageIcon,
   CarFront,
   ExternalLink,
+  Loader2,
+  AlertCircle,
+  Lock,
 } from 'lucide-react';
 import { Car } from '../types';
 import { FORMAT_CURRENCY, FORMAT_NUMBER } from '../data/mockCars';
 import { VideoCarCard } from '../components/VideoCarCard';
 import { PriceIntelligenceCard } from '../components/ai/PriceIntelligenceCard';
+import { BargainWithAiModal } from '../components/BargainWithAiModal';
+import {
+  buyerEngagementService,
+  BuyerEngagementApiError,
+  RevealPhoneResponse,
+  WhatsAppContactResponse,
+} from '../services/buyerEngagementService';
 import { resolveCarYouTubeVideoId } from '../utils/carMedia';
 import { dealerService } from '../services/dealerService';
 import { getDealerPermalinkSlug } from '../utils/dealerSlug';
@@ -57,6 +70,8 @@ export const CarDetailPage: React.FC<CarDetailPageProps> = ({
     return 'video';
   };
 
+  const isSold = String(car.status || '').trim().toUpperCase() === 'SOLD';
+
   const [activeMediaTab, setActiveMediaTab] = useState<'video' | 'gallery1' | 'gallery2'>(
     getDefaultTab
   );
@@ -66,12 +81,77 @@ export const CarDetailPage: React.FC<CarDetailPageProps> = ({
   const [photo1Error, setPhoto1Error] = useState(false);
   const [photo2Error, setPhoto2Error] = useState(false);
 
+  // Buyer Engagement Actions State
+  const [phoneRevealLoading, setPhoneRevealLoading] = useState(false);
+  const [phoneRevealResult, setPhoneRevealResult] = useState<RevealPhoneResponse | null>(null);
+  const [phoneRevealError, setPhoneRevealError] = useState<string | null>(null);
+
+  const [whatsappLoading, setWhatsappLoading] = useState(false);
+  const [whatsappResult, setWhatsappResult] = useState<WhatsAppContactResponse | null>(null);
+  const [whatsappError, setWhatsappError] = useState<string | null>(null);
+
+  const [bargainModalOpen, setBargainModalOpen] = useState(false);
+
   useEffect(() => {
     setActiveMediaTab(getDefaultTab());
     setVideoPlaybackFailed(false);
     setPhoto1Error(false);
     setPhoto2Error(false);
+    setPhoneRevealResult(null);
+    setPhoneRevealError(null);
+    setWhatsappResult(null);
+    setWhatsappError(null);
+    setBargainModalOpen(false);
   }, [car.id]);
+
+  const handleRevealPhone = async () => {
+    if (isSold || phoneRevealLoading) return;
+    setPhoneRevealLoading(true);
+    setPhoneRevealError(null);
+    try {
+      const result = await buyerEngagementService.revealDealerPhone(car.slug || car.id);
+      setPhoneRevealResult(result);
+    } catch (err: any) {
+      setPhoneRevealError(
+        err instanceof BuyerEngagementApiError
+          ? err.message
+          : err?.message || 'Unable to reveal dealership phone number right now.'
+      );
+    } finally {
+      setPhoneRevealLoading(false);
+    }
+  };
+
+  const handleWhatsAppContact = async () => {
+    if (isSold || whatsappLoading) return;
+    setWhatsappLoading(true);
+    setWhatsappError(null);
+    try {
+      const listingUrl = typeof window !== 'undefined' ? window.location.href : undefined;
+      const result = await buyerEngagementService.requestDealerWhatsApp(
+        car.slug || car.id,
+        listingUrl
+      );
+      setWhatsappResult(result);
+      if (result.available && result.whatsappUrl && typeof document !== 'undefined') {
+        const link = document.createElement('a');
+        link.href = result.whatsappUrl;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      }
+    } catch (err: any) {
+      setWhatsappError(
+        err instanceof BuyerEngagementApiError
+          ? err.message
+          : err?.message || 'Unable to open WhatsApp chat right now.'
+      );
+    } finally {
+      setWhatsappLoading(false);
+    }
+  };
 
   const [dealerPermalinkSlug, setDealerPermalinkSlug] = useState<string>(() =>
     getDealerPermalinkSlug(
@@ -174,6 +254,11 @@ export const CarDetailPage: React.FC<CarDetailPageProps> = ({
         <div className="bg-white rounded-xl p-4 sm:p-6 border border-gray-200 shadow-sm mb-6 flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div className="min-w-0">
             <div className="flex items-center gap-2 mb-1.5 flex-wrap">
+              {isSold && (
+                <span className="inline-flex items-center gap-1 bg-[#EF233C] text-white text-xs font-extrabold uppercase tracking-wider px-2.5 py-0.5 rounded">
+                  SOLD
+                </span>
+              )}
               <span className="text-xs font-bold uppercase tracking-wider text-[#EF233C]">
                 {car.condition}
               </span>
@@ -205,9 +290,16 @@ export const CarDetailPage: React.FC<CarDetailPageProps> = ({
           </div>
 
           <div className="flex flex-col md:items-end pt-3 md:pt-0 border-t md:border-t-0 border-gray-100">
-            <span className="text-2xl sm:text-3xl lg:text-4xl font-black text-[#071A2B] tabular-nums font-display whitespace-nowrap">
-              {FORMAT_CURRENCY(car.price)}
-            </span>
+            <div className="flex items-center gap-2.5 flex-wrap md:justify-end">
+              {isSold && (
+                <span className="bg-red-50 text-[#EF233C] border border-red-200 text-xs font-extrabold uppercase tracking-wider px-2.5 py-1 rounded">
+                  Vehicle Sold
+                </span>
+              )}
+              <span className="text-2xl sm:text-3xl lg:text-4xl font-black text-[#071A2B] tabular-nums font-display whitespace-nowrap">
+                {FORMAT_CURRENCY(car.price)}
+              </span>
+            </div>
             {car.original_price && (
               <span className="text-xs text-gray-400 line-through tabular-nums mt-0.5 whitespace-nowrap">
                 Was {FORMAT_CURRENCY(car.original_price)}
@@ -503,17 +595,25 @@ export const CarDetailPage: React.FC<CarDetailPageProps> = ({
               </div>
             </div>
 
-            {/* Concierge Engagement Card (No Direct Dealer Phone Numbers!) */}
+            {/* Direct Dealer Contact & AI Bargaining Card */}
             <div className="bg-[#071A2B] text-white rounded-xl p-5 sm:p-6 shadow-xl space-y-4 h-full">
               <div className="space-y-1.5">
-                <span className="text-[10px] font-extrabold uppercase tracking-widest text-[#EF233C]">
-                  PURCHASE CONCIERGE
-                </span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-extrabold uppercase tracking-widest text-[#EF233C]">
+                    BUYER ACTIONS
+                  </span>
+                  {isSold && (
+                    <span className="inline-flex items-center gap-1 bg-[#EF233C] text-white text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded">
+                      <Lock className="w-3 h-3" />
+                      <span>SOLD</span>
+                    </span>
+                  )}
+                </div>
                 <h3 className="text-lg font-bold font-display text-white">
-                  MANIFOLD Manages Your Enquiry
+                  {isSold ? 'This Vehicle Has Been Sold' : 'Connect Directly or Negotiate'}
                 </h3>
                 <p className="text-xs text-gray-300 leading-relaxed">
-                  Listed by partner dealer{' '}
+                  Listed by{' '}
                   <button
                     type="button"
                     onClick={() => navigate(`/dealers/${dealerPermalinkSlug}`)}
@@ -522,38 +622,175 @@ export const CarDetailPage: React.FC<CarDetailPageProps> = ({
                     <span>{car.dealer.name}</span>
                     <ExternalLink className="w-3 h-3 shrink-0" />
                   </button>
-                  . We supervise physical viewings, coordinate technical diagnostics, and negotiate
-                  directly on your behalf.
+                  . Reveal the dealer phone number, message on WhatsApp, or start an AI price
+                  negotiation directly on MANIFOLD.
                 </p>
               </div>
 
+              {isSold && (
+                <div className="p-3 rounded-lg bg-red-500/15 border border-red-400/30 text-xs text-red-100 leading-relaxed">
+                  This listing is marked <strong>SOLD</strong>. Phone reveal, WhatsApp contact,
+                  offers, and enquiries are disabled.
+                </div>
+              )}
+
+              {/* THREE PRIMARY BUYER ENGAGEMENT ACTIONS */}
               <div className="pt-1 space-y-2.5">
+                {/* ACTION 1: REVEAL PHONE NUMBER */}
                 <button
                   type="button"
-                  onClick={() => onInterested(car)}
-                  className="w-full h-12 bg-[#EF233C] hover:bg-[#d91b32] text-white text-xs font-bold uppercase tracking-wider rounded-lg shadow transition flex items-center justify-center gap-2 cursor-pointer"
+                  disabled={isSold || phoneRevealLoading}
+                  onClick={handleRevealPhone}
+                  className="w-full min-h-[44px] px-4 py-2.5 bg-[#EF233C] hover:bg-[#d91b32] disabled:bg-white/10 disabled:text-gray-400 disabled:cursor-not-allowed text-white text-xs font-bold uppercase tracking-wider rounded-lg shadow transition flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
                 >
-                  <PhoneCall className="w-4 h-4" />
-                  <span>I'm Interested in This Car</span>
+                  {phoneRevealLoading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                      <span>Revealing Number...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Phone className="w-4 h-4 shrink-0" />
+                      <span>{isSold ? 'Phone Unavailable (Sold)' : 'Reveal Phone Number'}</span>
+                    </>
+                  )}
                 </button>
 
+                {phoneRevealResult && (
+                  <div
+                    className={`p-3 rounded-lg border text-xs space-y-2 ${
+                      phoneRevealResult.available
+                        ? 'bg-white/10 border-white/20 text-white'
+                        : 'bg-amber-500/15 border-amber-400/30 text-amber-100'
+                    }`}
+                  >
+                    {phoneRevealResult.available && phoneRevealResult.phoneDisplay ? (
+                      <>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-gray-300 truncate">
+                            {phoneRevealResult.dealerName}
+                          </span>
+                          <span className="font-extrabold text-sm tabular-nums text-white whitespace-nowrap">
+                            {phoneRevealResult.phoneDisplay}
+                          </span>
+                        </div>
+                        {phoneRevealResult.telHref && (
+                          <a
+                            href={phoneRevealResult.telHref}
+                            className="w-full min-h-[44px] px-3 py-2 bg-white text-[#071A2B] hover:bg-gray-100 text-xs font-extrabold uppercase tracking-wider rounded-lg transition flex items-center justify-center gap-2"
+                          >
+                            <PhoneCall className="w-4 h-4 text-[#EF233C]" />
+                            <span>Call {phoneRevealResult.phoneDisplay}</span>
+                          </a>
+                        )}
+                      </>
+                    ) : (
+                      <p className="leading-relaxed">{phoneRevealResult.reason}</p>
+                    )}
+                  </div>
+                )}
+
+                {phoneRevealError && (
+                  <div className="p-3 rounded-lg bg-red-500/15 border border-red-400/30 text-xs text-red-100 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-[#EF233C] shrink-0 mt-0.5" />
+                    <span>{phoneRevealError}</span>
+                  </div>
+                )}
+
+                {/* ACTION 2: CHAT ON WHATSAPP */}
                 <button
                   type="button"
-                  onClick={() => (onAskAi ? onAskAi() : onInterested(car))}
-                  className="w-full h-11 bg-white/10 hover:bg-white/20 text-white text-xs font-bold uppercase tracking-wider rounded-lg border border-white/20 transition flex items-center justify-center gap-2 cursor-pointer"
+                  disabled={isSold || whatsappLoading}
+                  onClick={handleWhatsAppContact}
+                  className="w-full min-h-[44px] px-4 py-2.5 bg-[#047857] hover:bg-[#065F46] disabled:bg-white/10 disabled:text-gray-400 disabled:cursor-not-allowed text-white text-xs font-bold uppercase tracking-wider rounded-lg shadow transition flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
                 >
-                  <span>Ask MANIFOLD AI About This Car</span>
+                  {whatsappLoading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                      <span>Preparing WhatsApp...</span>
+                    </>
+                  ) : (
+                    <>
+                      <MessageCircle className="w-4 h-4 shrink-0" />
+                      <span>Chat on WhatsApp</span>
+                    </>
+                  )}
+                </button>
+
+                {whatsappResult && (
+                  <div
+                    className={`p-3 rounded-lg border text-xs space-y-2 ${
+                      whatsappResult.available
+                        ? 'bg-emerald-500/15 border-emerald-400/30 text-emerald-50'
+                        : 'bg-amber-500/15 border-amber-400/30 text-amber-100'
+                    }`}
+                  >
+                    {whatsappResult.available && whatsappResult.whatsappUrl ? (
+                      <a
+                        href={whatsappResult.whatsappUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="w-full min-h-[40px] px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold uppercase tracking-wider rounded-lg transition flex items-center justify-center gap-2"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Open WhatsApp Chat ({whatsappResult.dealerName})</span>
+                      </a>
+                    ) : (
+                      <p className="leading-relaxed">{whatsappResult.reason}</p>
+                    )}
+                  </div>
+                )}
+
+                {whatsappError && (
+                  <div className="p-3 rounded-lg bg-red-500/15 border border-red-400/30 text-xs text-red-100 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-[#EF233C] shrink-0 mt-0.5" />
+                    <span>{whatsappError}</span>
+                  </div>
+                )}
+
+                {/* ACTION 3: BARGAIN WITH AI */}
+                <button
+                  type="button"
+                  disabled={isSold}
+                  onClick={() => setBargainModalOpen(true)}
+                  className="w-full min-h-[44px] px-4 py-2.5 bg-white/12 hover:bg-white/20 disabled:bg-white/5 disabled:text-gray-500 disabled:cursor-not-allowed text-white text-xs font-bold uppercase tracking-wider rounded-lg border border-white/25 transition flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+                >
+                  <Sparkles className="w-4 h-4 shrink-0 text-amber-300" />
+                  <span>Bargain with AI</span>
                 </button>
               </div>
 
-              <div className="pt-3 border-t border-white/10 text-[11px] text-gray-400 space-y-1">
+              {/* Secondary Concierge Inspection / Research Option */}
+              <div className="pt-3 border-t border-white/10 space-y-2">
+                <button
+                  type="button"
+                  disabled={isSold}
+                  onClick={() => onInterested(car)}
+                  className="w-full min-h-[40px] px-3 py-2 bg-white/5 hover:bg-white/15 disabled:opacity-40 disabled:cursor-not-allowed text-gray-200 text-xs font-semibold rounded-lg border border-white/10 transition flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <PhoneCall className="w-3.5 h-3.5 shrink-0" />
+                  <span>Request Concierge Inspection</span>
+                </button>
+
+                {onAskAi && (
+                  <button
+                    type="button"
+                    onClick={onAskAi}
+                    className="w-full text-[11px] font-semibold text-gray-300 hover:text-white transition text-center py-1 cursor-pointer"
+                  >
+                    Ask general AI vehicle advisor →
+                  </button>
+                )}
+              </div>
+
+              <div className="pt-2 border-t border-white/10 text-[11px] text-gray-300 space-y-1">
                 <div className="flex items-center gap-1.5">
-                  <CheckCircle className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>No pushy dealer calls</span>
+                  <CheckCircle className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>Direct owning-dealer contact &amp; tracked offers</span>
                 </div>
                 <div className="flex items-center gap-1.5">
-                  <CheckCircle className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>Escrow & custody options available</span>
+                  <CheckCircle className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>Escrow &amp; custody inspection options available</span>
                 </div>
               </div>
             </div>
@@ -665,24 +902,60 @@ export const CarDetailPage: React.FC<CarDetailPageProps> = ({
       </div>
 
       {/* Sticky Mobile Bottom CTA Bar (compact <= 64px) */}
-      <div className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur-md border-t border-gray-200 px-4 py-2.5 flex items-center justify-between gap-3 shadow-[0_-4px_20px_rgba(0,0,0,0.08)]">
+      <div className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur-md border-t border-gray-200 px-3 py-2 flex items-center justify-between gap-2 shadow-[0_-4px_20px_rgba(0,0,0,0.08)]">
         <div className="min-w-0">
-          <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400 block">
-            {car.condition}
-          </span>
-          <span className="text-base font-black text-[#071A2B] tabular-nums font-display truncate block">
+          <div className="flex items-center gap-1.5">
+            {isSold ? (
+              <span className="bg-[#EF233C] text-white text-[10px] font-extrabold uppercase px-1.5 py-0.5 rounded">
+                SOLD
+              </span>
+            ) : (
+              <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400 truncate">
+                {car.condition}
+              </span>
+            )}
+          </div>
+          <span className="text-sm font-black text-[#071A2B] tabular-nums font-display truncate block">
             {FORMAT_CURRENCY(car.price)}
           </span>
         </div>
-        <button
-          type="button"
-          onClick={() => onInterested(car)}
-          className="h-10 px-4 bg-[#EF233C] hover:bg-[#d91b32] text-white text-xs font-bold uppercase tracking-wider rounded-lg shadow inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <PhoneCall className="w-3.5 h-3.5" />
-          <span>I'm Interested</span>
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            disabled={isSold || phoneRevealLoading}
+            onClick={handleRevealPhone}
+            className="min-h-[40px] px-2.5 bg-[#EF233C] hover:bg-[#d91b32] disabled:bg-gray-200 disabled:text-gray-400 text-white text-[11px] font-bold uppercase rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Phone className="w-3.5 h-3.5" />
+            <span>{isSold ? 'Sold' : 'Phone'}</span>
+          </button>
+          <button
+            type="button"
+            disabled={isSold || whatsappLoading}
+            onClick={handleWhatsAppContact}
+            className="min-h-[40px] px-2.5 bg-[#047857] hover:bg-[#065F46] disabled:bg-gray-200 disabled:text-gray-400 text-white text-[11px] font-bold uppercase rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <MessageCircle className="w-3.5 h-3.5" />
+            <span>WhatsApp</span>
+          </button>
+          <button
+            type="button"
+            disabled={isSold}
+            onClick={() => setBargainModalOpen(true)}
+            className="min-h-[40px] px-2.5 bg-[#071A2B] hover:bg-[#0B2239] disabled:bg-gray-200 disabled:text-gray-400 text-white text-[11px] font-bold uppercase rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+            <span>Bargain</span>
+          </button>
+        </div>
       </div>
+
+      {/* Bargain With AI Modal */}
+      <BargainWithAiModal
+        isOpen={bargainModalOpen}
+        car={car}
+        onClose={() => setBargainModalOpen(false)}
+      />
 
       {/* Lightbox Modal for Gallery Images */}
       {enlargedImage && (

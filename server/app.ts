@@ -11,6 +11,17 @@ import { vehicleImagesRouter } from './routes/vehicleImages.js';
 import { salesRouter } from './routes/sales.js';
 import { dealerEnquiriesRouter, inquiriesRouter } from './routes/inquiries.js';
 import { adminCarsRouter, dealerCarsRouter } from './routes/manageCars.js';
+import {
+  adminNegotiationsRouter,
+  carBuyerEngagementRouter,
+  dealerNegotiationsRouter,
+  negotiationsRouter,
+} from './routes/buyerEngagement.js';
+import {
+  adminSubscriptionsRouter,
+  dealerSubscriptionRouter,
+  subscriptionPlansRouter,
+} from './routes/subscriptions.js';
 
 export function createApp() {
   // Ensure server environment variables are loaded
@@ -36,10 +47,17 @@ export function createApp() {
   app.use('/api/dealers', dealersRouter);
   app.use('/api/dealer/vehicles/images', vehicleImagesRouter);
   app.use('/api/dealer/enquiries', dealerEnquiriesRouter);
+  app.use('/api/dealer/negotiations', dealerNegotiationsRouter);
+  app.use('/api/dealer/subscription', dealerSubscriptionRouter);
   app.use('/api/dealer/cars', dealerCarsRouter);
+  app.use('/api/subscription-plans', subscriptionPlansRouter);
   app.use('/api/admin/cars', adminCarsRouter);
+  app.use('/api/admin/negotiations', adminNegotiationsRouter);
+  app.use('/api/admin/subscriptions', adminSubscriptionsRouter);
+  app.use('/api/negotiations', negotiationsRouter);
   app.use('/api/sales', salesRouter);
   app.use('/api/inquiries', inquiriesRouter);
+  app.use('/api/cars', carBuyerEngagementRouter);
   app.use('/api/cars', carsRouter);
   app.use('/api/ai', aiRouter);
 

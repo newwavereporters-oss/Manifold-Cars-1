@@ -38,6 +38,7 @@ export interface CarListingDraftPayload {
   doors: number;
   price: string;
   previousPrice: string;
+  minimumPrice?: string;
   location: string;
   state: string;
   description: string;
@@ -163,6 +164,7 @@ export function sanitizeCarListingDraftPayload(
     doors: Number.isFinite(parsedDoors) && parsedDoors >= 1 && parsedDoors <= 10 ? parsedDoors : 4,
     price: sanitizePlainString(src.price, 64),
     previousPrice: sanitizePlainString(src.previousPrice, 64),
+    minimumPrice: sanitizePlainString(src.minimumPrice, 64),
     location: sanitizePlainString(src.location, 256),
     state: sanitizePlainString(src.state, 128) || 'Lagos',
     description: sanitizePlainString(src.description, 15000),

@@ -231,6 +231,147 @@ class CarService {
     );
   }
 
+  private isMissingPublicCarsViewOrPermissionError(err: any): boolean {
+    if (!err) return false;
+    const code = String(err.code || '').toUpperCase();
+    const msg = String(err.message || '').toLowerCase();
+    return (
+      code === '42P01' ||
+      code === 'PGRST205' ||
+      code === '42501' ||
+      msg.includes('public_cars') ||
+      msg.includes('permission denied') ||
+      msg.includes('does not exist') ||
+      msg.includes('could not find')
+    );
+  }
+
+  private isMissingRpcError(err: any): boolean {
+    if (!err) return false;
+    const code = String(err.code || '').toUpperCase();
+    const msg = String(err.message || '').toLowerCase();
+    return (
+      code === 'PGRST202' ||
+      code === '42883' ||
+      msg.includes('could not find the function') ||
+      msg.includes('does not exist')
+    );
+  }
+
+  private async hasAuthenticatedSession(): Promise<boolean> {
+    try {
+      const { data } = await supabase.auth.getSession();
+      return Boolean(data?.session?.access_token);
+    } catch {
+      return false;
+    }
+  }
+
+  private async fetchPublicCarRowsFromViewOrRpc(): Promise<any[]> {
+    let carCols: string[] = [...PUBLIC_CAR_COLUMN_LIST];
+    let viewRes: any = { data: null, error: null };
+
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      viewRes = await supabase
+        .from('public_cars')
+        .select(carCols.join(', '))
+        .order('created_at', { ascending: false });
+
+      if (!viewRes.error) break;
+      if (viewRes.error?.code === '42703') {
+        const missingCol = extractMissingColumnFromError(viewRes.error);
+        if (missingCol && carCols.includes(missingCol)) {
+          carCols = carCols.filter((c) => c !== missingCol);
+          continue;
+        }
+        viewRes = await supabase.from('public_cars').select(carCols.join(', '));
+      }
+      break;
+    }
+
+    if (!viewRes.error && Array.isArray(viewRes.data)) {
+      return this.enrichCarsFromSeparateTables(viewRes.data);
+    }
+
+    if (viewRes.error && this.isMissingPublicCarsViewOrPermissionError(viewRes.error)) {
+      if (typeof (supabase as any).rpc === 'function') {
+        const rpcRes = await (supabase as any).rpc('get_public_cars');
+        if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+          return this.enrichCarsFromSeparateTables(rpcRes.data);
+        }
+        if (rpcRes.error && !this.isMissingRpcError(rpcRes.error) && String(viewRes.error.code || '') === '42501') {
+          throw new Error(formatCarQueryError('Unable to load public vehicle inventory', rpcRes.error));
+        }
+      }
+
+      if (typeof window !== 'undefined') {
+        return this.fetchPublicCarsViaApi();
+      }
+
+      // Pre-migration fallback ONLY when view does not exist yet (never bypass 42501 permission denied on cars)
+      if (String(viewRes.error.code || '') !== '42501') {
+        const preMig = await supabase
+          .from('cars')
+          .select(carCols.join(', '))
+          .in('status', ['PUBLISHED', 'published'])
+          .order('created_at', { ascending: false });
+        if (!preMig.error && Array.isArray(preMig.data)) {
+          return this.enrichCarsFromSeparateTables(preMig.data);
+        }
+      }
+    }
+
+    throw new Error(formatCarQueryError('Unable to load vehicle inventory', viewRes.error));
+  }
+
+  private async fetchSinglePublicCarFromViewOrRpc(
+    field: 'id' | 'slug',
+    value: string
+  ): Promise<any | null> {
+    let carCols: string[] = [...PUBLIC_CAR_COLUMN_LIST];
+    let viewRes: any = { data: null, error: null };
+
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      viewRes = await supabase
+        .from('public_cars')
+        .select(carCols.join(', '))
+        .eq(field, value)
+        .maybeSingle();
+
+      if (!viewRes.error) break;
+      const missingCol = extractMissingColumnFromError(viewRes.error);
+      if (missingCol && carCols.includes(missingCol)) {
+        carCols = carCols.filter((c) => c !== missingCol);
+        continue;
+      }
+      break;
+    }
+
+    if (!viewRes.error) {
+      if (!viewRes.data) return null;
+      const [enriched] = await this.enrichCarsFromSeparateTables([sanitizePublicCarRow(viewRes.data)]);
+      return enriched || null;
+    }
+
+    if (this.isMissingPublicCarsViewOrPermissionError(viewRes.error)) {
+      if (typeof (supabase as any).rpc === 'function') {
+        const rpcRes = await (supabase as any).rpc('get_public_cars');
+        if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+          const match = rpcRes.data.find((r: any) => String(r?.[field] || '') === value);
+          if (!match) return null;
+          const [enriched] = await this.enrichCarsFromSeparateTables([sanitizePublicCarRow(match)]);
+          return enriched || null;
+        }
+      }
+
+      if (typeof window !== 'undefined') {
+        return this.fetchPublicCarViaApi(value);
+      }
+    }
+
+    throw new Error(formatCarQueryError('Failed to load vehicle', viewRes.error));
+  }
+
   private async enrichCarsFromSeparateTables(rawCarRows: any[]): Promise<any[]> {
     if (!Array.isArray(rawCarRows) || rawCarRows.length === 0) return [];
 
@@ -420,69 +561,90 @@ class CarService {
           // load shared public inventory from /api/cars instead of failing.
           resolvedRows = await this.fetchPublicCarsViaApi();
         } else {
-          // 1. Primary car + media/images query using explicit non-commercial column projection
-          let carCols: string[] = [...PUBLIC_CAR_COLUMN_LIST];
-          let primary: any = { data: null, error: null };
-
-          for (let attempt = 0; attempt < 8; attempt += 1) {
-            primary = await supabase
-              .from('cars')
-              .select(`
-                ${carCols.join(', ')},
-                car_media (${PUBLIC_CAR_MEDIA_COLUMNS}),
-                car_images (${PUBLIC_CAR_IMAGE_COLUMNS})
-              `)
-              .order('created_at', { ascending: false });
-
-            if (!primary.error) break;
-            if (primary.error?.code === '42703') {
-              const missingCol = extractMissingColumnFromError(primary.error);
-              if (missingCol && carCols.includes(missingCol)) {
-                carCols = carCols.filter((c) => c !== missingCol);
-                continue;
-              }
-              primary = await supabase.from('cars').select(`
-                ${carCols.join(', ')},
-                car_media (${PUBLIC_CAR_MEDIA_COLUMNS}),
-                car_images (${PUBLIC_CAR_IMAGE_COLUMNS})
-              `);
-            }
-            break;
-          }
-
-          if (!primary.error && Array.isArray(primary.data)) {
-            resolvedRows = await this.enrichCarsFromSeparateTables(primary.data);
+          const isAuthenticated = await this.hasAuthenticatedSession();
+          if (!isAuthenticated) {
+            // Public/anonymous callers strictly read non-commercial public_cars projection / get_public_cars() RPC
+            resolvedRows = await this.fetchPublicCarRowsFromViewOrRpc();
           } else {
-            // 2. Fallback when relational FKs or join permissions fail (e.g. PGRST200)
-            console.warn(
-              '[carService] Relational cars query failed; falling back to decoupled table fetch:',
-              primary.error?.message
-            );
-            let fallbackQuery: any = { data: null, error: null };
+            // Authenticated callers (Admins, Approved Dealers, Buyers):
+            // 1. Read permitted rows from public.cars (own drafts/listings for dealers; all cars for admins; 0 rows for buyers)
+            let carCols: string[] = [...PUBLIC_CAR_COLUMN_LIST];
+            let primary: any = { data: null, error: null };
+            let ownCarsRows: any[] = [];
+            let ownCarsFailed = false;
+
             for (let attempt = 0; attempt < 8; attempt += 1) {
-              fallbackQuery = await supabase
+              primary = await supabase
                 .from('cars')
-                .select(carCols.join(', '))
+                .select(`
+                  ${carCols.join(', ')},
+                  car_media (${PUBLIC_CAR_MEDIA_COLUMNS}),
+                  car_images (${PUBLIC_CAR_IMAGE_COLUMNS})
+                `)
                 .order('created_at', { ascending: false });
 
-              if (fallbackQuery.error?.code === '42703') {
-                const missingCol = extractMissingColumnFromError(fallbackQuery.error);
+              if (!primary.error) break;
+              if (primary.error?.code === '42703') {
+                const missingCol = extractMissingColumnFromError(primary.error);
                 if (missingCol && carCols.includes(missingCol)) {
                   carCols = carCols.filter((c) => c !== missingCol);
                   continue;
                 }
-                fallbackQuery = await supabase.from('cars').select(carCols.join(', '));
+                primary = await supabase.from('cars').select(`
+                  ${carCols.join(', ')},
+                  car_media (${PUBLIC_CAR_MEDIA_COLUMNS}),
+                  car_images (${PUBLIC_CAR_IMAGE_COLUMNS})
+                `);
               }
               break;
             }
 
-            if (fallbackQuery.error) {
-              throw new Error(
-                formatCarQueryError('Unable to load vehicle inventory', fallbackQuery.error)
-              );
+            if (!primary.error && Array.isArray(primary.data)) {
+              ownCarsRows = await this.enrichCarsFromSeparateTables(primary.data);
+            } else {
+              let fallbackQuery: any = { data: null, error: null };
+              for (let attempt = 0; attempt < 8; attempt += 1) {
+                fallbackQuery = await supabase
+                  .from('cars')
+                  .select(carCols.join(', '))
+                  .order('created_at', { ascending: false });
+
+                if (fallbackQuery.error?.code === '42703') {
+                  const missingCol = extractMissingColumnFromError(fallbackQuery.error);
+                  if (missingCol && carCols.includes(missingCol)) {
+                    carCols = carCols.filter((c) => c !== missingCol);
+                    continue;
+                  }
+                  fallbackQuery = await supabase.from('cars').select(carCols.join(', '));
+                }
+                break;
+              }
+
+              if (!fallbackQuery.error && Array.isArray(fallbackQuery.data)) {
+                ownCarsRows = await this.enrichCarsFromSeparateTables(fallbackQuery.data);
+              } else {
+                ownCarsFailed = true;
+              }
             }
 
-            resolvedRows = await this.enrichCarsFromSeparateTables(fallbackQuery.data || []);
+            // 2. Also fetch public published cars so buyers/players and dealers browsing marketplace see all published inventory
+            let publicRows: any[] = [];
+            try {
+              publicRows = await this.fetchPublicCarRowsFromViewOrRpc();
+            } catch (publicErr) {
+              if (ownCarsFailed) {
+                throw publicErr;
+              }
+            }
+
+            const mergedById = new Map<string, any>();
+            for (const row of publicRows) {
+              if (row?.id) mergedById.set(String(row.id), row);
+            }
+            for (const row of ownCarsRows) {
+              if (row?.id) mergedById.set(String(row.id), row);
+            }
+            resolvedRows = Array.from(mergedById.values());
           }
         }
 
@@ -517,6 +679,17 @@ class CarService {
       return apiRow ? mapSupabaseToCar(apiRow) : null;
     }
 
+    const isAuthenticated = await this.hasAuthenticatedSession();
+    if (!isAuthenticated) {
+      const publicRow = await this.fetchSinglePublicCarFromViewOrRpc('id', id);
+      if (publicRow) return mapSupabaseToCar(publicRow);
+      if (typeof window !== 'undefined') {
+        const apiRow = await this.fetchPublicCarViaApi(id);
+        return apiRow ? mapSupabaseToCar(sanitizePublicCarRow(apiRow)) : null;
+      }
+      return null;
+    }
+
     let carCols: string[] = [...PUBLIC_CAR_COLUMN_LIST];
     let primary: any = { data: null, error: null };
     for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -539,29 +712,42 @@ class CarService {
       break;
     }
 
-    if (!primary.error) {
-      if (!primary.data) return null;
+    if (!primary.error && primary.data) {
       const [enriched] = await this.enrichCarsFromSeparateTables([sanitizePublicCarRow(primary.data)]);
       return enriched ? mapSupabaseToCar(enriched) : null;
     }
 
-    const fallback = await supabase
-      .from('cars')
-      .select(carCols.join(', '))
-      .eq('id', id)
-      .maybeSingle();
-    if (fallback.error) {
-      throw new Error(formatCarQueryError('Failed to load vehicle', fallback.error));
+    if (primary.error) {
+      const fallback = await supabase
+        .from('cars')
+        .select(carCols.join(', '))
+        .eq('id', id)
+        .maybeSingle();
+      if (!fallback.error && fallback.data) {
+        const [enriched] = await this.enrichCarsFromSeparateTables([sanitizePublicCarRow(fallback.data)]);
+        return enriched ? mapSupabaseToCar(enriched) : null;
+      }
     }
-    if (!fallback.data) return null;
-    const [enriched] = await this.enrichCarsFromSeparateTables([sanitizePublicCarRow(fallback.data)]);
-    return enriched ? mapSupabaseToCar(enriched) : null;
+
+    const publicRow = await this.fetchSinglePublicCarFromViewOrRpc('id', id);
+    return publicRow ? mapSupabaseToCar(publicRow) : null;
   }
 
   public async getCarBySlug(slug: string): Promise<Car | null> {
     if (!isSupabaseConfigured) {
       const apiRow = await this.fetchPublicCarViaApi(slug);
       return apiRow ? mapSupabaseToCar(sanitizePublicCarRow(apiRow)) : null;
+    }
+
+    const isAuthenticated = await this.hasAuthenticatedSession();
+    if (!isAuthenticated) {
+      const publicRow = await this.fetchSinglePublicCarFromViewOrRpc('slug', slug);
+      if (publicRow) return mapSupabaseToCar(publicRow);
+      if (typeof window !== 'undefined') {
+        const apiRow = await this.fetchPublicCarViaApi(slug);
+        return apiRow ? mapSupabaseToCar(sanitizePublicCarRow(apiRow)) : null;
+      }
+      return null;
     }
 
     let carCols: string[] = [...PUBLIC_CAR_COLUMN_LIST];
@@ -586,23 +772,25 @@ class CarService {
       break;
     }
 
-    if (!primary.error) {
-      if (!primary.data) return null;
+    if (!primary.error && primary.data) {
       const [enriched] = await this.enrichCarsFromSeparateTables([sanitizePublicCarRow(primary.data)]);
       return enriched ? mapSupabaseToCar(enriched) : null;
     }
 
-    const fallback = await supabase
-      .from('cars')
-      .select(carCols.join(', '))
-      .eq('slug', slug)
-      .maybeSingle();
-    if (fallback.error) {
-      throw new Error(formatCarQueryError('Failed to load vehicle', fallback.error));
+    if (primary.error) {
+      const fallback = await supabase
+        .from('cars')
+        .select(carCols.join(', '))
+        .eq('slug', slug)
+        .maybeSingle();
+      if (!fallback.error && fallback.data) {
+        const [enriched] = await this.enrichCarsFromSeparateTables([sanitizePublicCarRow(fallback.data)]);
+        return enriched ? mapSupabaseToCar(enriched) : null;
+      }
     }
-    if (!fallback.data) return null;
-    const [enriched] = await this.enrichCarsFromSeparateTables([sanitizePublicCarRow(fallback.data)]);
-    return enriched ? mapSupabaseToCar(enriched) : null;
+
+    const publicRow = await this.fetchSinglePublicCarFromViewOrRpc('slug', slug);
+    return publicRow ? mapSupabaseToCar(publicRow) : null;
   }
 
   /**

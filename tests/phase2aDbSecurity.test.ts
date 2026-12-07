@@ -445,11 +445,11 @@ async function testRuntimePublicDealersAndCarsCallers() {
       (supabase as any).from = (table: string) => ({
         select: (cols: string) => {
           carQueries.push({ table, cols });
-          if (table === 'cars') {
+          if (table === 'public_cars') {
             assert.equal(
-              cols.includes('dealers ('),
+              cols.includes('minimum_price') || cols.includes('dealers ('),
               false,
-              'carService must not join locked-down public.dealers in PostgREST select'
+              'carService must query non-commercial public_cars without private columns or locked dealers join'
             );
             return {
               order: async () => ({
@@ -464,13 +464,14 @@ async function testRuntimePublicDealersAndCarsCallers() {
                     price: 85000000,
                     status: 'PUBLISHED',
                     dealer_id: 'dlr-1',
-                    car_media: [],
-                    car_images: [],
                   },
                 ],
                 error: null,
               }),
             };
+          }
+          if (table === 'car_media' || table === 'car_images') {
+            return { in: async () => ({ data: [], error: null }) };
           }
           if (table === 'public_dealers') {
             return {
@@ -491,7 +492,7 @@ async function testRuntimePublicDealersAndCarsCallers() {
               }),
             };
           }
-          throw new Error(`Unexpected table queried during carService.getCars(): ${table}`);
+          throw new Error(`Unexpected table queried during unauthenticated carService.getCars(): ${table}`);
         },
       });
 
@@ -503,14 +504,83 @@ async function testRuntimePublicDealersAndCarsCallers() {
       assert.equal((cars[0].dealer as any).email, undefined);
       assert.deepEqual(
         carQueries.map((q) => q.table),
-        ['cars', 'public_dealers']
+        ['public_cars', 'car_media', 'car_images', 'public_dealers']
       );
+
+      // Verify security_invoker 42501 permission denied on public_cars falls back to get_public_cars() RPC (never public.cars)
+      const originalRpc = (supabase as any).rpc?.bind(supabase);
+      const rpcFallbackQueries: string[] = [];
+      (supabase as any).from = (table: string) => {
+        rpcFallbackQueries.push(table);
+        if (table === 'public_cars') {
+          return {
+            select: () => ({
+              order: async () => ({
+                data: null,
+                error: { code: '42501', message: 'permission denied for table cars' },
+              }),
+            }),
+          };
+        }
+        if (table === 'car_media' || table === 'car_images') {
+          return { select: () => ({ in: async () => ({ data: [], error: null }) }) };
+        }
+        if (table === 'public_dealers') {
+          return {
+            select: () => ({
+              in: async () => ({
+                data: [
+                  {
+                    id: 'dlr-1',
+                    name: 'Prestige Motors',
+                    business_name: 'Prestige Motors',
+                    city: 'Lekki',
+                    state: 'Lagos',
+                    is_verified: true,
+                    dealer_status: 'approved',
+                    joined_year: 2024,
+                  },
+                ],
+                error: null,
+              }),
+            }),
+          };
+        }
+        throw new Error(`Unauthenticated carService.getCars() must never fall back to ${table} on 42501`);
+      };
+      (supabase as any).rpc = async (fn: string) => {
+        assert.equal(fn, 'get_public_cars');
+        return {
+          data: [
+            {
+              id: 'car-rpc-1',
+              slug: '2025-toyota-prado',
+              title: '2025 Toyota Prado',
+              year: 2025,
+              make: 'Toyota',
+              model: 'Prado',
+              price: 92000000,
+              status: 'PUBLISHED',
+              dealer_id: 'dlr-1',
+            },
+          ],
+          error: null,
+        };
+      };
+      try {
+        const rpcCars = await carService.getCars();
+        assert.equal(rpcCars.length, 1);
+        assert.equal(rpcCars[0].id, 'car-rpc-1');
+        assert.equal(rpcFallbackQueries.includes('cars'), false);
+      } finally {
+        (supabase as any).rpc = originalRpc;
+      }
 
       const mockLockedDealersClient = {
         from(table: string) {
           return {
             select(cols: string) {
-              if (table === 'cars' && cols.includes('dealers (')) {
+              if ((table === 'cars' || table === 'public_cars') && cols.includes('dealers (')) {
                 return {
                   order: async () => ({
                     data: null,
@@ -518,7 +588,7 @@ async function testRuntimePublicDealersAndCarsCallers() {
                   }),
                 };
               }
-              if (table === 'cars') {
+              if (table === 'public_cars') {
                 return {
                   order: async () => ({
                     data: [
@@ -556,7 +626,7 @@ async function testRuntimePublicDealersAndCarsCallers() {
                   }),
                 };
               }
-              throw new Error(`Unexpected direct query to ${table} when public_dealers is available`);
+              throw new Error(`Unexpected direct query to ${table} when public_cars & public_dealers are available`);
             },
           };
         },
@@ -571,7 +641,7 @@ async function testRuntimePublicDealersAndCarsCallers() {
         assert.equal(srvResult.cars[0].dealers?.email, undefined);
       }
 
-      console.log('✓ Runtime public_dealers & PII-safe car/dealer service checks passed');
+      console.log('✓ Runtime public_cars, get_public_cars & public_dealers checks passed');
     } finally {
       (supabase as any).from = originalFrom;
     }
@@ -776,12 +846,276 @@ async function testSchemaDriftMigrationResilienceAndCommissionCompatibility() {
   console.log('✓ Schema-drift migration resilience & commission_rules.active compatibility checks passed');
 }
 
+function testPhase2a1MigrationSecurityDefectRemediations() {
+  const phase2a1Sql = readProjectFile('src/db/phase2a-server-authority-hardening.sql');
+  const preflightSql = readProjectFile('src/db/tests/phase2a_schema_preflight_inspect.sql');
+  const rlsVerifSql = readProjectFile('src/db/tests/phase2a1_rls_verification.sql');
+
+  // 1. admin_finalize_vehicle_sale overload drop (no CASCADE), 6-column UUID checks, status handling, audit actor
+  assert.ok(
+    phase2a1Sql.includes(
+      'DROP FUNCTION IF EXISTS public.admin_finalize_vehicle_sale(TEXT, TEXT, TEXT, TEXT, TEXT, BIGINT, TEXT);'
+    ),
+    'Must drop previous 7-arg admin_finalize_vehicle_sale overload explicitly'
+  );
+  assert.equal(
+    /DROP\s+FUNCTION[\s\S]*admin_finalize_vehicle_sale[\s\S]*CASCADE/i.test(phase2a1Sql),
+    false,
+    'Must NEVER use DROP ... CASCADE on admin_finalize_vehicle_sale'
+  );
+  assert.ok(
+    phase2a1Sql.includes('p_actor_user_id UUID DEFAULT NULL') &&
+      phase2a1Sql.includes('v_sale_car_id_type') &&
+      phase2a1Sql.includes('v_sale_dealer_id_type') &&
+      phase2a1Sql.includes('v_comm_id_type') &&
+      phase2a1Sql.includes('v_comm_sale_id_type') &&
+      phase2a1Sql.includes('v_comm_dealer_id_type') &&
+      phase2a1Sql.includes("'22P02'") &&
+      phase2a1Sql.includes("'23505'") &&
+      phase2a1Sql.includes("'pending', 'completed', 'cancelled'") &&
+      phase2a1Sql.includes("IF v_sale_status = 'completed' THEN\n    UPDATE public.cars\n    SET status = 'SOLD'") &&
+      phase2a1Sql.includes("'actor_user_id', v_actor_uid"),
+    'admin_finalize_vehicle_sale must verify all 6 FK types, enforce completed/pending/cancelled state machine, and audit actor UUID'
+  );
+
+  // 2. consume_rate_limit bounded inputs + bounded cleanup
+  assert.ok(
+    phase2a1Sql.includes('v_window_ms BIGINT := GREATEST(1000::BIGINT, LEAST(86400000::BIGINT, COALESCE(p_window_ms, 60000)))') &&
+      phase2a1Sql.includes('v_max_requests INTEGER := GREATEST(1, LEAST(100000, COALESCE(p_max_requests, 60)))') &&
+      phase2a1Sql.includes('LIMIT 100'),
+    'consume_rate_limit must clamp window/max_requests and perform bounded opportunistic cleanup'
+  );
+
+  // 3. buyer_inquiries NULL-first legacy backfill, FORCE RLS & column-level trigger/privileges
+  const addColsIdx = phase2a1Sql.indexOf('ADD COLUMN IF NOT EXISTS routing_mode TEXT,');
+  const legacyBackfillIdx = phase2a1Sql.indexOf('WHERE bi.dealer_visibility IS NULL');
+  const setDefaultsIdx = phase2a1Sql.indexOf("ALTER COLUMN routing_mode SET DEFAULT 'manifold_concierge'");
+  assert.ok(
+    addColsIdx !== -1 && legacyBackfillIdx > addColsIdx && setDefaultsIdx > legacyBackfillIdx,
+    'buyer_inquiries must add columns without defaults, backfill NULL legacy rows, then apply defaults'
+  );
+  assert.ok(
+    phase2a1Sql.includes('ALTER TABLE public.buyer_inquiries FORCE ROW LEVEL SECURITY') &&
+      phase2a1Sql.includes('GRANT UPDATE (status, updated_at) ON public.buyer_inquiries TO authenticated') &&
+      phase2a1Sql.includes('trg_enforce_buyer_inquiries_column_governance'),
+    'buyer_inquiries must enable FORCE RLS, restrict authenticated UPDATE to (status, updated_at), and enforce governance trigger'
+  );
+
+  // 4. AI tables FORCE RLS + non-PII RPCs
+  for (const tbl of ['ai_usage_logs', 'ai_search_analytics', 'ai_feature_settings']) {
+    assert.ok(
+      phase2a1Sql.includes(`ALTER TABLE public.${tbl} FORCE ROW LEVEL SECURITY`),
+      `public.${tbl} must have FORCE ROW LEVEL SECURITY`
+    );
+  }
+  assert.equal(
+    phase2a1Sql.includes('Approved dealers read anonymized search analytics'),
+    false,
+    'Dealers must NOT have direct SELECT policy on raw ai_search_analytics'
+  );
+  assert.ok(
+    phase2a1Sql.includes('CREATE OR REPLACE FUNCTION public.get_dealer_search_analytics_summary()') &&
+      phase2a1Sql.includes('CREATE OR REPLACE FUNCTION public.get_public_ai_feature_flags()'),
+    'Migration must define grouped dealer analytics RPC and sanitized public AI flags RPC'
+  );
+
+  // 5. public_cars security_invoker without to_jsonb(c), is_car_published(), get_public_cars(), REVOKE public.cars
+  assert.ok(
+    phase2a1Sql.includes('CREATE OR REPLACE FUNCTION public.is_car_published(p_car_id TEXT)') &&
+      phase2a1Sql.includes('public.is_car_published(car_id::TEXT)') &&
+      phase2a1Sql.includes('WITH (security_invoker = true)') &&
+      phase2a1Sql.includes('CREATE OR REPLACE FUNCTION public.get_public_cars()') &&
+      phase2a1Sql.includes('REVOKE ALL ON public.cars FROM PUBLIC, anon;') &&
+      phase2a1Sql.includes('DROP POLICY IF EXISTS "Public read published cars" ON public.cars;'),
+    'Migration must deploy is_car_published(), security_invoker public_cars, get_public_cars(), and revoke anon public.cars SELECT'
+  );
+  const executablePhase2a1Sql = phase2a1Sql.replace(/--.*$/gm, '');
+  assert.equal(
+    executablePhase2a1Sql.includes('to_jsonb(c)'),
+    false,
+    'public_cars dynamic SQL builder must NEVER reference to_jsonb(c)'
+  );
+
+  // 6. Read-only preflight inspection & transactional Phase 2A.1 verification scripts
+  assert.equal(
+    /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE)\b/i.test(preflightSql),
+    false,
+    'phase2a_schema_preflight_inspect.sql must remain strictly read-only'
+  );
+  assert.ok(
+    preflightSql.includes("c.table_name IN ('sales', 'commissions')") &&
+      preflightSql.includes("c.relname = 'public_cars'"),
+    'Preflight script must inspect sales/commissions FK types and public_cars options'
+  );
+  assert.ok(
+    rlsVerifSql.includes('BEGIN;') &&
+      rlsVerifSql.includes('ROLLBACK;') &&
+      rlsVerifSql.includes('security_invoker=true') &&
+      rlsVerifSql.includes('get_public_cars()') &&
+      rlsVerifSql.includes('get_dealer_search_analytics_summary()') &&
+      rlsVerifSql.includes('23505'),
+    'phase2a1_rls_verification.sql must cover transactional security_invoker, RPCs, column lock, and sale state machine'
+  );
+
+  console.log('✓ Phase 2A.1 SQL defect remediation & read-only/transactional verification suite checks passed');
+}
+
+function testBuyerEngagementMigrationSecurityAndCompatibility() {
+  const migrationSql = readProjectFile('src/db/buyer-engagement-negotiation-migration.sql');
+  const preflightSql = readProjectFile('src/db/buyer-engagement-preflight.sql');
+  const verificationSql = readProjectFile('src/db/tests/buyer_engagement_verification.sql');
+
+  // 1. No hardcoded UUID FK assumption on cars.id or buyer_inquiries.id; inspect live types dynamically
+  const executableMigSql = migrationSql.replace(/--.*$/gm, '');
+  assert.equal(
+    /car_id\s+UUID\s+NOT\s+NULL\s+REFERENCES\s+public\.cars/i.test(executableMigSql),
+    false,
+    'buyer-engagement-negotiation-migration.sql must NOT hardcode car_id UUID FK'
+  );
+  assert.ok(
+    migrationSql.includes("pg_catalog.format_type(a.atttypid, a.atttypmod)") &&
+      migrationSql.includes("a.attname = 'dealer_id'") &&
+      migrationSql.includes("cl.relname = 'buyer_inquiries'"),
+    'Migration must dynamically inspect cars.id, cars.dealer_id, dealers.id, and buyer_inquiries.id types'
+  );
+
+  // 2. No bare admin_users status-only policy (must use public.is_active_admin())
+  assert.equal(
+    /au\.user_id\s*=\s*auth\.uid\(\)\s+AND\s+au\.status\s*=\s*'active'/i.test(executableMigSql),
+    false,
+    'Migration must NEVER check bare admin_users.status without role allowlist (must use public.is_active_admin())'
+  );
+  assert.ok(
+    migrationSql.includes('USING (public.is_active_admin())'),
+    'Admin policies must use public.is_active_admin()'
+  );
+
+  // 3. FORCE RLS, zero authenticated mutation grants, session_secret_hash column lockdown
+  for (const tbl of [
+    'phone_reveal_events',
+    'vehicle_negotiations',
+    'vehicle_negotiation_messages',
+    'vehicle_negotiation_offers',
+  ]) {
+    assert.ok(
+      migrationSql.includes(`'${tbl}'`) &&
+        migrationSql.includes("ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY") &&
+        migrationSql.includes("ALTER TABLE public.%I FORCE ROW LEVEL SECURITY"),
+      `Migration must enable and FORCE RLS on public.${tbl}`
+    );
+  }
+  assert.equal(
+    /GRANT\s+[^;]*\b(INSERT|UPDATE|DELETE)\b[^;]*TO\s+[^;]*authenticated/i.test(executableMigSql),
+    false,
+    'authenticated role must NEVER be granted INSERT/UPDATE/DELETE directly on engagement/negotiation tables'
+  );
+  assert.ok(
+    !migrationSql.includes('GRANT SELECT ON public.vehicle_negotiations TO authenticated') &&
+      migrationSql.includes('decided_at,\n  created_at,\n  updated_at\n) ON public.vehicle_negotiations TO authenticated;') &&
+      !executableMigSql.match(/GRANT\s+SELECT\s*\([^)]*session_secret_hash[^)]*\)\s*ON\s+public\.vehicle_negotiations\s+TO\s+authenticated/i),
+    'vehicle_negotiations must use column-level SELECT grant excluding session_secret_hash'
+  );
+
+  // 4. Composite ownership FK, minimum_price <= price constraint, normalized tables & anti-AI approval check
+  assert.ok(
+    migrationSql.includes('uq_cars_id_dealer_id UNIQUE (id, dealer_id)') &&
+      migrationSql.includes('FOREIGN KEY (car_id, dealer_id) REFERENCES public.cars(id, dealer_id)') &&
+      migrationSql.includes('chk_cars_minimum_price_bounds') &&
+      migrationSql.includes('minimum_price <= price') &&
+      migrationSql.includes('public.vehicle_negotiation_messages') &&
+      migrationSql.includes('public.vehicle_negotiation_offers') &&
+      migrationSql.includes("actor_type TEXT NOT NULL CHECK (actor_type IN ('buyer', 'dealer', 'admin'))") &&
+      migrationSql.includes("'phone_number_reveal'") &&
+      migrationSql.includes("'whatsapp_click_intent'") &&
+      migrationSql.includes("'intent_only'"),
+    'Migration must enforce composite car/dealer FKs, minimum_price <= price, normalized message/offer tables, and phone/WhatsApp event distinction'
+  );
+
+  // 5. Phase 2A.1 buyer_inquiries routing_mode preservation + public_cars sanity check
+  assert.ok(
+    migrationSql.includes("'legacy_dealer_direct'") &&
+      migrationSql.includes("'legacy_unattributed_review'") &&
+      migrationSql.includes("'ai_negotiation'") &&
+      migrationSql.includes("NOTIFY pgrst, 'reload schema';"),
+    'Migration must preserve Phase 2A.1 routing_mode values and notify PostgREST schema reload'
+  );
+
+  // 6. Preflight strictly read-only, structured into Sections A-H, and verification script transactional
+  assert.equal(
+    /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|GRANT|REVOKE)\b/i.test(preflightSql),
+    false,
+    'buyer-engagement-preflight.sql must remain strictly read-only (zero DML/DDL/DCL)'
+  );
+  assert.equal(
+    /BOOL_OR\s*\(\s*p\.prosecdef/i.test(preflightSql),
+    false,
+    'Section A must NOT aggregate prosecdef across function overloads with BOOL_OR'
+  );
+  assert.ok(
+    preflightSql.includes("'A_PREREQUISITES'") &&
+      preflightSql.includes("fn_overloads AS") &&
+      preflightSql.includes("p.oid AS function_oid") &&
+      preflightSql.includes("COUNT(f.function_oid) OVER (PARTITION BY p.object_name) AS overload_count") &&
+      preflightSql.includes("'B1_CARS_ATTRIBUTION_AND_PRICE'") &&
+      preflightSql.includes("'B3_MINIMUM_PRICE_INTEGRITY'") &&
+      preflightSql.includes("'B3B_MINIMUM_PRICE_OFFENDING_ROWS'") &&
+      preflightSql.includes("MAX(cp.price_format_type) IN ('bigint', 'integer')") &&
+      preflightSql.includes("NON_NUMERIC_ADVERTISED_PRICE_WITH_MINIMUM_PRICE") &&
+      preflightSql.includes("'C2_FK_TYPE_PAIRING_CHECK'") &&
+      preflightSql.includes("'D1_PUBLIC_VIEWS_ISOLATION'") &&
+      preflightSql.includes("'D3_GET_PUBLIC_CARS_DEEP_AUDIT'") &&
+      preflightSql.includes("'D4_PUBLIC_VIEW_AND_RPC_GRANTS'") &&
+      preflightSql.includes("tr.proacl") &&
+      preflightSql.includes("tv.relacl") &&
+      preflightSql.includes("assessment_explanation") &&
+      preflightSql.includes("'E3_TABLE_GRANTS'") &&
+      preflightSql.includes("'E4_RAW_TABLE_ACL'") &&
+      preflightSql.includes("'E5_COLUMN_PRIVILEGES'") &&
+      preflightSql.includes("'F1_FUNCTION_DEFINITIONS'") &&
+      preflightSql.includes("'F2_ROUTINE_EXECUTE_GRANTS'") &&
+      preflightSql.includes("'F3_EXISTING_TRIGGERS'") &&
+      preflightSql.includes("'G1_MIGRATION_OBJECT_CONFLICT_CHECK'") &&
+      preflightSql.includes("'G2_EXISTING_ENGAGEMENT_TABLE_COLUMNS'") &&
+      preflightSql.includes("'G3_EXISTING_ENGAGEMENT_CONSTRAINTS_AND_INDEXES'") &&
+      preflightSql.includes("'G4_EXISTING_ENGAGEMENT_RLS_POLICIES_AND_GRANTS'") &&
+      preflightSql.includes("'H_MIGRATION_READINESS'") &&
+      preflightSql.includes("has_ambiguous_function_overloads") &&
+      preflightSql.includes("has_unreadable_definitions") &&
+      preflightSql.includes("engagement_tables_compatible") &&
+      preflightSql.includes("cl.relforcerowsecurity = true") &&
+      preflightSql.includes("BOOL_OR(cp.column_name = 'session_secret_hash')") &&
+      preflightSql.includes("to_jsonb(c) ->> 'minimum_price'") &&
+      preflightSql.includes("'NON_NUMERIC_MINIMUM_PRICE'") &&
+      preflightSql.includes("'NEGATIVE_MINIMUM_PRICE'") &&
+      preflightSql.includes("'NULL_ADVERTISED_PRICE_WITH_MINIMUM_PRICE'") &&
+      preflightSql.includes("'MINIMUM_EXCEEDS_ADVERTISED_PRICE'") &&
+      preflightSql.includes("'Safe to proceed to migration review'") &&
+      preflightSql.includes("'Requires correction'") &&
+      preflightSql.includes("'Cannot be verified'") &&
+      !preflightSql.includes("\\b(") &&
+      !preflightSql.includes("cars\\b"),
+    'buyer-engagement-preflight.sql must implement per-OID overload audits, exact monetary checks, proacl/relacl inspection, G2-G4 deep compatibility, FORCE RLS checks, and 3 readiness verdicts'
+  );
+  assert.ok(
+    verificationSql.includes('BEGIN;') &&
+      verificationSql.includes('ROLLBACK;') &&
+      verificationSql.includes("INSERT INTO public.vehicle_negotiation_offers") &&
+      verificationSql.includes("'ai'") &&
+      verificationSql.includes('session_secret_hash'),
+    'buyer_engagement_verification.sql must run inside BEGIN/ROLLBACK and verify RLS, session_secret_hash, and AI offer rejection'
+  );
+
+  console.log('✓ Buyer engagement & negotiation migration security and schema-compatibility checks passed');
+}
+
 async function main() {
   testHardenedUuidOnlyAdminAuthAcrossSqlAndTs();
   testPhase2aMigrationPolicyReconciliationMediaStorageAndForceRls();
+  testPhase2a1MigrationSecurityDefectRemediations();
+  testBuyerEngagementMigrationSecurityAndCompatibility();
   await testRuntimePublicDealersAndCarsCallers();
   await testSchemaDriftMigrationResilienceAndCommissionCompatibility();
-  console.log('\nALL PHASE 2A DATABASE SECURITY REGRESSION TESTS PASSED.');
+  console.log('\nALL PHASE 2A & 2A.1 DATABASE SECURITY REGRESSION TESTS PASSED.');
 }
 
 main().catch((err) => {

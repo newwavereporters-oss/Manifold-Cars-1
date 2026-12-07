@@ -13,6 +13,11 @@ import {
   CommissionCalculationResult,
 } from '../../services/commissionService';
 import { DealerBillboardPanel } from '../../components/dealer/DealerBillboardPanel';
+import { DealerSubscriptionCard } from '../../components/dealer/DealerSubscriptionCard';
+import {
+  DealerSubscriptionOverview,
+  subscriptionService,
+} from '../../services/subscriptionService';
 import {
   CarFront,
   PlusCircle,
@@ -57,6 +62,8 @@ export const DealerDashboardPage: React.FC<DealerDashboardPageProps> = ({ naviga
   const [activeTab, setActiveTab] = useState<string>('overview');
   const [cars, setCars] = useState<DealerCarRecord[]>([]);
   const [overview, setOverview] = useState<DealerDashboardOverview | null>(null);
+  const [subscriptionOverview, setSubscriptionOverview] =
+    useState<DealerSubscriptionOverview | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
 
   const businessName = dealerAccount?.businessName || 'Your Dealership';
@@ -140,13 +147,15 @@ export const DealerDashboardPage: React.FC<DealerDashboardPageProps> = ({ naviga
       if (dealerAccount?.dealerId) {
         setLoading(true);
         try {
-          const [overviewData, carsList] = await Promise.all([
+          const [overviewData, carsList, subData] = await Promise.all([
             dealerOperationsService.getDashboardOverview(dealerAccount.dealerId),
             dealerVehicleService.getDealerCars(dealerAccount.dealerId),
+            subscriptionService.getDealerSubscription().catch(() => null),
           ]);
           if (mounted) {
             setOverview(overviewData);
             setCars(carsList);
+            setSubscriptionOverview(subData);
             setLoading(false);
           }
         } catch (err) {
@@ -499,6 +508,14 @@ export const DealerDashboardPage: React.FC<DealerDashboardPageProps> = ({ naviga
                 </p>
               </div>
             </div>
+
+            {/* DEALER SUBSCRIPTION & LISTING ALLOWANCE */}
+            <DealerSubscriptionCard
+              overview={subscriptionOverview}
+              loading={loading}
+              isApproved={isApproved}
+              onUpgrade={() => navigate('/dealer/subscription-plans')}
+            />
 
             {/* RECENT VEHICLES PREVIEW */}
             <div className="bg-white rounded-2xl border border-gray-200 shadow-sm p-6">

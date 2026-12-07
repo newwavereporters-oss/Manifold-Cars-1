@@ -25,6 +25,7 @@ import {
   Megaphone,
   Lock,
   XCircle,
+  CreditCard,
 } from 'lucide-react';
 import { resolveDealerApprovalState } from '../../services/dealerOnboardingService';
 import { ManifoldBrandMark } from '../ManifoldBrandMark';
@@ -58,6 +59,7 @@ export const DealerLayout: React.FC<DealerLayoutProps> = ({
 
   const navItems = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard, route: '/dealer/dashboard' },
+    { id: 'subscription', label: 'Subscription & Plans', icon: CreditCard, route: '/dealer/subscription-plans' },
     { id: 'billboard', label: 'Game Billboard Ad', icon: Megaphone, tab: 'billboard' },
     { id: 'cars', label: 'My Cars', icon: CarFront, route: '/dealer/cars' },
     { id: 'new-car', label: 'Add Vehicle', icon: PlusCircle, route: '/dealer/cars/new' },
@@ -274,7 +276,9 @@ export const DealerLayout: React.FC<DealerLayoutProps> = ({
             {navItems.map((item) => {
               const Icon = item.icon;
               const isActive =
-                (item.route && currentRoute === item.route) ||
+                (item.route &&
+                  (currentRoute === item.route ||
+                    (item.id === 'subscription' && currentRoute === '/dealer/subscription'))) ||
                 (item.tab && activeNavTab === item.tab && currentRoute === '/dealer/dashboard');
 
               return (
@@ -347,7 +351,9 @@ export const DealerLayout: React.FC<DealerLayoutProps> = ({
                 {navItems.map((item) => {
                   const Icon = item.icon;
                   const isActive =
-                    (item.route && currentRoute === item.route) ||
+                    (item.route &&
+                      (currentRoute === item.route ||
+                        (item.id === 'subscription' && currentRoute === '/dealer/subscription'))) ||
                     (item.tab && activeNavTab === item.tab && currentRoute === '/dealer/dashboard');
 
                   return (

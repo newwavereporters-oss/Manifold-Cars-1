@@ -72,6 +72,7 @@ const KNOWN_ADMIN_PREFIXES = [
   '/admin/moderation',
   '/admin/billboards',
   '/admin/missions',
+  '/admin/subscriptions',
   '/admin/settings',
   '/admin/dashboard',
   '/admin/login',
@@ -90,6 +91,8 @@ const KNOWN_DEALER_EXACT = new Set([
   '/dealer/onboarding-success',
   '/dealer/cars',
   '/dealer/cars/new',
+  '/dealer/subscription',
+  '/dealer/subscription-plans',
 ]);
 
 /**

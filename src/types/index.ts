@@ -57,6 +57,7 @@ export interface Car {
   condition: 'Foreign Used' | 'Brand New' | 'Nigerian Used';
   price: number; // in Naira (NGN)
   original_price?: number;
+  minimum_price?: number | null;
   is_price_reduced?: boolean;
   location: string; // e.g. "Lekki Phase 1, Lagos"
   state: string;

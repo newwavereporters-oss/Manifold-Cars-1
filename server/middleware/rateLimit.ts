@@ -133,8 +133,8 @@ function resolveRateLimitBuckets(
 
     const verifiedSessionId = verifySignedRateLimitSessionToken(headerSession || bodySession);
     if (verifiedSessionId) {
-      // Enforce both verified session bucket AND IP bucket so token rotation cannot bypass IP caps
-      return [`sess:${verifiedSessionId}:ip:${ip}`, `ip:${ip}`];
+      // Enforce both verified session bucket (across IPs) AND IP bucket (prevents session rotation from one IP)
+      return [`sess:${verifiedSessionId}`, `ip:${ip}`];
     }
     // Unsigned or forged client-supplied session tokens are ignored; share the IP bucket
     return [`ip:${ip}`];

@@ -54,10 +54,16 @@ import {
   Phone,
   Building2,
   LayoutDashboard,
+  CreditCard,
+  AlertTriangle,
 } from 'lucide-react';
 import { CarBrand, BodyTypeCategory } from '../../types';
 import { commissionService, CommissionCalculationResult } from '../../services/commissionService';
 import { resolveDealerApprovalState } from '../../services/dealerOnboardingService';
+import {
+  DealerSubscriptionOverview,
+  subscriptionService,
+} from '../../services/subscriptionService';
 import { PriceIntelligenceCard } from '../../components/ai/PriceIntelligenceCard';
 import { DealerListingAiPanel } from '../../components/ai/DealerListingAiPanel';
 
@@ -110,6 +116,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
   // Pricing
   const [price, setPrice] = useState('');
   const [previousPrice, setPreviousPrice] = useState('');
+  const [minimumPrice, setMinimumPrice] = useState('');
 
   // Location
   const [location, setLocation] = useState('Lekki Phase 1');
@@ -131,6 +138,9 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
   const [currentStep, setCurrentStep] = useState<number>(1);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitLimitReached, setSubmitLimitReached] = useState(false);
+  const [subscriptionOverview, setSubscriptionOverview] =
+    useState<DealerSubscriptionOverview | null>(null);
   const [showReviewModal, setShowReviewModal] = useState(false);
   const [priceCalc, setPriceCalc] = useState<CommissionCalculationResult | null>(null);
   const [restoredNotice, setRestoredNotice] = useState<string | null>(null);
@@ -181,6 +191,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
       doors,
       price,
       previousPrice,
+      minimumPrice,
       location,
       state,
       description,
@@ -210,6 +221,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
       doors,
       price,
       previousPrice,
+      minimumPrice,
       location,
       state,
       description,
@@ -317,6 +329,21 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
     };
   }, [loadDropdownOptions]);
 
+  useEffect(() => {
+    let mounted = true;
+    if (dealerAccount?.dealerId) {
+      subscriptionService
+        .getDealerSubscription()
+        .then((data) => {
+          if (mounted) setSubscriptionOverview(data);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      mounted = false;
+    };
+  }, [dealerAccount?.dealerId]);
+
   // Hydrate saved draft from Supabase / timestamp-reconciled cache on mount
   useEffect(() => {
     let mounted = true;
@@ -359,6 +386,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
         setDoors(p.doors || 4);
         setPrice(p.price || '');
         setPreviousPrice(p.previousPrice || '');
+        setMinimumPrice(p.minimumPrice || '');
         setLocation(p.location ?? 'Lekki Phase 1');
         setState(p.state || 'Lagos');
         setDescription(p.description || '');
@@ -555,6 +583,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
     setDoors(4);
     setPrice('');
     setPreviousPrice('');
+    setMinimumPrice('');
     setLocation('Lekki Phase 1');
     setState('Lagos');
     setDescription('');
@@ -645,6 +674,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
   const preparePayload = (): DealerCarFormInput => {
     const cleanPrice = Number(price.replace(/[^0-9.]/g, '')) || 0;
     const cleanPrevPrice = previousPrice ? Number(previousPrice.replace(/[^0-9.]/g, '')) : null;
+    const cleanMinPrice = minimumPrice ? Number(minimumPrice.replace(/[^0-9.]/g, '')) : null;
     const cleanMileage = Number(mileage.replace(/[^0-9.]/g, '')) || 0;
     const cleanHp = horsepower ? Number(horsepower.replace(/[^0-9.]/g, '')) : null;
 
@@ -670,6 +700,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
       doors: Number(doors) || 4,
       price: cleanPrice,
       previous_price: cleanPrevPrice,
+      minimum_price: cleanMinPrice && cleanMinPrice > 0 ? cleanMinPrice : null,
       location: location.trim() || 'Lagos',
       state: state.trim() || 'Lagos',
       description: description.trim(),
@@ -693,6 +724,12 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
     }
     if (youtubeUrl.trim() && !derivedVideoId) {
       setSubmitError('The YouTube URL entered is invalid. Clear the field (video is optional) or provide a valid YouTube link.');
+      return;
+    }
+    const draftPriceVal = Number(price.replace(/[^0-9.]/g, '')) || 0;
+    const draftMinPriceVal = minimumPrice ? Number(minimumPrice.replace(/[^0-9.]/g, '')) : 0;
+    if (draftMinPriceVal > 0 && draftMinPriceVal > draftPriceVal) {
+      setSubmitError('Private minimum selling price cannot exceed the vehicle asking price.');
       return;
     }
 
@@ -759,8 +796,14 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
       setSubmitError('Vehicle Type is required.');
       return;
     }
-    if (!price.trim() || Number(price.replace(/[^0-9.]/g, '')) <= 0) {
+    const parsedAskingVal = Number(price.replace(/[^0-9.]/g, '')) || 0;
+    if (!price.trim() || parsedAskingVal <= 0) {
       setSubmitError('Please enter a valid retail price (NGN).');
+      return;
+    }
+    const parsedMinVal = minimumPrice ? Number(minimumPrice.replace(/[^0-9.]/g, '')) : 0;
+    if (parsedMinVal > 0 && parsedMinVal > parsedAskingVal) {
+      setSubmitError('Private minimum selling price cannot exceed the vehicle asking price.');
       return;
     }
     if (!description.trim() || description.trim().length < 20) {
@@ -795,6 +838,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
     isPublishingRef.current = true;
     setSubmitting(true);
     setSubmitError(null);
+    setSubmitLimitReached(false);
 
     try {
       const payload = preparePayload();
@@ -803,6 +847,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
       if (res.error || !res.car?.id) {
         isPublishingRef.current = false;
         setSubmitError(res.error || 'Unable to publish vehicle. Please try again.');
+        setSubmitLimitReached(res.errorCode === 'LISTING_LIMIT_REACHED');
         setShowReviewModal(false);
       } else {
         if (user?.id) {
@@ -973,12 +1018,69 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
           onDiscardDraft={() => void handleDiscardRestoredDraft()}
         />
 
-        {submitError && (
-          <div className="p-4 rounded-2xl bg-red-50 border border-red-200 flex items-start gap-3 animate-in fade-in">
-            <AlertCircle className="w-5 h-5 text-[#EF233C] shrink-0 mt-0.5" />
-            <div className="flex-1 min-w-0">
-              <p className="text-xs text-red-800 font-semibold leading-relaxed">{submitError}</p>
+        {subscriptionOverview && (
+          <div
+            className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+              subscriptionOverview.usage.isAtLimit
+                ? 'bg-amber-50 border-amber-200 text-amber-950'
+                : 'bg-white border-gray-200 text-gray-800 shadow-sm'
+            }`}
+          >
+            <div className="flex items-start gap-3">
+              {subscriptionOverview.usage.isAtLimit ? (
+                <AlertTriangle className="w-5 h-5 text-[#EF233C] shrink-0 mt-0.5" />
+              ) : (
+                <CreditCard className="w-5 h-5 text-[#071A2B] shrink-0 mt-0.5" />
+              )}
+              <div className="text-xs space-y-0.5">
+                <p className="font-extrabold text-[#071A2B]">
+                  {subscriptionOverview.currentPlan.name} ·{' '}
+                  <span className="tabular-nums">
+                    {subscriptionOverview.usage.usedListings} /{' '}
+                    {subscriptionOverview.usage.listingLimit}
+                  </span>{' '}
+                  Qualifying Listings Used
+                </p>
+                <p className="text-[11px] opacity-85">
+                  {subscriptionOverview.usage.isAtLimit
+                    ? 'You have reached your publishing allowance (SOLD vehicles count while DRAFT and ARCHIVED do not). You can save this vehicle as a Draft now, or upgrade to publish immediately.'
+                    : `${subscriptionOverview.usage.remainingListings} qualifying listing ${
+                        subscriptionOverview.usage.remainingListings === 1 ? 'slot' : 'slots'
+                      } remaining.`}
+                </p>
+              </div>
             </div>
+            <button
+              type="button"
+              onClick={() => navigate('/dealer/subscription-plans')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider shrink-0 transition ${
+                subscriptionOverview.usage.isAtLimit
+                  ? 'bg-[#EF233C] hover:bg-[#D90429] text-white'
+                  : 'bg-[#071A2B] hover:bg-[#0B2239] text-white'
+              }`}
+            >
+              {subscriptionOverview.usage.isAtLimit ? 'Upgrade Plan' : 'View Plans'}
+            </button>
+          </div>
+        )}
+
+        {submitError && (
+          <div className="p-4 rounded-2xl bg-red-50 border border-red-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-in fade-in">
+            <div className="flex items-start gap-3 flex-1 min-w-0">
+              <AlertCircle className="w-5 h-5 text-[#EF233C] shrink-0 mt-0.5" />
+              <div className="flex-1 min-w-0">
+                <p className="text-xs text-red-800 font-semibold leading-relaxed">{submitError}</p>
+              </div>
+            </div>
+            {submitLimitReached && (
+              <button
+                type="button"
+                onClick={() => navigate('/dealer/subscription-plans')}
+                className="px-4 py-2 rounded-xl bg-[#EF233C] hover:bg-[#D90429] text-white text-xs font-bold uppercase tracking-wider shrink-0 transition"
+              >
+                Upgrade Subscription Plan
+              </button>
+            )}
           </div>
         )}
 
@@ -1379,6 +1481,27 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
                     onChange={(e) => setPreviousPrice(e.target.value)}
                     placeholder="48,000,000"
                     className="w-full h-10 pl-8 pr-3 text-xs bg-gray-50 border border-gray-200 rounded-xl font-semibold text-gray-600 focus:outline-none focus:border-[#EF233C]"
+                  />
+                </div>
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5">
+                  Private Minimum Selling Price (Floor Price, NGN){' '}
+                  <span className="text-gray-400 font-normal lowercase">
+                    (confidential — never displayed to buyers)
+                  </span>
+                </label>
+                <div className="relative">
+                  <span className="absolute inset-y-0 left-0 pl-3.5 flex items-center text-xs font-bold text-gray-500">
+                    ₦
+                  </span>
+                  <input
+                    type="text"
+                    value={minimumPrice}
+                    onChange={(e) => setMinimumPrice(e.target.value)}
+                    placeholder="e.g. 42,500,000 (used privately to guide AI bargaining)"
+                    className="w-full h-10 pl-8 pr-3 text-xs bg-amber-50/40 border border-amber-200 rounded-xl font-semibold text-gray-800 focus:outline-none focus:border-[#071A2B]"
                   />
                 </div>
               </div>
