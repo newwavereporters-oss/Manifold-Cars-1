@@ -1,3 +1,4 @@
+
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
 
 export interface RevealPhoneResponse {
@@ -90,29 +91,41 @@ export interface DealerNegotiationRecord {
 }
 
 async function getAuthHeaders(): Promise<Record<string, string>> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+
   if (!isSupabaseConfigured) return headers;
+
   try {
     const { data } = await supabase.auth.getSession();
     const token = data?.session?.access_token;
+
     if (token) {
       headers.Authorization = `Bearer ${token}`;
     }
   } catch {
     // Public caller without session
   }
+
   return headers;
 }
 
 function getClientSessionHeader(): Record<string, string> {
   if (typeof window === 'undefined') return {};
+
   try {
     const key = 'manifold_buyer_session_id';
     let id = window.sessionStorage.getItem(key);
+
     if (!id) {
-      id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      id = `${Date.now().toString(36)}-${Math.random()
+        .toString(36)
+        .slice(2, 10)}`;
+
       window.sessionStorage.setItem(key, id);
     }
+
     return { 'x-manifold-session': id };
   } catch {
     return {};
@@ -124,7 +137,12 @@ export class BuyerEngagementApiError extends Error {
   code?: string;
   isSold?: boolean;
 
-  constructor(message: string, status: number, code?: string, isSold?: boolean) {
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    isSold?: boolean
+  ) {
     super(message);
     this.name = 'BuyerEngagementApiError';
     this.status = status;
@@ -133,56 +151,151 @@ export class BuyerEngagementApiError extends Error {
   }
 }
 
-async function parseErrorResponse(res: Response, fallbackMsg: string): Promise<BuyerEngagementApiError> {
+async function parseErrorResponse(
+  res: Response,
+  fallbackMsg: string
+): Promise<BuyerEngagementApiError> {
   const body = await res.json().catch(() => null);
-  if (res.status === 503 && body?.code === 'RATE_LIMIT_STORE_UNAVAILABLE') {
+
+  if (
+    res.status === 503 &&
+    body?.code === 'RATE_LIMIT_STORE_UNAVAILABLE'
+  ) {
     return new BuyerEngagementApiError(
       'Service is temporarily verifying request safety. Please try again in a moment.',
       res.status,
       body.code
     );
   }
+
   if (res.status === 429) {
     return new BuyerEngagementApiError(
-      body?.error || 'Too many requests in a short time. Please wait a moment and try again.',
+      body?.error ||
+        'Too many requests in a short time. Please wait a moment and try again.',
       res.status,
       body?.code
     );
   }
+
   return new BuyerEngagementApiError(
     body?.error || fallbackMsg,
     res.status,
     body?.code,
-    Boolean(body?.isSold || res.status === 409 && body?.code === 'VEHICLE_SOLD')
+    Boolean(
+      body?.isSold ||
+        (res.status === 409 && body?.code === 'VEHICLE_SOLD')
+    )
   );
 }
 
 export const buyerEngagementService = {
-  async revealDealerPhone(slugOrId: string): Promise<RevealPhoneResponse> {
-    const headers = { ...(await getAuthHeaders()), ...getClientSessionHeader() };
-    const res = await fetch(`/api/cars/${encodeURIComponent(slugOrId)}/reveal-phone`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({}),
-    });
-    if (!res.ok) {
-      throw await parseErrorResponse(res, 'Unable to reveal dealer phone number.');
+  // ==========================================
+  // REVEAL DEALER PHONE NUMBER
+  // Uses the Supabase reveal_vehicle_phone RPC
+  // ==========================================
+
+  async revealDealerPhone(
+    carId: string,
+    dealerName: string
+  ): Promise<RevealPhoneResponse> {
+    if (!isSupabaseConfigured) {
+      throw new BuyerEngagementApiError(
+        'Database connection is unavailable.',
+        503
+      );
     }
+
+    if (!carId) {
+      throw new BuyerEngagementApiError(
+        'Vehicle ID is missing.',
+        400
+      );
+    }
+
+    const { data, error } = await supabase.rpc(
+      'reveal_vehicle_phone',
+      {
+        p_car_id: carId,
+      }
+    );
+
+    if (error) {
+      console.error('Vehicle phone reveal RPC error:', error);
+
+      throw new BuyerEngagementApiError(
+        error.message || 'Unable to reveal dealer phone number.',
+        500,
+        error.code
+      );
+    }
+
+    if (!data?.success) {
+      return {
+        available: false,
+        carId,
+        dealerName,
+        reason:
+          data?.message ||
+          'Dealer phone number is unavailable.',
+      };
+    }
+
+    const phone = String(data.phone || '').trim();
+
+    if (!phone) {
+      return {
+        available: false,
+        carId,
+        dealerName,
+        reason: 'Dealer phone number is unavailable.',
+      };
+    }
+
+    return {
+      available: true,
+      carId,
+      dealerName: data.vehicle ? dealerName : dealerName,
+      phoneDisplay: phone,
+      telHref: `tel:${phone}`,
+    };
+  },
+
+  // ==========================================
+  // WHATSAPP CONTACT
+  // Existing backend implementation preserved
+  // ==========================================
+
+  async requestDealerWhatsApp(
+    slugOrId: string,
+    listingUrl?: string
+  ): Promise<WhatsAppContactResponse> {
+    const headers = {
+      ...(await getAuthHeaders()),
+      ...getClientSessionHeader(),
+    };
+
+    const res = await fetch(
+      `/api/cars/${encodeURIComponent(slugOrId)}/whatsapp-contact`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ listingUrl }),
+      }
+    );
+
+    if (!res.ok) {
+      throw await parseErrorResponse(
+        res,
+        'Unable to open dealer WhatsApp chat.'
+      );
+    }
+
     return res.json();
   },
 
-  async requestDealerWhatsApp(slugOrId: string, listingUrl?: string): Promise<WhatsAppContactResponse> {
-    const headers = { ...(await getAuthHeaders()), ...getClientSessionHeader() };
-    const res = await fetch(`/api/cars/${encodeURIComponent(slugOrId)}/whatsapp-contact`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ listingUrl }),
-    });
-    if (!res.ok) {
-      throw await parseErrorResponse(res, 'Unable to open dealer WhatsApp chat.');
-    }
-    return res.json();
-  },
+  // ==========================================
+  // START AI VEHICLE NEGOTIATION
+  // ==========================================
 
   async startVehicleNegotiation(input: {
     carIdOrSlug: string;
@@ -192,17 +305,30 @@ export const buyerEngagementService = {
     initialOffer?: number | null;
     message?: string;
   }): Promise<StartNegotiationResult> {
-    const headers = { ...(await getAuthHeaders()), ...getClientSessionHeader() };
+    const headers = {
+      ...(await getAuthHeaders()),
+      ...getClientSessionHeader(),
+    };
+
     const res = await fetch('/api/negotiations/start', {
       method: 'POST',
       headers,
       body: JSON.stringify(input),
     });
+
     if (!res.ok) {
-      throw await parseErrorResponse(res, 'Unable to start AI bargaining session.');
+      throw await parseErrorResponse(
+        res,
+        'Unable to start AI bargaining session.'
+      );
     }
+
     return res.json();
   },
+
+  // ==========================================
+  // SEND NEGOTIATION MESSAGE
+  // ==========================================
 
   async sendNegotiationMessage(
     negotiationId: string,
@@ -211,27 +337,59 @@ export const buyerEngagementService = {
       message?: string;
       offerAmount?: number | null;
     }
-  ): Promise<{ negotiation: BuyerNegotiationSession; reply: string }> {
-    const headers = { ...(await getAuthHeaders()), ...getClientSessionHeader() };
-    const res = await fetch(`/api/negotiations/${encodeURIComponent(negotiationId)}/message`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(input),
-    });
+  ): Promise<{
+    negotiation: BuyerNegotiationSession;
+    reply: string;
+  }> {
+    const headers = {
+      ...(await getAuthHeaders()),
+      ...getClientSessionHeader(),
+    };
+
+    const res = await fetch(
+      `/api/negotiations/${encodeURIComponent(negotiationId)}/message`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(input),
+      }
+    );
+
     if (!res.ok) {
       throw await parseErrorResponse(res, 'Unable to send offer.');
     }
+
     return res.json();
   },
 
-  async getDealerNegotiations(): Promise<DealerNegotiationRecord[]> {
+  // ==========================================
+  // GET DEALER NEGOTIATIONS
+  // ==========================================
+
+  async getDealerNegotiations(): Promise<
+    DealerNegotiationRecord[]
+  > {
     const headers = await getAuthHeaders();
+
     if (!headers.Authorization) return [];
-    const res = await fetch('/api/dealer/negotiations', { headers, cache: 'no-store' });
+
+    const res = await fetch('/api/dealer/negotiations', {
+      headers,
+      cache: 'no-store',
+    });
+
     if (!res.ok) return [];
+
     const payload = await res.json().catch(() => ({}));
-    return Array.isArray(payload?.negotiations) ? payload.negotiations : [];
+
+    return Array.isArray(payload?.negotiations)
+      ? payload.negotiations
+      : [];
   },
+
+  // ==========================================
+  // DEALER NEGOTIATION DECISION
+  // ==========================================
 
   async decideDealerNegotiation(
     negotiationId: string,
@@ -242,24 +400,52 @@ export const buyerEngagementService = {
     }
   ): Promise<DealerNegotiationRecord> {
     const headers = await getAuthHeaders();
-    const res = await fetch(`/api/dealer/negotiations/${encodeURIComponent(negotiationId)}/decision`, {
-      method: 'PATCH',
-      headers,
-      body: JSON.stringify(input),
-    });
+
+    const res = await fetch(
+      `/api/dealer/negotiations/${encodeURIComponent(
+        negotiationId
+      )}/decision`,
+      {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify(input),
+      }
+    );
+
     if (!res.ok) {
-      throw await parseErrorResponse(res, 'Unable to record dealer decision.');
+      throw await parseErrorResponse(
+        res,
+        'Unable to record dealer decision.'
+      );
     }
+
     const payload = await res.json();
+
     return payload.negotiation;
   },
 
-  async getAdminNegotiations(): Promise<DealerNegotiationRecord[]> {
+  // ==========================================
+  // GET ADMIN NEGOTIATIONS
+  // ==========================================
+
+  async getAdminNegotiations(): Promise<
+    DealerNegotiationRecord[]
+  > {
     const headers = await getAuthHeaders();
+
     if (!headers.Authorization) return [];
-    const res = await fetch('/api/admin/negotiations', { headers, cache: 'no-store' });
+
+    const res = await fetch('/api/admin/negotiations', {
+      headers,
+      cache: 'no-store',
+    });
+
     if (!res.ok) return [];
+
     const payload = await res.json().catch(() => ({}));
-    return Array.isArray(payload?.negotiations) ? payload.negotiations : [];
+
+    return Array.isArray(payload?.negotiations)
+      ? payload.negotiations
+      : [];
   },
 };
