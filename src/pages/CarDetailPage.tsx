@@ -109,7 +109,10 @@ export const CarDetailPage: React.FC<CarDetailPageProps> = ({
     setPhoneRevealLoading(true);
     setPhoneRevealError(null);
     try {
-      const result = await buyerEngagementService.revealDealerPhone(car.slug || car.id);
+const result = await buyerEngagementService.revealDealerPhone(
+  car.id,
+  car.dealer.name
+);
       setPhoneRevealResult(result);
     } catch (err: any) {
       setPhoneRevealError(
