@@ -47,6 +47,10 @@ interface MockDbState {
   disabledColumns: Record<string, string[]>;
   disabledTables: string[];
   forcedTableErrors: Record<string, { code: string; message: string; status?: number }>;
+  enforceInquiryUuidId?: boolean;
+  enforceInquiryRoutingConstraint?: boolean;
+  enforceInquiryNonEmptyPhone?: boolean;
+  requiredNonNullColumns?: Record<string, string[]>;
 }
 
 function createInitialDb(): MockDbState {
@@ -560,7 +564,69 @@ function installSupabaseFetchMock(dbRef: { current: MockDbState }) {
       const isUpsert = prefer.includes('resolution=merge-duplicates');
       const written: any[] = [];
 
+      const disabledForInsert = new Set(db.disabledColumns[table] || []);
+
       for (const item of items) {
+        if (disabledForInsert.size > 0) {
+          for (const key of Object.keys(item)) {
+            if (disabledForInsert.has(key)) {
+              return new Response(
+                JSON.stringify({
+                  code: '42703',
+                  message: `column "${key}" of relation "${table}" does not exist`,
+                }),
+                { status: 400, headers: { 'Content-Type': 'application/json' } }
+              );
+            }
+          }
+        }
+        if (table === 'buyer_inquiries' && db.enforceInquiryUuidId && item.id) {
+          if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(item.id))) {
+            return new Response(
+              JSON.stringify({
+                code: '22P02',
+                message: `invalid input syntax for type uuid: "${item.id}"`,
+              }),
+              { status: 400, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+        }
+        if (table === 'buyer_inquiries' && db.enforceInquiryRoutingConstraint && item.routing_mode) {
+          if (!['manifold_concierge', 'dealer_direct', 'legacy_dealer_direct', 'legacy_unattributed_review'].includes(String(item.routing_mode))) {
+            return new Response(
+              JSON.stringify({
+                code: '23514',
+                message: 'new row for relation "buyer_inquiries" violates check constraint "chk_buyer_inquiries_routing_mode"',
+              }),
+              { status: 400, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+        }
+        if (table === 'buyer_inquiries' && db.enforceInquiryNonEmptyPhone) {
+          for (const pCol of ['phone_number', 'customer_phone', 'phone']) {
+            if (pCol in item && String(item[pCol] ?? '').trim() === '') {
+              return new Response(
+                JSON.stringify({
+                  code: '23514',
+                  message: `new row for relation "buyer_inquiries" violates check constraint "chk_buyer_inquiries_phone_nonempty"`,
+                }),
+                { status: 400, headers: { 'Content-Type': 'application/json' } }
+              );
+            }
+          }
+        }
+        const requiredForTable = db.requiredNonNullColumns?.[table] || [];
+        for (const reqCol of requiredForTable) {
+          if (item[reqCol] === undefined || item[reqCol] === null) {
+            return new Response(
+              JSON.stringify({
+                code: '23502',
+                message: `null value in column "${reqCol}" of relation "${table}" violates not-null constraint`,
+              }),
+              { status: 400, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+        }
         const existingIdx = isUpsert && item.id ? rows.findIndex((r: any) => String(r.id) === String(item.id)) : -1;
         if (existingIdx >= 0) {
           rows[existingIdx] = { ...rows[existingIdx], ...item };
@@ -1246,6 +1312,138 @@ async function runTests() {
         assert.equal(negNoSvcKey.status, 503);
       } finally {
         process.env.SUPABASE_SERVICE_ROLE_KEY = savedServiceKey;
+      }
+
+      // 6h. Schema-adaptive dealers fallback when live public.dealers uses business_name instead of name or omits phone
+      const dealerA = dbRef.current.dealers.find((d) => d.id === IDS.dealerAId);
+      const dealerProfile = dbRef.current.dealers.find((d) => d.id === IDS.dealerProfilePhoneId);
+      assert.ok(dealerA && dealerProfile);
+      dealerA.business_name = 'Alpha Motors Lekki';
+      dealerProfile.business_name = 'Profile Fallback Autos';
+      dbRef.current.disabledColumns.dealers = ['name', 'phone'];
+      try {
+        const waDealerSchemaDrift = await fetch(`${baseUrl}/api/cars/${IDS.carProfilePhoneId}/whatsapp-contact`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        assert.equal(
+          waDealerSchemaDrift.status,
+          200,
+          'WhatsApp contact should fall back cleanly when dealers.name and dealers.phone are absent'
+        );
+        const driftWaBody = await waDealerSchemaDrift.json();
+        assert.equal(driftWaBody.available, true);
+        assert.ok(driftWaBody.whatsappUrl.startsWith('https://wa.me/2348022223333?text='));
+
+        dbRef.current.disabledColumns.dealers = ['name'];
+        const negDealerSchemaDrift = await fetch(`${baseUrl}/api/negotiations/start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            carIdOrSlug: IDS.carAId,
+            buyerName: 'Bola Tinubu-Tester',
+            buyerEmail: 'bola-drift@example.com',
+            initialOffer: 23_200_000,
+          }),
+        });
+        assert.equal(
+          negDealerSchemaDrift.status,
+          201,
+          'Negotiation start should fall back to dealers.business_name when dealers.name is absent'
+        );
+        const driftNegBody = await negDealerSchemaDrift.json();
+        assert.ok(driftNegBody.negotiation.id);
+        assert.ok(
+          JSON.stringify(driftNegBody.negotiation.messages || []).includes('Alpha Motors Lekki'),
+          'Assistant reply should include resolved dealer business_name'
+        );
+
+        const adminDriftRes = await fetch(`${baseUrl}/api/admin/negotiations`, {
+          headers: { Authorization: 'Bearer token-admin' },
+        });
+        assert.equal(adminDriftRes.status, 200);
+        const adminDriftBody = await adminDriftRes.json();
+        assert.equal(adminDriftBody.negotiations[0].dealer_name, 'Alpha Motors Lekki');
+      } finally {
+        delete dealerA.business_name;
+        delete dealerProfile.business_name;
+        dbRef.current.disabledColumns.dealers = ['business_name'];
+      }
+
+      // 6i. buyer_inquiries adaptive registration handles UUID id, missing optional columns (preserving dealer_id), and 23514 routing_mode constraint
+      dbRef.current.enforceInquiryUuidId = true;
+      dbRef.current.enforceInquiryRoutingConstraint = true;
+      dbRef.current.disabledColumns.buyer_inquiries = ['released_to_dealer_at', 'needs_financing', 'car_price'];
+      try {
+        const adaptiveNegRes = await fetch(`${baseUrl}/api/negotiations/start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            carIdOrSlug: IDS.carAId,
+            buyerName: 'Ngozi Okafor',
+            buyerEmail: 'ngozi@example.com',
+            initialOffer: 23_400_000,
+          }),
+        });
+        assert.equal(
+          adaptiveNegRes.status,
+          201,
+          'buyer_inquiries adaptive registration should handle missing columns, UUID ids, and routing_mode check constraint'
+        );
+        const adaptiveBody = await adaptiveNegRes.json();
+        const createdInquiry = dbRef.current.buyer_inquiries.find(
+          (inq) => inq.id === adaptiveBody.negotiation.inquiryId
+        );
+        assert.ok(createdInquiry);
+        assert.match(
+          createdInquiry.id,
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+          'Inquiry ID should be valid UUID format'
+        );
+        assert.equal(createdInquiry.dealer_id, IDS.dealerAId, 'dealer_id must be preserved when unrelated columns are missing');
+        assert.equal(createdInquiry.dealer_visibility, 'released');
+        assert.equal(createdInquiry.routing_mode, 'dealer_direct');
+      } finally {
+        dbRef.current.enforceInquiryUuidId = false;
+        dbRef.current.enforceInquiryRoutingConstraint = false;
+        delete dbRef.current.disabledColumns.buyer_inquiries;
+      }
+
+      // 6j. buyer_inquiries alias schema (customer_name, customer_phone, customer_email, message) + 23502 NOT NULL source + 23514 non-empty phone check
+      dbRef.current.enforceInquiryNonEmptyPhone = true;
+      dbRef.current.disabledColumns.buyer_inquiries = ['full_name', 'phone_number', 'email', 'notes'];
+      dbRef.current.requiredNonNullColumns = { buyer_inquiries: ['customer_name', 'customer_email', 'source'] };
+      try {
+        const aliasNegRes = await fetch(`${baseUrl}/api/negotiations/start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            carIdOrSlug: IDS.carAId,
+            buyerName: 'Yemi Alade',
+            buyerEmail: 'yemi@example.com',
+            initialOffer: 23_600_000,
+          }),
+        });
+        assert.equal(
+          aliasNegRes.status,
+          201,
+          'buyer_inquiries registration should map full_name/phone_number/email/notes to customer_*/message and populate NOT NULL columns'
+        );
+        const aliasBody = await aliasNegRes.json();
+        const aliasInquiry = dbRef.current.buyer_inquiries.find(
+          (inq) => inq.id === aliasBody.negotiation.inquiryId
+        );
+        assert.ok(aliasInquiry);
+        assert.equal(aliasInquiry.customer_name, 'Yemi Alade');
+        assert.equal(aliasInquiry.customer_email, 'yemi@example.com');
+        assert.equal(aliasInquiry.customer_phone, '08000000000');
+        assert.equal(aliasInquiry.source, 'MANIFOLD AI Bargaining');
+        assert.ok(typeof aliasInquiry.message === 'string' && aliasInquiry.message.length > 0);
+      } finally {
+        dbRef.current.enforceInquiryNonEmptyPhone = false;
+        delete dbRef.current.disabledColumns.buyer_inquiries;
+        delete dbRef.current.requiredNonNullColumns;
       }
 
       console.log('✓ Test 6 passed: ID/slug lookups, schema fallbacks, DRAFT/orphan handling, 503 DB/config errors, and atomic negotiation persistence');

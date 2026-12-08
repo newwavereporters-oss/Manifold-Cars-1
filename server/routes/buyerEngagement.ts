@@ -199,6 +199,10 @@ function isMissingColumnError(err: any): boolean {
 function extractMissingColumnName(err: any): string | null {
   if (!err) return null;
   const msg = String(err.message || '');
+  const pgInsertMatch = msg.match(
+    /column\s+"?([a-z0-9_]+)"?\s+of\s+relation\s+"?[a-z0-9_.]+"?\s+does not exist/i
+  );
+  if (pgInsertMatch?.[1]) return pgInsertMatch[1].toLowerCase();
   const pgMatch = msg.match(/column\s+(?:[a-z0-9_]+\.)?"?([a-z0-9_]+)"?\s+does not exist/i);
   if (pgMatch?.[1]) return pgMatch[1].toLowerCase();
   const pgrstMatch = msg.match(/Could not find the '([a-z0-9_]+)' column/i);
@@ -277,6 +281,53 @@ async function runCarLookupWithOptionalColumnFallback(
   return { data: null, error: result.error, resolvedCols: cols };
 }
 
+const DEALER_LOOKUP_SELECT_CANDIDATES = [
+  'id, name, phone',
+  'id, business_name, phone',
+  'id, name, contact_phone',
+  'id, business_name, contact_phone',
+  'id, name',
+  'id, business_name',
+  'id',
+] as const;
+
+const ADMIN_DEALER_SELECT_CANDIDATES = [
+  'id, name, city, state',
+  'id, business_name, city, state',
+  'id, name',
+  'id, business_name',
+] as const;
+
+async function runDealerLookupByIdWithFallback(
+  db: any,
+  dealerId: string
+): Promise<{ data: any; error: any; invalidId?: boolean }> {
+  let lastError: any = null;
+
+  for (const selectCols of DEALER_LOOKUP_SELECT_CANDIDATES) {
+    const { data, error } = await db
+      .from('dealers')
+      .select(selectCols)
+      .eq('id', dealerId)
+      .maybeSingle();
+
+    if (!error) {
+      return { data, error: null };
+    }
+
+    if (String(error.code || '').toUpperCase() === '22P02') {
+      return { data: null, error: null, invalidId: true };
+    }
+
+    lastError = error;
+    if (!isMissingColumnError(error)) {
+      return { data: null, error };
+    }
+  }
+
+  return { data: null, error: lastError };
+}
+
 export async function resolveTargetCarAndDealer(
   db: any,
   slugOrId: string
@@ -330,11 +381,11 @@ export async function resolveTargetCarAndDealer(
     return { status: 'dealer_unavailable', car: carRow };
   }
 
-  const { data: dealerRow, error: dealerErr } = await db
-    .from('dealers')
-    .select('id, name, phone')
-    .eq('id', dealerId)
-    .maybeSingle();
+  const {
+    data: dealerRow,
+    error: dealerErr,
+    invalidId: dealerInvalidId,
+  } = await runDealerLookupByIdWithFallback(db, dealerId);
 
   if (dealerErr) {
     console.error('[MANIFOLD BuyerEngagement] Owning dealer lookup query failed', {
@@ -349,7 +400,7 @@ export async function resolveTargetCarAndDealer(
     };
   }
 
-  if (!dealerRow) {
+  if (dealerInvalidId || !dealerRow) {
     console.warn('[MANIFOLD BuyerEngagement] Owning dealer record not found in public.dealers', {
       carId: carRow.id,
       dealerId,
@@ -357,13 +408,20 @@ export async function resolveTargetCarAndDealer(
     return { status: 'dealer_unavailable', car: carRow };
   }
 
-  const dealerName =
+  const rawDealerName =
     typeof dealerRow.name === 'string' && dealerRow.name.trim()
       ? dealerRow.name.trim()
-      : 'Partner Dealership';
+      : typeof dealerRow.business_name === 'string' && dealerRow.business_name.trim()
+      ? dealerRow.business_name.trim()
+      : '';
+  const dealerName = rawDealerName || 'Partner Dealership';
 
   let rawPhone: string | null =
-    typeof dealerRow.phone === 'string' && dealerRow.phone.trim() ? dealerRow.phone.trim() : null;
+    typeof dealerRow.phone === 'string' && dealerRow.phone.trim()
+      ? dealerRow.phone.trim()
+      : typeof dealerRow.contact_phone === 'string' && dealerRow.contact_phone.trim()
+      ? dealerRow.contact_phone.trim()
+      : null;
 
   if (!rawPhone) {
     for (const profileSelect of ['phone, contact_phone', 'phone', 'contact_phone']) {
@@ -945,20 +1003,49 @@ async function createNegotiationWithChildren(
     updated_at: record.updated_at,
   };
 
-  let { error: parentErr } = await db.from('vehicle_negotiations').insert(baseRow);
-  if (parentErr && (parentErr.code === '23502' || String(parentErr.message || '').includes('messages_json'))) {
-    const legacyRow = { ...baseRow, messages_json: record.messages_json };
-    const retry = await db.from('vehicle_negotiations').insert(legacyRow);
-    parentErr = retry.error;
+  const optionalNegCols = new Set([
+    'ai_summary',
+    'dealer_decision_note',
+    'decided_by_user_id',
+    'decided_at',
+  ]);
+  const insertRow: Record<string, unknown> = { ...baseRow };
+  let parentErr: any = null;
+
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const res = await db.from('vehicle_negotiations').insert(insertRow);
+    parentErr = res.error;
+    if (!parentErr) break;
+
+    const code = String(parentErr.code || '').toUpperCase();
+    const errMsg = String(parentErr.message || '');
+    if (
+      (code === '23502' || errMsg.includes('messages_json')) &&
+      !('messages_json' in insertRow)
+    ) {
+      insertRow.messages_json = record.messages_json;
+      continue;
+    }
+
+    if (isMissingColumnError(parentErr)) {
+      const missingCol = extractMissingColumnName(parentErr);
+      if (missingCol && missingCol in insertRow && optionalNegCols.has(missingCol)) {
+        delete insertRow[missingCol];
+        continue;
+      }
+    }
+
+    break;
   }
 
   if (parentErr) {
-    console.error('[MANIFOLD BuyerEngagement] Failed to insert vehicle_negotiations row', {
-      negotiationId: record.id,
-      carId: record.car_id,
-      code: parentErr.code || null,
-      message: parentErr.message || 'unknown_error',
-    });
+    console.error(
+      `[MANIFOLD BuyerEngagement] Failed to insert vehicle_negotiations row (code=${parentErr.code || 'unknown'}): ${parentErr.message || 'unknown_error'}`,
+      {
+        negotiationId: record.id,
+        carId: record.car_id,
+      }
+    );
     if (isMissingTableError(parentErr)) {
       throw new NegotiationPersistenceError(
         503,
@@ -1520,6 +1607,276 @@ const DealerDecisionSchema = z.object({
   note: z.string().trim().max(1000).optional().default(''),
 });
 
+const BUYER_INQUIRY_ALIAS_CHAINS: ReadonlyArray<ReadonlyArray<string>> = [
+  ['full_name', 'customer_name', 'buyer_name', 'name'],
+  ['phone_number', 'customer_phone', 'buyer_phone', 'contact_phone', 'phone'],
+  ['email', 'customer_email', 'buyer_email'],
+  ['notes', 'message'],
+  ['car_title', 'vehicle_title'],
+  ['car_id', 'vehicle_id'],
+];
+
+const BUYER_INQUIRY_FALLBACK_STRIP_ORDER = [
+  'released_to_dealer_at',
+  'dealer_visibility',
+  'routing_mode',
+  'dealer_id',
+  'needs_financing',
+  'needs_inspection',
+  'preferred_contact',
+  'location',
+  'car_price',
+  'car_title',
+  'vehicle_title',
+] as const;
+
+function extractNotNullColumnName(err: any): string | null {
+  if (!err) return null;
+  const combined = `${err.message || ''} ${err.details || ''}`;
+  const match = combined.match(/null value in column\s+"?([a-z0-9_]+)"?/i);
+  return match?.[1] ? match[1].toLowerCase() : null;
+}
+
+async function insertBuyerInquiryWithSchemaFallback(
+  db: any,
+  initialPayload: Record<string, unknown>,
+  context: {
+    buyerName: string;
+    buyerEmail: string;
+    buyerPhone: string;
+    notes: string;
+    carTitle: string;
+    askingPrice: number;
+    location: string;
+    nowIso: string;
+  }
+): Promise<{ inquiryId: string | null; error: any }> {
+  const payload: Record<string, unknown> = { ...initialPayload };
+  const deletedCols = new Set<string>();
+  let omittedId = false;
+  let lastError: any = null;
+
+  const notNullDefaults: Record<string, unknown> = {
+    full_name: context.buyerName,
+    customer_name: context.buyerName,
+    buyer_name: context.buyerName,
+    name: context.buyerName,
+    phone_number: context.buyerPhone || '08000000000',
+    customer_phone: context.buyerPhone || '08000000000',
+    buyer_phone: context.buyerPhone || '08000000000',
+    contact_phone: context.buyerPhone || '08000000000',
+    phone: context.buyerPhone || '08000000000',
+    email: context.buyerEmail,
+    customer_email: context.buyerEmail,
+    buyer_email: context.buyerEmail,
+    notes: context.notes,
+    message: context.notes,
+    source: 'MANIFOLD AI Bargaining',
+    inquiry_type: 'ai_negotiation',
+    type: 'ai_negotiation',
+    status: 'new',
+    preferred_contact: 'phone',
+    location: context.location || 'Lagos',
+    car_title: context.carTitle,
+    vehicle_title: context.carTitle,
+    car_price: context.askingPrice,
+    needs_financing: false,
+    needs_inspection: true,
+    routing_mode: 'dealer_direct',
+    dealer_visibility: 'released',
+    released_to_dealer_at: context.nowIso,
+    created_at: context.nowIso,
+    updated_at: context.nowIso,
+  };
+
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    const query = db.from('buyer_inquiries').insert(payload);
+    const res = omittedId ? await query.select('id').maybeSingle() : await query;
+
+    if (!res.error) {
+      const insertedId =
+        omittedId && res.data?.id !== undefined && res.data?.id !== null
+          ? String(res.data.id)
+          : payload.id !== undefined && payload.id !== null
+          ? String(payload.id)
+          : null;
+      return { inquiryId: insertedId, error: null };
+    }
+
+    lastError = res.error;
+    const code = String(res.error.code || '').toUpperCase();
+    const errText = `${res.error.message || ''} ${res.error.details || ''} ${res.error.hint || ''}`.toLowerCase();
+
+    if (isMissingColumnError(res.error)) {
+      const missingCol = extractMissingColumnName(res.error);
+      if (missingCol) {
+        deletedCols.add(missingCol);
+        const chain = BUYER_INQUIRY_ALIAS_CHAINS.find((c) => c.includes(missingCol));
+        if (chain && missingCol in payload) {
+          const val = payload[missingCol];
+          delete payload[missingCol];
+          const nextAlias = chain.find((c) => !deletedCols.has(c) && !(c in payload));
+          if (nextAlias) {
+            payload[nextAlias] = val;
+          }
+          continue;
+        }
+        if (missingCol in payload && missingCol !== 'id') {
+          delete payload[missingCol];
+          continue;
+        }
+      }
+
+      let strippedFallback = false;
+      for (const candidate of BUYER_INQUIRY_FALLBACK_STRIP_ORDER) {
+        if (candidate in payload) {
+          deletedCols.add(candidate);
+          delete payload[candidate];
+          strippedFallback = true;
+          break;
+        }
+      }
+      if (strippedFallback) continue;
+      return { inquiryId: null, error: res.error };
+    }
+
+    if (code === '23502') {
+      const nnCol = extractNotNullColumnName(res.error);
+      if (nnCol && !deletedCols.has(nnCol) && nnCol in notNullDefaults) {
+        const currentVal = payload[nnCol];
+        if (currentVal === undefined || currentVal === null || currentVal === '') {
+          payload[nnCol] = notNullDefaults[nnCol];
+          continue;
+        }
+      }
+      return { inquiryId: null, error: res.error };
+    }
+
+    if (code === '22P02') {
+      if (
+        !omittedId &&
+        'id' in payload &&
+        (errText.includes('uuid') || errText.includes('bigint') || errText.includes('integer'))
+      ) {
+        delete payload.id;
+        omittedId = true;
+        continue;
+      }
+      if ('car_price' in payload && errText.includes('car_price')) {
+        delete payload.car_price;
+        continue;
+      }
+      if ('dealer_id' in payload && errText.includes('dealer_id')) {
+        delete payload.dealer_id;
+        continue;
+      }
+      if ('car_id' in payload && errText.includes('car_id')) {
+        delete payload.car_id;
+        continue;
+      }
+      return { inquiryId: null, error: res.error };
+    }
+
+    if (code === '23503') {
+      if ('dealer_id' in payload && errText.includes('dealer_id')) {
+        delete payload.dealer_id;
+        continue;
+      }
+      return { inquiryId: null, error: res.error };
+    }
+
+    if (code === '23514') {
+      if (errText.includes('routing_mode')) {
+        if (payload.routing_mode === 'ai_negotiation') {
+          payload.routing_mode = 'dealer_direct';
+          continue;
+        }
+        if ('routing_mode' in payload) {
+          delete payload.routing_mode;
+          continue;
+        }
+      }
+      if (errText.includes('dealer_visibility') && 'dealer_visibility' in payload) {
+        delete payload.dealer_visibility;
+        continue;
+      }
+      if (errText.includes('status')) {
+        if (payload.status === 'negotiating') {
+          payload.status = 'new';
+          continue;
+        }
+        if (payload.status === 'new') {
+          payload.status = 'pending';
+          continue;
+        }
+        if ('status' in payload) {
+          delete payload.status;
+          continue;
+        }
+      }
+      if (errText.includes('preferred_contact')) {
+        if (payload.preferred_contact === 'email') {
+          payload.preferred_contact = 'whatsapp';
+          continue;
+        }
+        if (payload.preferred_contact === 'whatsapp') {
+          payload.preferred_contact = 'phone';
+          continue;
+        }
+        if ('preferred_contact' in payload) {
+          delete payload.preferred_contact;
+          continue;
+        }
+      }
+      if (errText.includes('phone')) {
+        let updatedPhone = false;
+        for (const pCol of ['phone_number', 'customer_phone', 'buyer_phone', 'contact_phone', 'phone']) {
+          if (pCol in payload && payload[pCol] === '') {
+            payload[pCol] = '08000000000';
+            updatedPhone = true;
+          }
+        }
+        if (updatedPhone) continue;
+      }
+
+      // Generic step-down when constraint name doesn't include column name
+      if (payload.routing_mode === 'ai_negotiation') {
+        payload.routing_mode = 'dealer_direct';
+        continue;
+      }
+      if ('routing_mode' in payload) {
+        delete payload.routing_mode;
+        continue;
+      }
+      if (payload.status === 'negotiating') {
+        payload.status = 'new';
+        continue;
+      }
+      if (payload.preferred_contact === 'email') {
+        payload.preferred_contact = 'phone';
+        continue;
+      }
+      let filledEmptyPhone = false;
+      for (const pCol of ['phone_number', 'customer_phone', 'buyer_phone', 'contact_phone', 'phone']) {
+        if (pCol in payload && payload[pCol] === '') {
+          payload[pCol] = '08000000000';
+          filledEmptyPhone = true;
+        }
+      }
+      if (filledEmptyPhone) continue;
+      if ('dealer_visibility' in payload) {
+        delete payload.dealer_visibility;
+        continue;
+      }
+      return { inquiryId: null, error: res.error };
+    }
+
+    return { inquiryId: null, error: res.error };
+  }
+
+  return { inquiryId: null, error: lastError };
+}
+
 export const negotiationsRouter = Router();
 
 negotiationsRouter.post(
@@ -1573,12 +1930,12 @@ negotiationsRouter.post(
 
     const car = resolved.car;
     const dealerId = resolved.dealer.id;
-    const askingPrice = Number(car.price) || 0;
+    const askingPrice = Math.round(Number(car.price) || 0);
     const detectedOffer =
       parsed.data.initialOffer ?? parseOfferAmountFromText(parsed.data.message);
 
     const nowIso = new Date().toISOString();
-    const inquiryId = `inq-${crypto.randomUUID()}`;
+    const initialInquiryUuid = crypto.randomUUID();
     const negotiationId = crypto.randomUUID();
     const sessionSecret = crypto.randomBytes(24).toString('hex');
     const sessionSecretHash = hashSessionSecret(sessionSecret);
@@ -1595,7 +1952,7 @@ negotiationsRouter.post(
       'Verified Vehicle';
 
     const inquiryInsert: Record<string, unknown> = {
-      id: inquiryId,
+      id: initialInquiryUuid,
       car_id: car.id,
       car_title: carDisplayTitle,
       car_price: askingPrice,
@@ -1614,40 +1971,33 @@ negotiationsRouter.post(
       released_to_dealer_at: nowIso,
     };
 
-    let { error: inqErr } = await db.from('buyer_inquiries').insert(inquiryInsert);
-    if (inqErr && isMissingColumnError(inqErr)) {
-      const legacyInsert = {
-        id: inquiryId,
-        car_id: car.id,
-        car_title: carDisplayTitle,
-        car_price: askingPrice,
-        full_name: parsed.data.buyerName,
-        phone_number: parsed.data.buyerPhone || '',
-        email: parsed.data.buyerEmail,
-        location: car.location || 'Lagos',
-        preferred_contact: 'email',
-        needs_financing: false,
-        needs_inspection: true,
+    const { inquiryId: registeredInquiryId, error: inqErr } =
+      await insertBuyerInquiryWithSchemaFallback(db, inquiryInsert, {
+        buyerName: parsed.data.buyerName,
+        buyerEmail: parsed.data.buyerEmail,
+        buyerPhone: parsed.data.buyerPhone || '',
         notes: initialNotes,
-        status: 'negotiating',
-      };
-      const retry = await db.from('buyer_inquiries').insert(legacyInsert);
-      inqErr = retry.error;
-    }
-
-    if (inqErr) {
-      console.error('[MANIFOLD BuyerEngagement] Failed to register buyer_inquiries row', {
-        carId: car.id,
-        dealerId,
-        code: inqErr.code || null,
-        message: inqErr.message || 'unknown_error',
+        carTitle: carDisplayTitle,
+        askingPrice,
+        location: car.location || 'Lagos',
+        nowIso,
       });
+
+    if (inqErr || !registeredInquiryId) {
+      console.error(
+        `[MANIFOLD BuyerEngagement] Failed to register buyer_inquiries row (code=${inqErr?.code || 'unknown'}): ${inqErr?.message || 'unknown_error'}`,
+        {
+          carId: car.id,
+          dealerId,
+        }
+      );
       res.status(isMissingTableError(inqErr) ? 503 : 502).json({
         error: 'Unable to register buyer inquiry right now. Please try again shortly.',
         code: isMissingTableError(inqErr) ? 'DATABASE_STORAGE_UNAVAILABLE' : 'INQUIRY_CREATE_FAILED',
       });
       return;
     }
+    const inquiryId = registeredInquiryId;
 
     const posture = evaluateOfferPosture({
       askingPrice,
@@ -2284,16 +2634,27 @@ adminNegotiationsRouter.get(
       }
     }
 
-    const dealersRes =
-      dealerIds.length > 0
-        ? await db.from('dealers').select('id, name, city, state').in('id', dealerIds)
-        : { data: [], error: null };
-
-    if ((dealersRes as any)?.error) {
-      console.warn('[MANIFOLD BuyerEngagement] Admin negotiations dealer lookup error', {
-        code: (dealersRes as any).error.code || null,
-        message: (dealersRes as any).error.message || 'unknown_error',
-      });
+    let dealerRows: any[] = [];
+    if (dealerIds.length > 0) {
+      let lastDealerErr: any = null;
+      for (const dealerCols of ADMIN_DEALER_SELECT_CANDIDATES) {
+        const resAttempt = await db.from('dealers').select(dealerCols).in('id', dealerIds);
+        if (!resAttempt.error) {
+          dealerRows = Array.isArray(resAttempt.data) ? resAttempt.data : [];
+          lastDealerErr = null;
+          break;
+        }
+        lastDealerErr = resAttempt.error;
+        if (!isMissingColumnError(resAttempt.error)) {
+          break;
+        }
+      }
+      if (lastDealerErr) {
+        console.warn('[MANIFOLD BuyerEngagement] Admin negotiations dealer lookup error', {
+          code: lastDealerErr.code || null,
+          message: lastDealerErr.message || 'unknown_error',
+        });
+      }
     }
 
     const carMap = new Map<string, any>();
@@ -2302,7 +2663,7 @@ adminNegotiationsRouter.get(
     }
 
     const dealerMap = new Map<string, any>();
-    for (const d of (dealersRes as any)?.data || []) {
+    for (const d of dealerRows) {
       dealerMap.set(String(d.id), d);
     }
 
@@ -2317,7 +2678,7 @@ adminNegotiationsRouter.get(
           car_slug: car?.slug || '',
           car_status: car?.status || 'PUBLISHED',
           minimum_price: car?.minimum_price ?? null,
-          dealer_name: dealer?.name || 'Dealership',
+          dealer_name: dealer?.name || dealer?.business_name || 'Dealership',
           dealer_location: [dealer?.city, dealer?.state].filter(Boolean).join(', '),
         };
       }),
