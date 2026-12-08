@@ -15,7 +15,12 @@ const IDS = {
   carAId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
   carNoPhoneId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2',
   soldCarId: 'cccccccc-cccc-4ccc-8ccc-ccccccccccc3',
-  unattributedCarId: 'dddddddd-dddd-4ddd-8ddd-ddddddddddd4',
+  carMissingId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee5',
+  draftCarId: 'ffffffff-ffff-4fff-8fff-fffffffffff6',
+  legacyTextCarId: 'car-legacy-text-007',
+  orphanRefCarId: '99999999-9999-4999-8999-999999999999',
+  dealerProfilePhoneId: 'dlr-profile-phone-004',
+  carProfilePhoneId: '77777777-7777-4777-8777-777777777707',
 };
 
 const TOKENS: Record<string, { id: string; email: string }> = {
@@ -39,6 +44,9 @@ interface MockDbState {
   dealer_business_profiles: any[];
   simulateConsumeRateLimitRpc: boolean;
   consumeRateLimitDecision: { allowed: boolean; request_count: number; remaining: number };
+  disabledColumns: Record<string, string[]>;
+  disabledTables: string[];
+  forcedTableErrors: Record<string, { code: string; message: string; status?: number }>;
 }
 
 function createInitialDb(): MockDbState {
@@ -48,7 +56,6 @@ function createInitialDb(): MockDbState {
       {
         id: IDS.dealerAId,
         name: 'Alpha Motors Lekki',
-        business_name: 'Alpha Motors Lekki',
         slug: 'alpha-motors-lekki',
         city: 'Lekki',
         state: 'Lagos',
@@ -61,7 +68,6 @@ function createInitialDb(): MockDbState {
       {
         id: IDS.dealerBId,
         name: 'Beta Autos Abuja',
-        business_name: 'Beta Autos Abuja',
         slug: 'beta-autos-abuja',
         city: 'Wuse II',
         state: 'Abuja',
@@ -74,7 +80,6 @@ function createInitialDb(): MockDbState {
       {
         id: IDS.dealerNoPhoneId,
         name: 'Quiet Motors Ikoyi',
-        business_name: 'Quiet Motors Ikoyi',
         slug: 'quiet-motors-ikoyi',
         city: 'Ikoyi',
         state: 'Lagos',
@@ -84,12 +89,31 @@ function createInitialDb(): MockDbState {
         dealer_status: 'approved',
         joined_year: 2025,
       },
+      {
+        id: IDS.dealerProfilePhoneId,
+        name: 'Profile Fallback Autos',
+        slug: 'profile-fallback-autos',
+        city: 'Victoria Island',
+        state: 'Lagos',
+        phone: '',
+        email: 'profile@example.com',
+        is_verified: true,
+        dealer_status: 'approved',
+        joined_year: 2025,
+      },
     ],
     dealer_accounts: [
       { user_id: IDS.dealerAUid, dealer_id: IDS.dealerAId, account_status: 'active' },
       { user_id: IDS.dealerBUid, dealer_id: IDS.dealerBId, account_status: 'active' },
     ],
-    dealer_business_profiles: [],
+    dealer_business_profiles: [
+      {
+        id: 'dbp-1',
+        dealer_id: IDS.dealerProfilePhoneId,
+        trading_name: 'Profile Fallback Autos',
+        contact_phone: '08022223333',
+      },
+    ],
     cars: [
       {
         id: IDS.carAId,
@@ -115,7 +139,6 @@ function createInitialDb(): MockDbState {
         is_featured: false,
         views_count: 15,
         dealer_id: IDS.dealerAId,
-        dealer_name: 'Alpha Motors Lekki',
         created_at: '2026-10-01T10:00:00Z',
         updated_at: '2026-10-01T10:00:00Z',
       },
@@ -143,7 +166,6 @@ function createInitialDb(): MockDbState {
         is_featured: false,
         views_count: 8,
         dealer_id: IDS.dealerNoPhoneId,
-        dealer_name: 'Quiet Motors Ikoyi',
         created_at: '2026-10-02T10:00:00Z',
         updated_at: '2026-10-02T10:00:00Z',
       },
@@ -171,12 +193,11 @@ function createInitialDb(): MockDbState {
         is_featured: false,
         views_count: 42,
         dealer_id: IDS.dealerAId,
-        dealer_name: 'Alpha Motors Lekki',
         created_at: '2026-10-03T10:00:00Z',
         updated_at: '2026-10-03T10:00:00Z',
       },
       {
-        id: IDS.unattributedCarId,
+        id: IDS.carMissingId,
         slug: '2022-kia-sorento-orphan',
         title: '2022 Kia Sorento SX',
         year: 2022,
@@ -199,9 +220,116 @@ function createInitialDb(): MockDbState {
         is_featured: false,
         views_count: 5,
         dealer_id: null,
-        dealer_name: 'Unassigned Partner',
         created_at: '2026-10-04T10:00:00Z',
         updated_at: '2026-10-04T10:00:00Z',
+      },
+      {
+        id: IDS.draftCarId,
+        slug: '2025-mercedes-gle-draft',
+        title: '2025 Mercedes-Benz GLE 450',
+        year: 2025,
+        make: 'Mercedes-Benz',
+        model: 'GLE 450',
+        trim: '4MATIC',
+        body_type: 'SUV',
+        price: 92_000_000,
+        minimum_price: 88_000_000,
+        currency: 'NGN',
+        location: 'Lekki, Lagos',
+        state: 'Lagos',
+        mileage: 1200,
+        condition: 'Brand New',
+        transmission: 'Automatic',
+        fuel_type: 'Petrol',
+        drive_type: 'AWD',
+        status: 'DRAFT',
+        is_verified: false,
+        is_featured: false,
+        views_count: 0,
+        dealer_id: IDS.dealerAId,
+        created_at: '2026-10-05T10:00:00Z',
+        updated_at: '2026-10-05T10:00:00Z',
+      },
+      {
+        id: IDS.legacyTextCarId,
+        slug: '2020-range-rover-velar-textid',
+        title: '2020 Range Rover Velar R-Dynamic',
+        year: 2020,
+        make: 'Land Rover',
+        model: 'Range Rover Velar',
+        trim: 'R-Dynamic',
+        body_type: 'SUV',
+        price: 45_000_000,
+        minimum_price: 42_000_000,
+        currency: 'NGN',
+        location: 'Wuse II, Abuja',
+        state: 'Abuja',
+        mileage: 28000,
+        condition: 'Foreign Used',
+        transmission: 'Automatic',
+        fuel_type: 'Petrol',
+        drive_type: 'AWD',
+        status: 'PUBLISHED',
+        is_verified: true,
+        is_featured: false,
+        views_count: 11,
+        dealer_id: IDS.dealerBId,
+        created_at: '2026-10-06T10:00:00Z',
+        updated_at: '2026-10-06T10:00:00Z',
+      },
+      {
+        id: IDS.orphanRefCarId,
+        slug: '2022-bmw-x5-missing-dealer',
+        title: '2022 BMW X5 xDrive40i',
+        year: 2022,
+        make: 'BMW',
+        model: 'X5',
+        trim: 'xDrive40i',
+        body_type: 'SUV',
+        price: 55_000_000,
+        minimum_price: 52_000_000,
+        currency: 'NGN',
+        location: 'Lekki, Lagos',
+        state: 'Lagos',
+        mileage: 19000,
+        condition: 'Foreign Used',
+        transmission: 'Automatic',
+        fuel_type: 'Petrol',
+        drive_type: 'AWD',
+        status: 'PUBLISHED',
+        is_verified: true,
+        is_featured: false,
+        views_count: 3,
+        dealer_id: 'dlr-nonexistent-999',
+        created_at: '2026-10-07T10:00:00Z',
+        updated_at: '2026-10-07T10:00:00Z',
+      },
+      {
+        id: IDS.carProfilePhoneId,
+        slug: '2024-toyota-prado-profile-phone',
+        title: '2024 Toyota Land Cruiser Prado',
+        year: 2024,
+        make: 'Toyota',
+        model: 'Land Cruiser Prado',
+        trim: 'TX-L',
+        body_type: 'SUV',
+        price: 78_000_000,
+        minimum_price: 74_000_000,
+        currency: 'NGN',
+        location: 'Victoria Island, Lagos',
+        state: 'Lagos',
+        mileage: 4500,
+        condition: 'Foreign Used',
+        transmission: 'Automatic',
+        fuel_type: 'Petrol',
+        drive_type: '4WD',
+        status: 'PUBLISHED',
+        is_verified: true,
+        is_featured: false,
+        views_count: 9,
+        dealer_id: IDS.dealerProfilePhoneId,
+        created_at: '2026-10-08T10:00:00Z',
+        updated_at: '2026-10-08T10:00:00Z',
       },
     ],
     buyer_inquiries: [],
@@ -213,6 +341,14 @@ function createInitialDb(): MockDbState {
     ai_usage_logs: [],
     simulateConsumeRateLimitRpc: true,
     consumeRateLimitDecision: { allowed: true, request_count: 1, remaining: 14 },
+    disabledColumns: {
+      // Authoritative public.cars has NO dealer_name, authoritative public.dealers has NO business_name
+      cars: ['dealer_name'],
+      dealers: ['business_name'],
+      dealer_business_profiles: ['phone'],
+    },
+    disabledTables: [],
+    forcedTableErrors: {},
   };
 }
 
@@ -360,12 +496,21 @@ function installSupabaseFetchMock(dbRef: { current: MockDbState }) {
     const isSingle = (headersObj.accept || '').includes('application/vnd.pgrst.object+json');
     const selectParam = url.searchParams.get('select');
 
-    const rows =
-      table === 'public_cars'
-        ? db.cars.filter((c) => c.status === 'PUBLISHED')
-        : table === 'public_dealers'
-        ? db.dealers
-        : (db as any)[table] || null;
+    if (db.forcedTableErrors[table]) {
+      const forced = db.forcedTableErrors[table];
+      return new Response(
+        JSON.stringify({ code: forced.code, message: forced.message }),
+        { status: forced.status || 500, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    const rows = db.disabledTables.includes(table)
+      ? null
+      : table === 'public_cars'
+      ? db.cars.filter((c) => c.status === 'PUBLISHED')
+      : table === 'public_dealers'
+      ? db.dealers
+      : (db as any)[table] || null;
 
     if (!rows) {
       return new Response(
@@ -375,6 +520,26 @@ function installSupabaseFetchMock(dbRef: { current: MockDbState }) {
     }
 
     if (method === 'GET') {
+      // Strictly simulate Postgres 42703 errors when querying nonexistent/disabled columns
+      const disabledForTable = new Set(db.disabledColumns[table] || []);
+      if (selectParam && selectParam.trim() !== '*' && disabledForTable.size > 0) {
+        const requested = selectParam
+          .split(',')
+          .map((s) => s.trim())
+          .filter((s) => s && !s.includes('('));
+        for (const col of requested) {
+          if (disabledForTable.has(col)) {
+            return new Response(
+              JSON.stringify({
+                code: '42703',
+                message: `column ${table}.${col} does not exist`,
+              }),
+              { status: 400, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+        }
+      }
+
       const filtered = applyFilters(rows, url.searchParams).map((r) => projectColumns(r, selectParam, db));
       if (isSingle) {
         return new Response(JSON.stringify(filtered[0] ?? null), {
@@ -441,6 +606,19 @@ function installSupabaseFetchMock(dbRef: { current: MockDbState }) {
       });
     }
 
+    if (method === 'DELETE') {
+      const toRemove = new Set(applyFilters(rows, url.searchParams));
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        if (toRemove.has(rows[i])) {
+          rows.splice(i, 1);
+        }
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
     return new Response(JSON.stringify({}), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
@@ -471,11 +649,11 @@ async function runTests() {
       const listRes = await fetch(`${baseUrl}/api/cars`);
       assert.equal(listRes.status, 200);
       const listBody = await listRes.json();
-      assert.equal(listBody.cars.length, 3, 'Marketplace list should only return PUBLISHED vehicles');
+      assert.equal(listBody.cars.length, 6, 'Marketplace list should only return PUBLISHED vehicles');
       assert.equal(
-        listBody.cars.some((c: any) => c.id === IDS.soldCarId),
+        listBody.cars.some((c: any) => c.id === IDS.soldCarId || c.id === IDS.draftCarId),
         false,
-        'SOLD cars must remain excluded from /api/cars browse feed'
+        'SOLD and DRAFT cars must remain excluded from /api/cars browse feed'
       );
       const rawListJson = JSON.stringify(listBody);
       assert.equal(rawListJson.includes('22500000'), false, 'minimum_price must never leak publicly');
@@ -495,7 +673,7 @@ async function runTests() {
 
     // 2. Action 1: Reveal Phone Number (owning dealer resolution, fail-closed unattributed car, missing phone honesty, SOLD lockout, rate limits)
     {
-      const unattributedRes = await fetch(`${baseUrl}/api/cars/${IDS.unattributedCarId}/reveal-phone`, {
+      const unattributedRes = await fetch(`${baseUrl}/api/cars/${IDS.carMissingId}/reveal-phone`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
@@ -879,6 +1057,198 @@ async function runTests() {
       );
 
       console.log('✓ Test 5 passed: Private minimum_price bounds (<= price), cross-dealer lock, public isolation & anti-AI approval check');
+    }
+
+    // 6. Comprehensive Regression Suite for Production Repair:
+    //    - ID (UUID + text ID) and slug lookups
+    //    - Missing optional columns (minimum_price, make, model, body_type) + title fallback
+    //    - Secondary dealer_business_profiles phone fallback
+    //    - DRAFT vehicle rejection & missing dealer rejection
+    //    - Database query failures returning 503 (never 404)
+    //    - Missing service-role config returning 503 (never anon fallback)
+    //    - Negotiation persistence failure returning 503 + cleaning up buyer_inquiries (no fake 201 in memory)
+    {
+      // 6a. Lookup by UUID ID and non-UUID TEXT ID on WhatsApp + Bargain with AI
+      const waByUuid = await fetch(`${baseUrl}/api/cars/${IDS.carAId}/whatsapp-contact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(waByUuid.status, 200);
+      const waByUuidBody = await waByUuid.json();
+      assert.ok(waByUuidBody.whatsappUrl.startsWith('https://wa.me/2348031234567?text='));
+
+      const waByTextId = await fetch(`${baseUrl}/api/cars/${IDS.legacyTextCarId}/whatsapp-contact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(waByTextId.status, 200);
+      const waByTextBody = await waByTextId.json();
+      assert.ok(waByTextBody.whatsappUrl.startsWith('https://wa.me/2348099988877?text='));
+
+      // 6b. Secondary dealer_business_profiles phone fallback when dealers.phone is empty
+      const waProfileFallback = await fetch(`${baseUrl}/api/cars/${IDS.carProfilePhoneId}/whatsapp-contact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(waProfileFallback.status, 200);
+      const waProfileBody = await waProfileFallback.json();
+      assert.equal(waProfileBody.available, true);
+      assert.ok(waProfileBody.whatsappUrl.startsWith('https://wa.me/2348022223333?text='));
+
+      // 6c. Missing optional columns (minimum_price, make, model, body_type) do NOT break resolution and safely use car.title
+      dbRef.current.disabledColumns.cars = ['dealer_name', 'minimum_price', 'make', 'model', 'body_type'];
+      const waNoOptional = await fetch(`${baseUrl}/api/cars/2024-lexus-rx350-alpha/whatsapp-contact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(waNoOptional.status, 200, 'Missing optional columns on cars must degrade gracefully');
+      const waNoOptionalBody = await waNoOptional.json();
+      assert.ok(
+        waNoOptionalBody.prefilledMessage.includes('2024 Lexus RX 350 F Sport'),
+        'Should safely fall back to car.title instead of bare year when make/model are absent'
+      );
+
+      const startNoOptional = await fetch(`${baseUrl}/api/negotiations/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          carIdOrSlug: '2024-lexus-rx350-alpha',
+          buyerName: 'Adaeze Obi',
+          buyerEmail: 'adaeze@example.com',
+          initialOffer: 23_500_000,
+        }),
+      });
+      assert.equal(startNoOptional.status, 201, 'Bargain with AI must succeed even when optional columns are absent');
+      const startNoOptBody = await startNoOptional.json();
+      assert.equal(startNoOptBody.negotiation.carTitle, '2024 Lexus RX 350 F Sport');
+
+      const contNoOptional = await fetch(`${baseUrl}/api/negotiations/${startNoOptBody.negotiation.id}/message`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionSecret: startNoOptBody.sessionSecret,
+          offerAmount: 24_000_000,
+        }),
+      });
+      assert.equal(contNoOptional.status, 200, 'Negotiation continuation must resolve car without optional columns');
+      dbRef.current.disabledColumns.cars = ['dealer_name'];
+
+      // 6d. DRAFT vehicle and nonexistent dealer_id reference reject with distinct error codes
+      const draftWaRes = await fetch(`${baseUrl}/api/cars/${IDS.draftCarId}/whatsapp-contact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(draftWaRes.status, 404);
+      assert.equal((await draftWaRes.json()).code, 'VEHICLE_UNAVAILABLE');
+
+      const draftNegRes = await fetch(`${baseUrl}/api/negotiations/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          carIdOrSlug: IDS.draftCarId,
+          buyerName: 'Buyer Draft',
+          buyerEmail: 'draft@example.com',
+        }),
+      });
+      assert.equal(draftNegRes.status, 404);
+      assert.equal((await draftNegRes.json()).code, 'VEHICLE_UNAVAILABLE');
+
+      const orphanDealerWa = await fetch(`${baseUrl}/api/cars/${IDS.orphanRefCarId}/whatsapp-contact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(orphanDealerWa.status, 404);
+      assert.equal((await orphanDealerWa.json()).code, 'DEALER_UNAVAILABLE');
+
+      // 6e. Database query errors (cars or dealers) return 503 DATABASE_ERROR, NEVER 404
+      dbRef.current.forcedTableErrors.cars = { code: '42501', message: 'permission denied for table cars', status: 403 };
+      const carsDbErrRes = await fetch(`${baseUrl}/api/cars/2024-lexus-rx350-alpha/whatsapp-contact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(carsDbErrRes.status, 503, 'Cars DB error must return 503, not 404');
+      assert.equal((await carsDbErrRes.json()).code, 'DATABASE_ERROR');
+      delete dbRef.current.forcedTableErrors.cars;
+
+      dbRef.current.forcedTableErrors.dealers = { code: '42501', message: 'permission denied for table dealers', status: 403 };
+      const dealersDbErrRes = await fetch(`${baseUrl}/api/negotiations/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          carIdOrSlug: IDS.carAId,
+          buyerName: 'Chidi Nnadi',
+          buyerEmail: 'chidi@example.com',
+        }),
+      });
+      assert.equal(dealersDbErrRes.status, 503, 'Dealers DB error must return 503, not 404');
+      assert.equal((await dealersDbErrRes.json()).code, 'DATABASE_ERROR');
+      delete dbRef.current.forcedTableErrors.dealers;
+
+      // 6f. Missing negotiation persistence tables return 503 and roll back buyer_inquiries (no fake 201 in-memory store)
+      const prevInqCount = dbRef.current.buyer_inquiries.length;
+      dbRef.current.disabledTables = ['vehicle_negotiations'];
+      const missingTableNegRes = await fetch(`${baseUrl}/api/negotiations/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          carIdOrSlug: IDS.carAId,
+          buyerName: 'Sadiq Bello',
+          buyerEmail: 'sadiq@example.com',
+          initialOffer: 23_000_000,
+        }),
+      });
+      assert.equal(
+        missingTableNegRes.status,
+        503,
+        'Missing vehicle_negotiations table must return 503 instead of pretending 201 success in memory'
+      );
+      assert.equal((await missingTableNegRes.json()).code, 'NEGOTIATION_STORAGE_UNAVAILABLE');
+      assert.equal(
+        dbRef.current.buyer_inquiries.length,
+        prevInqCount,
+        'Failed negotiation creation must roll back newly inserted buyer_inquiries lead'
+      );
+      dbRef.current.disabledTables = [];
+
+      // 6g. Missing SUPABASE_SERVICE_ROLE_KEY returns 503 (never silently falls back to anon client)
+      const savedServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+      process.env.SUPABASE_SERVICE_ROLE_KEY = '';
+      try {
+        const waNoSvcKey = await fetch(`${baseUrl}/api/cars/2024-lexus-rx350-alpha/whatsapp-contact`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        assert.equal(waNoSvcKey.status, 503);
+        const waNoSvcBody = await waNoSvcKey.json();
+        assert.equal(
+          JSON.stringify(waNoSvcBody).includes(String(savedServiceKey)),
+          false,
+          '503 payload must never expose secret key material'
+        );
+
+        const negNoSvcKey = await fetch(`${baseUrl}/api/negotiations/start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            carIdOrSlug: IDS.carAId,
+            buyerName: 'Kemi Fashola',
+            buyerEmail: 'kemi@example.com',
+          }),
+        });
+        assert.equal(negNoSvcKey.status, 503);
+      } finally {
+        process.env.SUPABASE_SERVICE_ROLE_KEY = savedServiceKey;
+      }
+
+      console.log('✓ Test 6 passed: ID/slug lookups, schema fallbacks, DRAFT/orphan handling, 503 DB/config errors, and atomic negotiation persistence');
     }
   } finally {
     resetRateLimitDbBackoff();

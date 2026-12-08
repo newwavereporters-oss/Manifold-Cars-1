@@ -7,7 +7,7 @@ import {
   runStructuredJsonResponse,
   sanitizeOpenAiError,
 } from '../lib/openai.js';
-import { getSupabaseAdminClient, getSupabaseClient } from '../lib/supabaseServer.js';
+import { getSupabaseAdminClient } from '../lib/supabaseServer.js';
 import {
   AuthenticatedRequest,
   optionalAuth,
@@ -111,11 +111,16 @@ export function buildVehicleWhatsAppMessage(params: {
   title?: string | null;
   listingUrl?: string | null;
 }): string {
-  const makeModel = [params.year, params.make, params.model]
-    .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
-    .join(' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const hasMakeOrModel = Boolean(
+    (params.make && String(params.make).trim()) || (params.model && String(params.model).trim())
+  );
+  const makeModel = hasMakeOrModel
+    ? [params.year, params.make, params.model]
+        .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    : '';
 
   const label = makeModel || String(params.title || 'vehicle').trim();
   const baseMessage = `Hello, I found your ${label} on MANIFOLD. I am interested in this vehicle and would like to know more.`;
@@ -153,96 +158,24 @@ function resolveSafeListingUrl(req: Request, rawCandidate: unknown, slug: string
   return `/cars/${encodeURIComponent(slug)}`;
 }
 
-async function resolveTargetCarAndDealer(
-  db: any,
-  slugOrId: string
-): Promise<{
-  status: 'ok' | 'not_found' | 'sold' | 'unavailable';
-  car?: any;
-  dealer?: { id: string; name: string; phone: string | null };
-}> {
-  const cleanKey = String(slugOrId || '').trim();
-  if (!cleanKey) return { status: 'not_found' };
+const CORE_CAR_SELECT_COLUMNS = [
+  'id',
+  'slug',
+  'title',
+  'year',
+  'trim',
+  'condition',
+  'mileage',
+  'transmission',
+  'fuel_type',
+  'location',
+  'state',
+  'price',
+  'status',
+  'dealer_id',
+] as const;
 
-  const baseSelect =
-    'id, slug, title, year, make, model, trim, body_type, condition, mileage, transmission, fuel_type, location, state, price, minimum_price, status, dealer_id, dealer_name';
-  const fallbackSelect =
-    'id, slug, title, year, make, model, trim, body_type, condition, mileage, transmission, fuel_type, location, state, price, status, dealer_id, dealer_name';
-
-  let carQuery = db.from('cars').select(baseSelect);
-  carQuery = UUID_REGEX.test(cleanKey) ? carQuery.eq('id', cleanKey) : carQuery.eq('slug', cleanKey);
-  let { data: carRow, error: carErr } = await carQuery.maybeSingle();
-
-  if (carErr && (carErr.code === '42703' || String(carErr.message || '').includes('minimum_price'))) {
-    let retryQuery = db.from('cars').select(fallbackSelect);
-    retryQuery = UUID_REGEX.test(cleanKey) ? retryQuery.eq('id', cleanKey) : retryQuery.eq('slug', cleanKey);
-    const retryRes = await retryQuery.maybeSingle();
-    carRow = retryRes.data;
-    carErr = retryRes.error;
-  }
-
-  if (carErr || !carRow) {
-    return { status: 'not_found' };
-  }
-
-  const upperStatus = String(carRow.status || '').trim().toUpperCase();
-  if (upperStatus === 'SOLD') {
-    return { status: 'sold', car: carRow };
-  }
-  if (upperStatus !== 'PUBLISHED') {
-    return { status: 'unavailable', car: carRow };
-  }
-
-  // Fail closed when a vehicle has no authoritative owning dealership
-  const dealerId = carRow.dealer_id ? String(carRow.dealer_id).trim() : '';
-  if (!dealerId) {
-    return { status: 'unavailable', car: carRow };
-  }
-
-  let dealerName = String(carRow.dealer_name || 'Partner Dealership');
-  let rawPhone: string | null = null;
-
-  const { data: dealerRow } = await db
-    .from('dealers')
-    .select('id, business_name, name, phone')
-    .eq('id', dealerId)
-    .maybeSingle();
-
-  if (!dealerRow) {
-    return { status: 'unavailable', car: carRow };
-  }
-
-  dealerName = String(dealerRow.business_name || dealerRow.name || dealerName);
-  if (typeof dealerRow.phone === 'string' && dealerRow.phone.trim()) {
-    rawPhone = dealerRow.phone.trim();
-  }
-
-  if (!rawPhone) {
-    try {
-      const { data: profileRow } = await db
-        .from('dealer_business_profiles')
-        .select('phone, contact_phone')
-        .eq('dealer_id', dealerId)
-        .maybeSingle();
-      const candidate = profileRow?.phone || profileRow?.contact_phone;
-      if (typeof candidate === 'string' && candidate.trim()) {
-        rawPhone = candidate.trim();
-      }
-    } catch {
-      // Optional secondary profile table fallback
-    }
-  }
-
-  return {
-    status: 'ok',
-    car: carRow,
-    dealer: {
-      id: dealerId,
-      name: dealerName,
-      phone: rawPhone,
-    },
-  };
-}
+const OPTIONAL_CAR_SELECT_COLUMNS = ['minimum_price', 'make', 'model', 'body_type'] as const;
 
 function isMissingTableError(err: any): boolean {
   if (!err) return false;
@@ -260,7 +193,218 @@ function isMissingColumnError(err: any): boolean {
   if (!err) return false;
   const code = String(err.code || '').toUpperCase();
   const msg = String(err.message || '').toLowerCase();
-  return code === '42703' || code === 'PGRST204' || msg.includes('column');
+  return code === '42703' || code === 'PGRST204' || (msg.includes('column') && msg.includes('does not exist'));
+}
+
+function extractMissingColumnName(err: any): string | null {
+  if (!err) return null;
+  const msg = String(err.message || '');
+  const pgMatch = msg.match(/column\s+(?:[a-z0-9_]+\.)?"?([a-z0-9_]+)"?\s+does not exist/i);
+  if (pgMatch?.[1]) return pgMatch[1].toLowerCase();
+  const pgrstMatch = msg.match(/Could not find the '([a-z0-9_]+)' column/i);
+  if (pgrstMatch?.[1]) return pgrstMatch[1].toLowerCase();
+  return null;
+}
+
+function requireServiceRoleClient(res: Response, context: string) {
+  const adminDb = getSupabaseAdminClient();
+  if (!adminDb) {
+    console.error(
+      `[MANIFOLD BuyerEngagement] Missing required server configuration (SUPABASE_URL / VITE_SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY) for ${context}.`
+    );
+    res.status(503).json({
+      error: 'Vehicle engagement service is temporarily unavailable due to missing server configuration.',
+      code: 'SERVICE_CONFIGURATION_ERROR',
+    });
+    return null;
+  }
+  return adminDb;
+}
+
+export type ResolveTargetResult =
+  | {
+      status: 'ok';
+      car: any;
+      dealer: { id: string; name: string; phone: string | null };
+    }
+  | { status: 'not_found' }
+  | { status: 'sold'; car: any }
+  | { status: 'unpublished'; car: any }
+  | { status: 'dealer_unavailable'; car: any }
+  | { status: 'db_error'; errorCode?: string };
+
+async function runCarLookupWithOptionalColumnFallback(
+  db: any,
+  field: 'id' | 'slug',
+  value: string,
+  initialCols: string[]
+): Promise<{ data: any; error: any; resolvedCols: string[] }> {
+  let cols = [...initialCols];
+  let result: any = { data: null, error: null };
+
+  for (let attempt = 0; attempt < OPTIONAL_CAR_SELECT_COLUMNS.length + 2; attempt += 1) {
+    result = await db.from('cars').select(cols.join(', ')).eq(field, value).maybeSingle();
+    if (!result.error) {
+      return { data: result.data, error: null, resolvedCols: cols };
+    }
+
+    if (String(result.error.code || '').toUpperCase() === '22P02' && field === 'id') {
+      // Non-UUID value queried against UUID id column during slug fallback -> treat as not found
+      return { data: null, error: null, resolvedCols: cols };
+    }
+
+    if (!isMissingColumnError(result.error)) {
+      return { data: null, error: result.error, resolvedCols: cols };
+    }
+
+    const missingCol = extractMissingColumnName(result.error);
+    const optionalSet = new Set<string>(OPTIONAL_CAR_SELECT_COLUMNS);
+
+    if (missingCol && optionalSet.has(missingCol) && cols.includes(missingCol)) {
+      cols = cols.filter((c) => c !== missingCol);
+      continue;
+    }
+
+    const strippedToCore = cols.filter((c) => !optionalSet.has(c));
+    if (strippedToCore.length < cols.length) {
+      cols = strippedToCore;
+      continue;
+    }
+
+    return { data: null, error: result.error, resolvedCols: cols };
+  }
+
+  return { data: null, error: result.error, resolvedCols: cols };
+}
+
+export async function resolveTargetCarAndDealer(
+  db: any,
+  slugOrId: string
+): Promise<ResolveTargetResult> {
+  const cleanKey = String(slugOrId || '').trim();
+  if (!cleanKey) return { status: 'not_found' };
+
+  const isUuid = UUID_REGEX.test(cleanKey);
+  const initialCols = [...CORE_CAR_SELECT_COLUMNS, ...OPTIONAL_CAR_SELECT_COLUMNS];
+
+  const primaryField: 'id' | 'slug' = isUuid ? 'id' : 'slug';
+  const secondaryField: 'id' | 'slug' = isUuid ? 'slug' : 'id';
+
+  let lookup = await runCarLookupWithOptionalColumnFallback(db, primaryField, cleanKey, initialCols);
+  if (!lookup.error && !lookup.data) {
+    lookup = await runCarLookupWithOptionalColumnFallback(db, secondaryField, cleanKey, lookup.resolvedCols);
+  }
+
+  if (lookup.error) {
+    console.error('[MANIFOLD BuyerEngagement] Vehicle lookup query failed', {
+      slugOrId: cleanKey,
+      code: lookup.error.code || null,
+      message: lookup.error.message || 'unknown_error',
+    });
+    return {
+      status: 'db_error',
+      errorCode: lookup.error.code ? String(lookup.error.code) : undefined,
+    };
+  }
+
+  const carRow = lookup.data;
+  if (!carRow) {
+    return { status: 'not_found' };
+  }
+
+  const upperStatus = String(carRow.status || '').trim().toUpperCase();
+  if (upperStatus === 'SOLD') {
+    return { status: 'sold', car: carRow };
+  }
+  if (upperStatus !== 'PUBLISHED') {
+    return { status: 'unpublished', car: carRow };
+  }
+
+  // Fail closed when a vehicle has no authoritative owning dealership
+  const dealerId = carRow.dealer_id ? String(carRow.dealer_id).trim() : '';
+  if (!dealerId) {
+    console.warn('[MANIFOLD BuyerEngagement] Published vehicle missing owning dealer_id', {
+      carId: carRow.id,
+      slug: carRow.slug || null,
+    });
+    return { status: 'dealer_unavailable', car: carRow };
+  }
+
+  const { data: dealerRow, error: dealerErr } = await db
+    .from('dealers')
+    .select('id, name, phone')
+    .eq('id', dealerId)
+    .maybeSingle();
+
+  if (dealerErr) {
+    console.error('[MANIFOLD BuyerEngagement] Owning dealer lookup query failed', {
+      carId: carRow.id,
+      dealerId,
+      code: dealerErr.code || null,
+      message: dealerErr.message || 'unknown_error',
+    });
+    return {
+      status: 'db_error',
+      errorCode: dealerErr.code ? String(dealerErr.code) : undefined,
+    };
+  }
+
+  if (!dealerRow) {
+    console.warn('[MANIFOLD BuyerEngagement] Owning dealer record not found in public.dealers', {
+      carId: carRow.id,
+      dealerId,
+    });
+    return { status: 'dealer_unavailable', car: carRow };
+  }
+
+  const dealerName =
+    typeof dealerRow.name === 'string' && dealerRow.name.trim()
+      ? dealerRow.name.trim()
+      : 'Partner Dealership';
+
+  let rawPhone: string | null =
+    typeof dealerRow.phone === 'string' && dealerRow.phone.trim() ? dealerRow.phone.trim() : null;
+
+  if (!rawPhone) {
+    for (const profileSelect of ['phone, contact_phone', 'phone', 'contact_phone']) {
+      try {
+        const { data: profileRow, error: profileErr } = await db
+          .from('dealer_business_profiles')
+          .select(profileSelect)
+          .eq('dealer_id', dealerId)
+          .maybeSingle();
+
+        if (!profileErr) {
+          const candidate = profileRow?.phone || profileRow?.contact_phone;
+          if (typeof candidate === 'string' && candidate.trim()) {
+            rawPhone = candidate.trim();
+          }
+          break;
+        }
+
+        if (!isMissingColumnError(profileErr) && !isMissingTableError(profileErr)) {
+          console.warn('[MANIFOLD BuyerEngagement] Secondary dealer_business_profiles lookup error', {
+            dealerId,
+            code: profileErr.code || null,
+            message: profileErr.message || 'unknown_error',
+          });
+          break;
+        }
+      } catch {
+        break;
+      }
+    }
+  }
+
+  return {
+    status: 'ok',
+    car: carRow,
+    dealer: {
+      id: dealerId,
+      name: dealerName,
+      phone: rawPhone,
+    },
+  };
 }
 
 async function recordPhoneRevealEvent(
@@ -385,9 +529,16 @@ interface StoredNegotiationRecord {
   updated_at: string;
 }
 
-const fallbackNegotiationsStore = new Map<string, StoredNegotiationRecord>();
-const fallbackMessagesStore = new Map<string, NegotiationMessage[]>();
-const fallbackOffersStore = new Map<string, NegotiationOfferEntry[]>();
+class NegotiationPersistenceError extends Error {
+  statusCode: number;
+  code: string;
+
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
 
 const NEGOTIATION_READ_COLUMNS =
   'id, car_id, dealer_id, inquiry_id, buyer_name, buyer_email, buyer_phone, asking_price, latest_offer_amount, dealer_counter_amount, agreed_price, status, ai_summary, dealer_decision_note, decided_by_user_id, decided_at, created_at, updated_at';
@@ -549,8 +700,15 @@ async function generateAiNegotiationTurn(params: {
   db: any;
   userId?: string | null;
 }): Promise<{ reply: string; summary: string; usedOpenAi: boolean }> {
+  const hasMakeOrModel = Boolean(
+    (params.car.make && String(params.car.make).trim()) ||
+      (params.car.model && String(params.car.model).trim())
+  );
   const vehicleTitle =
-    `${params.car.year || ''} ${params.car.make || ''} ${params.car.model || ''}`.trim() || params.car.title;
+    (hasMakeOrModel
+      ? `${params.car.year || ''} ${params.car.make || ''} ${params.car.model || ''}`.trim()
+      : '') ||
+    String(params.car.title || 'Verified Vehicle').trim();
   const askingPrice = Number(params.car.price) || 0;
   const askingFormatted = formatNaira(askingPrice);
   const anchorFormatted = formatNaira(params.posture.safeAnchorSuggestion);
@@ -764,9 +922,6 @@ async function createNegotiationWithChildren(
   }
 
   record.offers = offersList;
-  fallbackNegotiationsStore.set(record.id, record);
-  fallbackMessagesStore.set(record.id, [...record.messages_json]);
-  fallbackOffersStore.set(record.id, [...offersList]);
 
   const baseRow: Record<string, unknown> = {
     id: record.id,
@@ -798,8 +953,24 @@ async function createNegotiationWithChildren(
   }
 
   if (parentErr) {
-    if (isMissingTableError(parentErr)) return;
-    throw new Error(parentErr.message || 'Unable to create negotiation session.');
+    console.error('[MANIFOLD BuyerEngagement] Failed to insert vehicle_negotiations row', {
+      negotiationId: record.id,
+      carId: record.car_id,
+      code: parentErr.code || null,
+      message: parentErr.message || 'unknown_error',
+    });
+    if (isMissingTableError(parentErr)) {
+      throw new NegotiationPersistenceError(
+        503,
+        'NEGOTIATION_STORAGE_UNAVAILABLE',
+        'Negotiation service storage is not initialized. Please try again later.'
+      );
+    }
+    throw new NegotiationPersistenceError(
+      502,
+      'NEGOTIATION_CREATE_FAILED',
+      'Unable to persist negotiation session.'
+    );
   }
 
   if (initialMessages.length > 0) {
@@ -815,15 +986,47 @@ async function createNegotiationWithChildren(
       created_at: m.createdAt,
     }));
     const { error: msgErr } = await db.from('vehicle_negotiation_messages').insert(msgRows);
-    if (msgErr && !isMissingTableError(msgErr)) {
-      throw new Error(msgErr.message || 'Unable to store negotiation transcript.');
+    if (msgErr) {
+      console.error('[MANIFOLD BuyerEngagement] Failed to store initial negotiation messages', {
+        negotiationId: record.id,
+        code: msgErr.code || null,
+        message: msgErr.message || 'unknown_error',
+      });
+      try {
+        await db.from('vehicle_negotiations').delete().eq('id', record.id);
+      } catch {
+        // Best-effort cleanup
+      }
+      throw new NegotiationPersistenceError(
+        isMissingTableError(msgErr) ? 503 : 502,
+        isMissingTableError(msgErr) ? 'NEGOTIATION_STORAGE_UNAVAILABLE' : 'NEGOTIATION_MESSAGE_FAILED',
+        isMissingTableError(msgErr)
+          ? 'Negotiation message storage is not initialized. Please try again later.'
+          : 'Unable to store negotiation transcript.'
+      );
     }
   }
 
   if (offersList.length > 0) {
     const { error: offerErr } = await db.from('vehicle_negotiation_offers').insert(offersList[0]);
-    if (offerErr && !isMissingTableError(offerErr)) {
-      throw new Error(offerErr.message || 'Unable to record opening offer.');
+    if (offerErr) {
+      console.error('[MANIFOLD BuyerEngagement] Failed to record opening negotiation offer', {
+        negotiationId: record.id,
+        code: offerErr.code || null,
+        message: offerErr.message || 'unknown_error',
+      });
+      try {
+        await db.from('vehicle_negotiations').delete().eq('id', record.id);
+      } catch {
+        // Best-effort cleanup
+      }
+      throw new NegotiationPersistenceError(
+        isMissingTableError(offerErr) ? 503 : 502,
+        isMissingTableError(offerErr) ? 'NEGOTIATION_STORAGE_UNAVAILABLE' : 'NEGOTIATION_OFFER_FAILED',
+        isMissingTableError(offerErr)
+          ? 'Negotiation offer ledger is not initialized. Please try again later.'
+          : 'Unable to record opening offer.'
+      );
     }
   }
 }
@@ -854,7 +1057,7 @@ async function appendNegotiationTurnWithChildren(
 ): Promise<void> {
   const { updatedRecord, newMessages, newOffer } = params;
 
-  const existingOffers = [...(updatedRecord.offers || fallbackOffersStore.get(updatedRecord.id) || [])];
+  const existingOffers = [...(updatedRecord.offers || [])];
   let createdOfferEntry: NegotiationOfferEntry | null = null;
   if (newOffer) {
     const resolvedAt =
@@ -884,9 +1087,6 @@ async function appendNegotiationTurnWithChildren(
   }
 
   updatedRecord.offers = existingOffers;
-  fallbackNegotiationsStore.set(updatedRecord.id, updatedRecord);
-  fallbackMessagesStore.set(updatedRecord.id, [...updatedRecord.messages_json]);
-  fallbackOffersStore.set(updatedRecord.id, existingOffers);
 
   const mutablePatch: Record<string, unknown> = {
     latest_offer_amount: updatedRecord.latest_offer_amount,
@@ -906,8 +1106,18 @@ async function appendNegotiationTurnWithChildren(
     .eq('id', updatedRecord.id);
 
   if (updateErr) {
-    if (isMissingTableError(updateErr)) return;
-    throw new Error(updateErr.message || 'Unable to update negotiation session.');
+    console.error('[MANIFOLD BuyerEngagement] Failed to update vehicle_negotiations row', {
+      negotiationId: updatedRecord.id,
+      code: updateErr.code || null,
+      message: updateErr.message || 'unknown_error',
+    });
+    throw new NegotiationPersistenceError(
+      isMissingTableError(updateErr) ? 503 : 502,
+      isMissingTableError(updateErr) ? 'NEGOTIATION_STORAGE_UNAVAILABLE' : 'NEGOTIATION_UPDATE_FAILED',
+      isMissingTableError(updateErr)
+        ? 'Negotiation service storage is unavailable.'
+        : 'Unable to update negotiation session.'
+    );
   }
 
   if (newMessages.length > 0) {
@@ -923,8 +1133,17 @@ async function appendNegotiationTurnWithChildren(
       created_at: m.createdAt,
     }));
     const { error: msgErr } = await db.from('vehicle_negotiation_messages').insert(msgRows);
-    if (msgErr && !isMissingTableError(msgErr)) {
-      throw new Error(msgErr.message || 'Unable to append negotiation messages.');
+    if (msgErr) {
+      console.error('[MANIFOLD BuyerEngagement] Failed to append negotiation messages', {
+        negotiationId: updatedRecord.id,
+        code: msgErr.code || null,
+        message: msgErr.message || 'unknown_error',
+      });
+      throw new NegotiationPersistenceError(
+        isMissingTableError(msgErr) ? 503 : 502,
+        isMissingTableError(msgErr) ? 'NEGOTIATION_STORAGE_UNAVAILABLE' : 'NEGOTIATION_MESSAGE_FAILED',
+        'Unable to append negotiation messages.'
+      );
     }
   }
 
@@ -938,15 +1157,33 @@ async function appendNegotiationTurnWithChildren(
       .eq('negotiation_id', updatedRecord.id)
       .in('status', ['pending', 'countered']);
 
-    if (supErrRes.error && !isMissingTableError(supErrRes.error)) {
-      throw new Error(supErrRes.error.message || 'Unable to update prior offer status.');
+    if (supErrRes.error) {
+      console.error('[MANIFOLD BuyerEngagement] Failed to supersede prior negotiation offers', {
+        negotiationId: updatedRecord.id,
+        code: supErrRes.error.code || null,
+        message: supErrRes.error.message || 'unknown_error',
+      });
+      throw new NegotiationPersistenceError(
+        isMissingTableError(supErrRes.error) ? 503 : 502,
+        isMissingTableError(supErrRes.error) ? 'NEGOTIATION_STORAGE_UNAVAILABLE' : 'NEGOTIATION_OFFER_FAILED',
+        'Unable to update prior offer status.'
+      );
     }
 
     const { error: insOfferErr } = await db
       .from('vehicle_negotiation_offers')
       .insert(createdOfferEntry);
-    if (insOfferErr && !isMissingTableError(insOfferErr)) {
-      throw new Error(insOfferErr.message || 'Unable to store offer ledger entry.');
+    if (insOfferErr) {
+      console.error('[MANIFOLD BuyerEngagement] Failed to store negotiation offer ledger entry', {
+        negotiationId: updatedRecord.id,
+        code: insOfferErr.code || null,
+        message: insOfferErr.message || 'unknown_error',
+      });
+      throw new NegotiationPersistenceError(
+        isMissingTableError(insOfferErr) ? 503 : 502,
+        isMissingTableError(insOfferErr) ? 'NEGOTIATION_STORAGE_UNAVAILABLE' : 'NEGOTIATION_OFFER_FAILED',
+        'Unable to store offer ledger entry.'
+      );
     }
   }
 }
@@ -969,7 +1206,18 @@ async function hydrateNegotiationsWithChildren(
       .in('negotiation_id', ids)
       .order('created_at', { ascending: true });
 
-    if (!msgRes.error && Array.isArray(msgRes.data)) {
+    if (msgRes.error) {
+      console.error('[MANIFOLD BuyerEngagement] Failed to load negotiation messages', {
+        code: msgRes.error.code || null,
+        message: msgRes.error.message || 'unknown_error',
+      });
+      throw new NegotiationPersistenceError(
+        isMissingTableError(msgRes.error) ? 503 : 502,
+        isMissingTableError(msgRes.error) ? 'NEGOTIATION_STORAGE_UNAVAILABLE' : 'NEGOTIATION_READ_FAILED',
+        'Unable to load negotiation transcript.'
+      );
+    }
+    if (Array.isArray(msgRes.data)) {
       for (const m of msgRes.data) {
         const negId = String(m.negotiation_id);
         const list = messagesByNeg.get(negId) || [];
@@ -984,7 +1232,18 @@ async function hydrateNegotiationsWithChildren(
       .in('negotiation_id', ids)
       .order('created_at', { ascending: false });
 
-    if (!offerRes.error && Array.isArray(offerRes.data)) {
+    if (offerRes.error) {
+      console.error('[MANIFOLD BuyerEngagement] Failed to load negotiation offers', {
+        code: offerRes.error.code || null,
+        message: offerRes.error.message || 'unknown_error',
+      });
+      throw new NegotiationPersistenceError(
+        isMissingTableError(offerRes.error) ? 503 : 502,
+        isMissingTableError(offerRes.error) ? 'NEGOTIATION_STORAGE_UNAVAILABLE' : 'NEGOTIATION_READ_FAILED',
+        'Unable to load negotiation offer history.'
+      );
+    }
+    if (Array.isArray(offerRes.data)) {
       for (const o of offerRes.data) {
         const negId = String(o.negotiation_id);
         const list = offersByNeg.get(negId) || [];
@@ -998,11 +1257,8 @@ async function hydrateNegotiationsWithChildren(
     const negId = String(row.id);
     const { session_secret_hash, ...rest } = row;
     const hydratedMessages =
-      messagesByNeg.get(negId) ??
-      (Array.isArray(row.messages_json) && row.messages_json.length > 0
-        ? row.messages_json
-        : fallbackMessagesStore.get(negId) || []);
-    const hydratedOffers = offersByNeg.get(negId) ?? fallbackOffersStore.get(negId) ?? [];
+      messagesByNeg.get(negId) ?? (Array.isArray(row.messages_json) ? row.messages_json : []);
+    const hydratedOffers = offersByNeg.get(negId) ?? [];
 
     return {
       ...rest,
@@ -1013,11 +1269,16 @@ async function hydrateNegotiationsWithChildren(
   });
 }
 
+type LoadNegotiationResult =
+  | { status: 'ok'; record: StoredNegotiationRecord }
+  | { status: 'not_found' }
+  | { status: 'db_error'; statusCode: number; code: string; message: string };
+
 async function loadNegotiationRecord(
   db: any,
   id: string,
   includeSecret = true
-): Promise<StoredNegotiationRecord | null> {
+): Promise<LoadNegotiationResult> {
   const selectCols = includeSecret ? NEGOTIATION_AUTH_COLUMNS : NEGOTIATION_READ_COLUMNS;
   const { data, error } = await db
     .from('vehicle_negotiations')
@@ -1025,20 +1286,46 @@ async function loadNegotiationRecord(
     .eq('id', id)
     .maybeSingle();
 
-  if (!error && data) {
+  if (error) {
+    console.error('[MANIFOLD BuyerEngagement] Failed to load vehicle_negotiations record', {
+      negotiationId: id,
+      code: error.code || null,
+      message: error.message || 'unknown_error',
+    });
+    return {
+      status: 'db_error',
+      statusCode: isMissingTableError(error) ? 503 : 502,
+      code: isMissingTableError(error) ? 'NEGOTIATION_STORAGE_UNAVAILABLE' : 'DATABASE_ERROR',
+      message: isMissingTableError(error)
+        ? 'Negotiation service storage is not initialized. Please try again later.'
+        : 'Unable to retrieve negotiation session due to a database error.',
+    };
+  }
+
+  if (!data) {
+    return { status: 'not_found' };
+  }
+
+  try {
     const hydrated = await hydrateNegotiationsWithChildren(db, [data], includeSecret);
-    return hydrated[0] || null;
+    if (!hydrated[0]) return { status: 'not_found' };
+    return { status: 'ok', record: hydrated[0] };
+  } catch (err: any) {
+    if (err instanceof NegotiationPersistenceError) {
+      return {
+        status: 'db_error',
+        statusCode: err.statusCode,
+        code: err.code,
+        message: err.message,
+      };
+    }
+    return {
+      status: 'db_error',
+      statusCode: 502,
+      code: 'DATABASE_ERROR',
+      message: 'Unable to retrieve negotiation session details.',
+    };
   }
-
-  if (error && !isMissingTableError(error)) {
-    return null;
-  }
-
-  const fb = fallbackNegotiationsStore.get(id) || null;
-  if (!fb) return null;
-  if (includeSecret) return fb;
-  const { session_secret_hash: _ssh, ...safe } = fb;
-  return safe as StoredNegotiationRecord;
 }
 
 // ==============================================================================
@@ -1052,13 +1339,17 @@ carBuyerEngagementRouter.post(
   optionalAuth,
   phoneRevealLimiter,
   async (req: AuthenticatedRequest, res: Response) => {
-    const db = getSupabaseAdminClient() ?? getSupabaseClient();
-    if (!db) {
-      res.status(503).json({ error: 'Vehicle contact service is temporarily unavailable.' });
-      return;
-    }
+    const db = requireServiceRoleClient(res, 'POST /api/cars/:slugOrId/reveal-phone');
+    if (!db) return;
 
     const resolved = await resolveTargetCarAndDealer(db, req.params.slugOrId);
+    if (resolved.status === 'db_error') {
+      res.status(503).json({
+        error: 'Vehicle contact service is temporarily unavailable. Please try again shortly.',
+        code: 'DATABASE_ERROR',
+      });
+      return;
+    }
     if (resolved.status === 'sold') {
       res.status(409).json({
         error: 'This vehicle has been marked as SOLD. Direct dealer contact is disabled.',
@@ -1067,8 +1358,22 @@ carBuyerEngagementRouter.post(
       });
       return;
     }
-    if (resolved.status !== 'ok' || !resolved.car || !resolved.dealer) {
-      res.status(404).json({ error: 'Vehicle listing not found or unavailable.' });
+    if (resolved.status === 'not_found') {
+      res.status(404).json({ error: 'Vehicle listing not found.', code: 'VEHICLE_NOT_FOUND' });
+      return;
+    }
+    if (resolved.status === 'unpublished') {
+      res.status(404).json({
+        error: 'This vehicle listing is not currently published or available.',
+        code: 'VEHICLE_UNAVAILABLE',
+      });
+      return;
+    }
+    if (resolved.status === 'dealer_unavailable') {
+      res.status(404).json({
+        error: 'Dealership contact details are unavailable for this vehicle.',
+        code: 'DEALER_UNAVAILABLE',
+      });
       return;
     }
 
@@ -1109,13 +1414,17 @@ carBuyerEngagementRouter.post(
   optionalAuth,
   phoneRevealLimiter,
   async (req: AuthenticatedRequest, res: Response) => {
-    const db = getSupabaseAdminClient() ?? getSupabaseClient();
-    if (!db) {
-      res.status(503).json({ error: 'WhatsApp contact service is temporarily unavailable.' });
-      return;
-    }
+    const db = requireServiceRoleClient(res, 'POST /api/cars/:slugOrId/whatsapp-contact');
+    if (!db) return;
 
     const resolved = await resolveTargetCarAndDealer(db, req.params.slugOrId);
+    if (resolved.status === 'db_error') {
+      res.status(503).json({
+        error: 'WhatsApp contact service is temporarily unavailable. Please try again shortly.',
+        code: 'DATABASE_ERROR',
+      });
+      return;
+    }
     if (resolved.status === 'sold') {
       res.status(409).json({
         error: 'This vehicle has been marked as SOLD. WhatsApp contact is disabled.',
@@ -1124,8 +1433,22 @@ carBuyerEngagementRouter.post(
       });
       return;
     }
-    if (resolved.status !== 'ok' || !resolved.car || !resolved.dealer) {
-      res.status(404).json({ error: 'Vehicle listing not found or unavailable.' });
+    if (resolved.status === 'not_found') {
+      res.status(404).json({ error: 'Vehicle listing not found.', code: 'VEHICLE_NOT_FOUND' });
+      return;
+    }
+    if (resolved.status === 'unpublished') {
+      res.status(404).json({
+        error: 'This vehicle listing is not currently published or available.',
+        code: 'VEHICLE_UNAVAILABLE',
+      });
+      return;
+    }
+    if (resolved.status === 'dealer_unavailable') {
+      res.status(404).json({
+        error: 'Dealership contact details are unavailable for this vehicle.',
+        code: 'DEALER_UNAVAILABLE',
+      });
       return;
     }
 
@@ -1210,13 +1533,17 @@ negotiationsRouter.post(
       return;
     }
 
-    const db = getSupabaseAdminClient() ?? getSupabaseClient();
-    if (!db) {
-      res.status(503).json({ error: 'Negotiation service is temporarily unavailable.' });
-      return;
-    }
+    const db = requireServiceRoleClient(res, 'POST /api/negotiations/start');
+    if (!db) return;
 
     const resolved = await resolveTargetCarAndDealer(db, parsed.data.carIdOrSlug);
+    if (resolved.status === 'db_error') {
+      res.status(503).json({
+        error: 'Negotiation service is temporarily unavailable. Please try again shortly.',
+        code: 'DATABASE_ERROR',
+      });
+      return;
+    }
     if (resolved.status === 'sold') {
       res.status(409).json({
         error: 'This vehicle has been marked as SOLD and is no longer open for negotiation.',
@@ -1225,8 +1552,22 @@ negotiationsRouter.post(
       });
       return;
     }
-    if (resolved.status !== 'ok' || !resolved.car || !resolved.dealer) {
-      res.status(404).json({ error: 'Vehicle listing not found or unavailable.' });
+    if (resolved.status === 'not_found') {
+      res.status(404).json({ error: 'Vehicle listing not found.', code: 'VEHICLE_NOT_FOUND' });
+      return;
+    }
+    if (resolved.status === 'unpublished') {
+      res.status(404).json({
+        error: 'This vehicle listing is not currently open for negotiation.',
+        code: 'VEHICLE_UNAVAILABLE',
+      });
+      return;
+    }
+    if (resolved.status === 'dealer_unavailable') {
+      res.status(404).json({
+        error: 'Dealership details are unavailable for this vehicle.',
+        code: 'DEALER_UNAVAILABLE',
+      });
       return;
     }
 
@@ -1248,10 +1589,15 @@ negotiationsRouter.post(
         }`
       : `AI Bargaining Lead started${parsed.data.message ? ` · "${parsed.data.message}"` : ''}`;
 
+    const carDisplayTitle =
+      car.title ||
+      [car.year, car.make, car.model].filter(Boolean).join(' ') ||
+      'Verified Vehicle';
+
     const inquiryInsert: Record<string, unknown> = {
       id: inquiryId,
       car_id: car.id,
-      car_title: car.title || `${car.year} ${car.make} ${car.model}`,
+      car_title: carDisplayTitle,
       car_price: askingPrice,
       dealer_id: dealerId,
       full_name: parsed.data.buyerName,
@@ -1273,7 +1619,7 @@ negotiationsRouter.post(
       const legacyInsert = {
         id: inquiryId,
         car_id: car.id,
-        car_title: car.title || `${car.year} ${car.make} ${car.model}`,
+        car_title: carDisplayTitle,
         car_price: askingPrice,
         full_name: parsed.data.buyerName,
         phone_number: parsed.data.buyerPhone || '',
@@ -1290,7 +1636,16 @@ negotiationsRouter.post(
     }
 
     if (inqErr) {
-      res.status(502).json({ error: `Unable to register buyer lead: ${inqErr.message}` });
+      console.error('[MANIFOLD BuyerEngagement] Failed to register buyer_inquiries row', {
+        carId: car.id,
+        dealerId,
+        code: inqErr.code || null,
+        message: inqErr.message || 'unknown_error',
+      });
+      res.status(isMissingTableError(inqErr) ? 503 : 502).json({
+        error: 'Unable to register buyer inquiry right now. Please try again shortly.',
+        code: isMissingTableError(inqErr) ? 'DATABASE_STORAGE_UNAVAILABLE' : 'INQUIRY_CREATE_FAILED',
+      });
       return;
     }
 
@@ -1351,7 +1706,7 @@ negotiationsRouter.post(
     const record: StoredNegotiationRecord = {
       id: negotiationId,
       car_id: String(car.id),
-      car_title: String(car.title || `${car.year} ${car.make} ${car.model}`),
+      car_title: String(carDisplayTitle),
       dealer_id: dealerId,
       inquiry_id: inquiryId,
       buyer_name: parsed.data.buyerName,
@@ -1386,7 +1741,19 @@ negotiationsRouter.post(
           : null,
       });
     } catch (saveErr: any) {
-      res.status(502).json({ error: saveErr?.message || 'Unable to store negotiation session.' });
+      try {
+        await db.from('buyer_inquiries').delete().eq('id', inquiryId);
+      } catch {
+        // Best-effort cleanup so failed negotiations do not leave orphaned leads
+      }
+      const statusCode =
+        saveErr instanceof NegotiationPersistenceError ? saveErr.statusCode : 502;
+      const errCode =
+        saveErr instanceof NegotiationPersistenceError ? saveErr.code : 'NEGOTIATION_CREATE_FAILED';
+      res.status(statusCode).json({
+        error: saveErr?.message || 'Unable to store negotiation session.',
+        code: errCode,
+      });
       return;
     }
 
@@ -1417,17 +1784,19 @@ negotiationsRouter.post(
       return;
     }
 
-    const db = getSupabaseAdminClient() ?? getSupabaseClient();
-    if (!db) {
-      res.status(503).json({ error: 'Negotiation service is temporarily unavailable.' });
-      return;
-    }
+    const db = requireServiceRoleClient(res, 'POST /api/negotiations/:id/message');
+    if (!db) return;
 
-    const record = await loadNegotiationRecord(db, negotiationId, true);
-    if (!record) {
-      res.status(404).json({ error: 'Negotiation session not found.' });
+    const loadRes = await loadNegotiationRecord(db, negotiationId, true);
+    if (loadRes.status === 'db_error') {
+      res.status(loadRes.statusCode).json({ error: loadRes.message, code: loadRes.code });
       return;
     }
+    if (loadRes.status === 'not_found') {
+      res.status(404).json({ error: 'Negotiation session not found.', code: 'NEGOTIATION_NOT_FOUND' });
+      return;
+    }
+    const record = loadRes.record;
 
     if (!verifySessionSecret(parsed.data.sessionSecret, record.session_secret_hash || '')) {
       res.status(403).json({ error: 'Unauthorized negotiation session token.' });
@@ -1443,6 +1812,13 @@ negotiationsRouter.post(
     }
 
     const resolved = await resolveTargetCarAndDealer(db, record.car_id);
+    if (resolved.status === 'db_error') {
+      res.status(503).json({
+        error: 'Vehicle verification is temporarily unavailable. Please try again shortly.',
+        code: 'DATABASE_ERROR',
+      });
+      return;
+    }
     if (resolved.status === 'sold') {
       res.status(409).json({
         error: 'This vehicle has been marked as SOLD and is no longer open for negotiation.',
@@ -1451,8 +1827,16 @@ negotiationsRouter.post(
       });
       return;
     }
-    if (resolved.status !== 'ok' || !resolved.car || !resolved.dealer) {
-      res.status(404).json({ error: 'Target vehicle is no longer available.' });
+    if (resolved.status === 'not_found' || resolved.status === 'unpublished' || resolved.status === 'dealer_unavailable') {
+      res.status(404).json({
+        error: 'Target vehicle is no longer available.',
+        code:
+          resolved.status === 'not_found'
+            ? 'VEHICLE_NOT_FOUND'
+            : resolved.status === 'dealer_unavailable'
+            ? 'DEALER_UNAVAILABLE'
+            : 'VEHICLE_UNAVAILABLE',
+      });
       return;
     }
 
@@ -1591,11 +1975,12 @@ dealerNegotiationsRouter.get(
   standardApiLimiter,
   async (req: AuthenticatedRequest, res: Response) => {
     const dealerId = req.auth?.dealerId;
-    const db = getSupabaseAdminClient() ?? req.auth?.supabase;
-    if (!dealerId || !db) {
+    if (!dealerId) {
       res.status(403).json({ error: 'Approved dealership authorization required.' });
       return;
     }
+    const db = requireServiceRoleClient(res, 'GET /api/dealer/negotiations');
+    if (!db) return;
 
     const { data, error } = await db
       .from('vehicle_negotiations')
@@ -1603,19 +1988,27 @@ dealerNegotiationsRouter.get(
       .eq('dealer_id', dealerId)
       .order('updated_at', { ascending: false });
 
+    if (error) {
+      console.error('[MANIFOLD BuyerEngagement] Dealer negotiations list failed', {
+        dealerId,
+        code: error.code || null,
+        message: error.message || 'unknown_error',
+      });
+      res.status(isMissingTableError(error) ? 503 : 502).json({
+        error: isMissingTableError(error)
+          ? 'Negotiation storage service is unavailable.'
+          : 'Unable to load negotiations.',
+        code: isMissingTableError(error) ? 'NEGOTIATION_STORAGE_UNAVAILABLE' : 'DATABASE_ERROR',
+      });
+      return;
+    }
+
     let rows: StoredNegotiationRecord[] = [];
-    if (!error && Array.isArray(data)) {
-      rows = await hydrateNegotiationsWithChildren(db, data, false);
-    } else if (!error || isMissingTableError(error)) {
-      rows = Array.from(fallbackNegotiationsStore.values())
-        .filter((n) => String(n.dealer_id) === String(dealerId))
-        .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
-        .map((n) => {
-          const { session_secret_hash: _ssh, ...safe } = n;
-          return safe as StoredNegotiationRecord;
-        });
-    } else {
-      res.status(502).json({ error: `Unable to load negotiations: ${error.message}` });
+    try {
+      rows = await hydrateNegotiationsWithChildren(db, Array.isArray(data) ? data : [], false);
+    } catch (err: any) {
+      const statusCode = err instanceof NegotiationPersistenceError ? err.statusCode : 502;
+      res.status(statusCode).json({ error: err?.message || 'Unable to load negotiation details.' });
       return;
     }
 
@@ -1665,12 +2058,12 @@ dealerNegotiationsRouter.patch(
     const negotiationId = String(req.params.id || '').trim();
     const dealerId = req.auth?.dealerId;
     const userId = req.auth?.user?.id;
-    const db = getSupabaseAdminClient() ?? req.auth?.supabase;
-
-    if (!dealerId || !userId || !db) {
+    if (!dealerId || !userId) {
       res.status(403).json({ error: 'Approved dealership authorization required.' });
       return;
     }
+    const db = requireServiceRoleClient(res, 'PATCH /api/dealer/negotiations/:id/decision');
+    if (!db) return;
 
     const parsed = DealerDecisionSchema.safeParse(req.body);
     if (!negotiationId || !parsed.success) {
@@ -1683,11 +2076,16 @@ dealerNegotiationsRouter.patch(
       return;
     }
 
-    const existing = await loadNegotiationRecord(db, negotiationId, false);
-    if (!existing) {
+    const existingRes = await loadNegotiationRecord(db, negotiationId, false);
+    if (existingRes.status === 'db_error') {
+      res.status(existingRes.statusCode).json({ error: existingRes.message, code: existingRes.code });
+      return;
+    }
+    if (existingRes.status === 'not_found') {
       res.status(404).json({ error: 'Negotiation session not found.' });
       return;
     }
+    const existing = existingRes.record;
     if (String(existing.dealer_id) !== String(dealerId)) {
       res.status(403).json({ error: 'Unauthorized: Negotiation belongs to another dealership.' });
       return;
@@ -1838,29 +2236,34 @@ adminNegotiationsRouter.get(
   requireAdmin,
   standardApiLimiter,
   async (req: AuthenticatedRequest, res: Response) => {
-    const db = getSupabaseAdminClient() ?? req.auth?.supabase;
-    if (!db) {
-      res.status(503).json({ error: 'Database service unavailable.' });
-      return;
-    }
+    const db = requireServiceRoleClient(res, 'GET /api/admin/negotiations');
+    if (!db) return;
 
     const { data, error } = await db
       .from('vehicle_negotiations')
       .select(NEGOTIATION_READ_COLUMNS)
       .order('updated_at', { ascending: false });
 
+    if (error) {
+      console.error('[MANIFOLD BuyerEngagement] Admin negotiations list failed', {
+        code: error.code || null,
+        message: error.message || 'unknown_error',
+      });
+      res.status(isMissingTableError(error) ? 503 : 502).json({
+        error: isMissingTableError(error)
+          ? 'Negotiation storage service is unavailable.'
+          : 'Unable to load negotiations.',
+        code: isMissingTableError(error) ? 'NEGOTIATION_STORAGE_UNAVAILABLE' : 'DATABASE_ERROR',
+      });
+      return;
+    }
+
     let rows: StoredNegotiationRecord[] = [];
-    if (!error && Array.isArray(data)) {
-      rows = await hydrateNegotiationsWithChildren(db, data, false);
-    } else if (!error || isMissingTableError(error)) {
-      rows = Array.from(fallbackNegotiationsStore.values())
-        .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
-        .map((n) => {
-          const { session_secret_hash: _ssh, ...safe } = n;
-          return safe as StoredNegotiationRecord;
-        });
-    } else {
-      res.status(502).json({ error: `Unable to load negotiations: ${error.message}` });
+    try {
+      rows = await hydrateNegotiationsWithChildren(db, Array.isArray(data) ? data : [], false);
+    } catch (err: any) {
+      const statusCode = err instanceof NegotiationPersistenceError ? err.statusCode : 502;
+      res.status(statusCode).json({ error: err?.message || 'Unable to load negotiation details.' });
       return;
     }
 
@@ -1883,8 +2286,15 @@ adminNegotiationsRouter.get(
 
     const dealersRes =
       dealerIds.length > 0
-        ? await db.from('dealers').select('id, business_name, name, city, state').in('id', dealerIds)
-        : { data: [] };
+        ? await db.from('dealers').select('id, name, city, state').in('id', dealerIds)
+        : { data: [], error: null };
+
+    if ((dealersRes as any)?.error) {
+      console.warn('[MANIFOLD BuyerEngagement] Admin negotiations dealer lookup error', {
+        code: (dealersRes as any).error.code || null,
+        message: (dealersRes as any).error.message || 'unknown_error',
+      });
+    }
 
     const carMap = new Map<string, any>();
     for (const c of carRows) {
@@ -1907,7 +2317,7 @@ adminNegotiationsRouter.get(
           car_slug: car?.slug || '',
           car_status: car?.status || 'PUBLISHED',
           minimum_price: car?.minimum_price ?? null,
-          dealer_name: dealer?.business_name || dealer?.name || 'Dealership',
+          dealer_name: dealer?.name || 'Dealership',
           dealer_location: [dealer?.city, dealer?.state].filter(Boolean).join(', '),
         };
       }),
