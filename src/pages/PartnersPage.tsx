@@ -22,6 +22,7 @@ import gwagonBannerImg from '../assets/images/dark_gwagon_dusk_banner_1791137913
 import { EcosystemGrid } from '../components/EcosystemGrid';
 import { PARTNERSHIP_WHATSAPP_URL } from '../constants/ecosystem';
 import { usePageSeo } from '../utils/seo';
+import { getStaticRouteSeo } from '../utils/seoSchema';
 
 interface PartnersPageProps {
   navigate: (route: string) => void;
@@ -149,11 +150,7 @@ const PARTNER_CATEGORIES = [
 ];
 
 export const PartnersPage: React.FC<PartnersPageProps> = ({ navigate }) => {
-  usePageSeo({
-    title: 'MANIFOLD Partnerships | Build the Future of Automotive Services',
-    description:
-      'Explore partnership and investment opportunities with MANIFOLD Auto Ecosystem, connecting vehicle discovery, automotive services, vehicle security, and interactive automotive experiences.',
-  });
+  usePageSeo(getStaticRouteSeo('/partners'));
 
   const scrollToEcosystem = () => {
     const el = document.getElementById('ecosystem');
@@ -170,6 +167,10 @@ export const PartnersPage: React.FC<PartnersPageProps> = ({ navigate }) => {
           <img
             src={gwagonBannerImg}
             alt="MANIFOLD Auto Ecosystem Partner Showcase"
+            width={1600}
+            height={900}
+            loading="eager"
+            decoding="async"
             className="w-full h-full object-cover object-center brightness-45"
           />
           <div className="absolute inset-0 bg-gradient-to-r from-[#071A2B] via-[#071A2B]/90 to-[#071A2B]/70" />
@@ -234,6 +235,10 @@ export const PartnersPage: React.FC<PartnersPageProps> = ({ navigate }) => {
                   <img
                     src={pavilionShowcaseImg}
                     alt="MANIFOLD Connected Automotive Showroom and Interactive Ecosystem"
+                    width={960}
+                    height={600}
+                    loading="lazy"
+                    decoding="async"
                     className="w-full h-full object-cover"
                   />
                 </div>

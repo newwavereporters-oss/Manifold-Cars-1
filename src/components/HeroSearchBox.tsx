@@ -1,45 +1,69 @@
-import React, { useState, useEffect } from 'react';
-import { Search, SlidersHorizontal, ChevronDown, CheckCircle2 } from 'lucide-react';
-import { NIGERIAN_LOCATIONS } from '../data/brandsAndTypes';
-import { CarBrand } from '../types';
+import React, { useState, useEffect, useMemo } from 'react';
+import { Search, ChevronDown, MapPin, SlidersHorizontal, Sparkles } from 'lucide-react';
+import { BODY_TYPES, NIGERIAN_LOCATIONS } from '../data/brandsAndTypes';
+import { BodyTypeCategory, Car, CarBrand } from '../types';
 import { brandService } from '../services/brandService';
+import { categoryService } from '../services/categoryService';
 import { modelService } from '../services/modelService';
 
+export interface HeroSearchFilters {
+  make: string;
+  model: string;
+  location: string;
+  minPrice: number | '';
+  maxPrice: number | '';
+  bodyType: string;
+}
+
 interface HeroSearchBoxProps {
-  onSearch: (filters: {
-    make: string;
-    model: string;
-    location: string;
-    minPrice: number | '';
-    maxPrice: number | '';
-  }) => void;
+  cars?: Car[];
+  onSearch: (filters: HeroSearchFilters) => void;
   onOpenAdvancedSearch: () => void;
   navigate: (route: string) => void;
 }
 
+const BUDGET_OPTIONS = [
+  { value: '', label: 'Any Budget', minPrice: '' as const, maxPrice: '' as const },
+  { value: 'under-10m', label: 'Under ₦10m', minPrice: '' as const, maxPrice: 10000000 },
+  { value: '10m-25m', label: '₦10m – ₦25m', minPrice: 10000000, maxPrice: 25000000 },
+  { value: '25m-50m', label: '₦25m – ₦50m', minPrice: 25000000, maxPrice: 50000000 },
+  { value: '50m-100m', label: '₦50m – ₦100m', minPrice: 50000000, maxPrice: 100000000 },
+  { value: '100m-plus', label: '₦100m+', minPrice: 100000000, maxPrice: '' as const },
+];
+
 export const HeroSearchBox: React.FC<HeroSearchBoxProps> = ({
+  cars = [],
   onSearch,
   onOpenAdvancedSearch,
   navigate,
 }) => {
-  const [activeTab, setActiveTab] = useState<'buy' | 'hunt' | 'sell'>('buy');
   const [selectedMake, setSelectedMake] = useState<string>('');
   const [selectedModel, setSelectedModel] = useState<string>('');
+  const [selectedBudget, setSelectedBudget] = useState<string>('');
+  const [selectedBodyType, setSelectedBodyType] = useState<string>('');
   const [selectedLocation, setSelectedLocation] = useState<string>('');
-  const [minPrice, setMinPrice] = useState<number | ''>('');
-  const [maxPrice, setMaxPrice] = useState<number | ''>('');
 
   const [brands, setBrands] = useState<CarBrand[]>(() =>
     brandService.getBrandsSync().filter((b) => b.is_active !== false)
   );
-  const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [bodyTypes, setBodyTypes] = useState<BodyTypeCategory[]>(() => {
+    const syncTypes = categoryService.getBodyTypesSync().filter((t) => t.is_active !== false);
+    return syncTypes.length > 0 ? syncTypes : (BODY_TYPES as unknown as BodyTypeCategory[]);
+  });
+  const [serviceModels, setServiceModels] = useState<string[]>([]);
 
   useEffect(() => {
     let mounted = true;
     brandService
       .getActiveBrands()
       .then((data) => {
-        if (mounted) setBrands(data);
+        if (mounted && data.length > 0) setBrands(data);
+      })
+      .catch(() => {});
+    categoryService
+      .getActiveBodyTypes()
+      .then((data) => {
+        if (mounted && data.length > 0) setBodyTypes(data);
       })
       .catch(() => {});
     return () => {
@@ -50,20 +74,22 @@ export const HeroSearchBox: React.FC<HeroSearchBoxProps> = ({
   useEffect(() => {
     let mounted = true;
     if (!selectedMake) {
-      setAvailableModels([]);
+      setServiceModels([]);
       return;
     }
-    const currentBrand = brands.find((b) => b.name === selectedMake);
+    const currentBrand = brands.find(
+      (b) => b.name.toLowerCase() === selectedMake.toLowerCase()
+    );
     modelService
       .getModelsByBrand(selectedMake)
       .then((list) => {
         if (mounted) {
-          setAvailableModels(list.length > 0 ? list : currentBrand?.popular_models || []);
+          setServiceModels(list.length > 0 ? list : currentBrand?.popular_models || []);
         }
       })
       .catch(() => {
         if (mounted) {
-          setAvailableModels(currentBrand?.popular_models || []);
+          setServiceModels(currentBrand?.popular_models || []);
         }
       });
     return () => {
@@ -71,250 +97,237 @@ export const HeroSearchBox: React.FC<HeroSearchBoxProps> = ({
     };
   }, [selectedMake, brands]);
 
-  const handleMakeChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
-    setSelectedMake(e.target.value);
-    setSelectedModel('');
-  };
+  const makeOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    brands.forEach((b) => {
+      if (b.name?.trim()) map.set(b.name.trim().toLowerCase(), b.name.trim());
+    });
+    cars.forEach((c) => {
+      if (c.make?.trim()) map.set(c.make.trim().toLowerCase(), c.make.trim());
+    });
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
+  }, [brands, cars]);
 
-  const handlePrimaryAction = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (activeTab === 'buy') {
-      onSearch({
-        make: selectedMake,
-        model: selectedModel,
-        location: selectedLocation === 'All Locations' ? '' : selectedLocation,
-        minPrice,
-        maxPrice,
+  const modelOptions = useMemo(() => {
+    if (!selectedMake) return [];
+    const map = new Map<string, string>();
+    serviceModels.forEach((m) => {
+      if (m?.trim()) map.set(m.trim().toLowerCase(), m.trim());
+    });
+    cars
+      .filter((c) => c.make?.trim().toLowerCase() === selectedMake.trim().toLowerCase())
+      .forEach((c) => {
+        if (c.model?.trim()) map.set(c.model.trim().toLowerCase(), c.model.trim());
       });
-    } else if (activeTab === 'hunt') {
-      navigate('/car-hunt');
-    } else if (activeTab === 'sell') {
-      navigate('/sell-a-car');
-    }
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
+  }, [selectedMake, serviceModels, cars]);
+
+  const locationOptions = useMemo(() => {
+    const set = new Set<string>(
+      NIGERIAN_LOCATIONS.filter((l) => l !== 'All Locations')
+    );
+    cars.forEach((c) => {
+      const loc = (c.location || c.state || '').trim();
+      if (loc) set.add(loc);
+    });
+    return Array.from(set);
+  }, [cars]);
+
+  const bodyTypeOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    bodyTypes.forEach((bt) => {
+      if (bt.name?.trim()) map.set(bt.name.trim().toLowerCase(), bt.name.trim());
+    });
+    cars.forEach((c) => {
+      if (c.body_type?.trim()) map.set(c.body_type.trim().toLowerCase(), c.body_type.trim());
+    });
+    return Array.from(map.values());
+  }, [bodyTypes, cars]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const budget = BUDGET_OPTIONS.find((b) => b.value === selectedBudget);
+    onSearch({
+      make: selectedMake,
+      model: selectedModel,
+      location: selectedLocation === 'All Locations' ? '' : selectedLocation,
+      minPrice: budget?.minPrice ?? '',
+      maxPrice: budget?.maxPrice ?? '',
+      bodyType: selectedBodyType,
+    });
   };
 
   return (
-    <div className="w-full max-w-5xl mx-auto bg-white rounded-xl shadow-2xl border border-gray-100 overflow-hidden transform -translate-y-6 md:-translate-y-12 relative z-20">
-      {/* Top Tabs */}
-      <div className="flex border-b border-gray-200 bg-gray-50/70 overflow-x-auto no-scrollbar">
-        <button
-          type="button"
-          onClick={() => setActiveTab('buy')}
-          className={`shrink-0 px-4 sm:px-6 py-3 sm:py-3.5 text-xs sm:text-sm font-bold tracking-wider uppercase transition-colors relative whitespace-nowrap ${
-            activeTab === 'buy'
-              ? 'text-[#071A2B] bg-white border-r border-gray-200'
-              : 'text-gray-500 hover:text-gray-900 hover:bg-gray-100/50'
-          }`}
-        >
-          <span>Buy a Car</span>
-          {activeTab === 'buy' && (
-            <span className="absolute bottom-0 left-0 right-0 h-[2.5px] bg-[#EF233C]" />
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveTab('hunt')}
-          className={`shrink-0 px-4 sm:px-6 py-3 sm:py-3.5 text-xs sm:text-sm font-bold tracking-wider uppercase transition-colors relative whitespace-nowrap ${
-            activeTab === 'hunt'
-              ? 'text-[#071A2B] bg-white border-x border-gray-200'
-              : 'text-gray-500 hover:text-gray-900 hover:bg-gray-100/50'
-          }`}
-        >
-          <span>Car Hunt (Let Us Find)</span>
-          {activeTab === 'hunt' && (
-            <span className="absolute bottom-0 left-0 right-0 h-[2.5px] bg-[#EF233C]" />
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveTab('sell')}
-          className={`shrink-0 px-4 sm:px-6 py-3 sm:py-3.5 text-xs sm:text-sm font-bold tracking-wider uppercase transition-colors relative whitespace-nowrap ${
-            activeTab === 'sell'
-              ? 'text-[#071A2B] bg-white border-l border-gray-200'
-              : 'text-gray-500 hover:text-gray-900 hover:bg-gray-100/50'
-          }`}
-        >
-          <span>Sell a Car</span>
-          {activeTab === 'sell' && (
-            <span className="absolute bottom-0 left-0 right-0 h-[2.5px] bg-[#EF233C]" />
-          )}
-        </button>
-      </div>
-
-      {/* Main Content Area */}
-      <div className="p-4 sm:p-6 lg:p-7">
-        {activeTab === 'buy' ? (
-          <form onSubmit={handlePrimaryAction}>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5 items-end">
-              {/* Make */}
-              <div className="flex flex-col">
-                <label className="text-[11px] font-bold text-gray-500 uppercase tracking-wider mb-1.5">
-                  Make
-                </label>
-                <div className="relative">
-                  <select
-                    value={selectedMake}
-                    onChange={handleMakeChange}
-                    className="w-full h-11 px-3 bg-gray-50 border border-gray-200 rounded text-sm text-gray-900 font-medium focus:bg-white focus:border-[#071A2B] focus:ring-1 focus:ring-[#071A2B] outline-none transition appearance-none cursor-pointer"
-                  >
-                    <option value="">Any Make</option>
-                    {brands.map((brand) => (
-                      <option key={brand.id} value={brand.name}>
-                        {brand.name}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown className="w-4 h-4 text-gray-400 absolute right-3 top-3.5 pointer-events-none" />
-                </div>
-              </div>
-
-              {/* Model */}
-              <div className="flex flex-col">
-                <label className="text-[11px] font-bold text-gray-500 uppercase tracking-wider mb-1.5">
-                  Model
-                </label>
-                <div className="relative">
-                  <select
-                    value={selectedModel}
-                    onChange={(e) => setSelectedModel(e.target.value)}
-                    disabled={!selectedMake}
-                    className="w-full h-11 px-3 bg-gray-50 border border-gray-200 rounded text-sm text-gray-900 font-medium focus:bg-white focus:border-[#071A2B] focus:ring-1 focus:ring-[#071A2B] outline-none transition appearance-none cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                  >
-                    <option value="">{selectedMake ? 'Any Model' : 'Select Make First'}</option>
-                    {availableModels.map((model) => (
-                      <option key={model} value={model}>
-                        {model}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown className="w-4 h-4 text-gray-400 absolute right-3 top-3.5 pointer-events-none" />
-                </div>
-              </div>
-
-              {/* Location */}
-              <div className="flex flex-col">
-                <label className="text-[11px] font-bold text-gray-500 uppercase tracking-wider mb-1.5">
-                  Location
-                </label>
-                <div className="relative">
-                  <select
-                    value={selectedLocation}
-                    onChange={(e) => setSelectedLocation(e.target.value)}
-                    className="w-full h-11 px-3 bg-gray-50 border border-gray-200 rounded text-sm text-gray-900 font-medium focus:bg-white focus:border-[#071A2B] focus:ring-1 focus:ring-[#071A2B] outline-none transition appearance-none cursor-pointer"
-                  >
-                    <option value="">Any Location</option>
-                    {NIGERIAN_LOCATIONS.filter((l) => l !== 'All Locations').map((loc) => (
-                      <option key={loc} value={loc}>
-                        {loc}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown className="w-4 h-4 text-gray-400 absolute right-3 top-3.5 pointer-events-none" />
-                </div>
-              </div>
-
-              {/* Price Range: Min & Max */}
-              <div className="flex flex-col">
-                <label className="text-[11px] font-bold text-gray-500 uppercase tracking-wider mb-1.5">
-                  Max Price
-                </label>
-                <div className="relative">
-                  <select
-                    value={maxPrice}
-                    onChange={(e) =>
-                      setMaxPrice(e.target.value === '' ? '' : Number(e.target.value))
-                    }
-                    className="w-full h-11 px-3 bg-gray-50 border border-gray-200 rounded text-sm text-gray-900 font-medium focus:bg-white focus:border-[#071A2B] focus:ring-1 focus:ring-[#071A2B] outline-none transition appearance-none cursor-pointer"
-                  >
-                    <option value="">Any Price</option>
-                    <option value="20000000">Up to ₦20,000,000</option>
-                    <option value="30000000">Up to ₦30,000,000</option>
-                    <option value="40000000">Up to ₦40,000,000</option>
-                    <option value="60000000">Up to ₦60,000,000</option>
-                    <option value="80000000">Up to ₦80,000,000</option>
-                    <option value="150000000">Up to ₦150,000,000</option>
-                  </select>
-                  <ChevronDown className="w-4 h-4 text-gray-400 absolute right-3 top-3.5 pointer-events-none" />
-                </div>
-              </div>
-
-              {/* Search Button (Red) */}
-              <button
-                type="submit"
-                className="w-full h-11 bg-[#EF233C] hover:bg-[#d91b32] text-white text-sm font-bold uppercase tracking-wider rounded flex items-center justify-center gap-2 shadow-sm hover:shadow-red-500/20 transition-all duration-150 transform hover:-translate-y-0.5 active:translate-y-0"
-              >
-                <Search className="w-4 h-4" />
-                <span>Search Cars</span>
-              </button>
-            </div>
-
-            {/* Bottom Row: Natural Language AI Search + Advanced Search trigger */}
-            <div className="mt-4 pt-3 border-t border-gray-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={onOpenAdvancedSearch}
-                  className="inline-flex items-center gap-1.5 text-gray-600 hover:text-[#071A2B] font-semibold transition-colors group cursor-pointer"
-                >
-                  <SlidersHorizontal className="w-3.5 h-3.5 text-[#EF233C] group-hover:rotate-45 transition-transform" />
-                  <span>Advanced Search (Body type, Year, Mileage)</span>
-                  <ChevronDown className="w-3.5 h-3.5 text-gray-400 group-hover:translate-y-0.5 transition-transform" />
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => navigate('/cars?ai=Tokunbo%20SUV%20under%2045M%20Lagos')}
-                className="inline-flex items-center gap-1.5 text-[#071A2B] hover:text-[#EF233C] font-bold transition-colors cursor-pointer"
-              >
-                <span className="px-1.5 py-0.5 rounded bg-red-50 text-[#EF233C] text-[10px] font-extrabold uppercase">
-                  AI &amp; Voice
-                </span>
-                <span>Search by natural language or microphone →</span>
-              </button>
-            </div>
-          </form>
-        ) : activeTab === 'hunt' ? (
-          <div className="flex flex-col md:flex-row items-center justify-between gap-6 py-2">
-            <div className="space-y-1">
-              <h3 className="text-lg font-bold text-[#071A2B] font-display">
-                Can't find your specific dream car?
-              </h3>
-              <p className="text-sm text-gray-600 max-w-xl">
-                Tell MANIFOLD your exact specs, trim, and budget. Our physical field inspection
-                agents will source, inspect, and present direct video walkarounds from verified
-                dealers.
-              </p>
-            </div>
-            <button
-              onClick={() => navigate('/car-hunt')}
-              className="w-full md:w-auto px-6 py-3 bg-[#EF233C] hover:bg-[#d91b32] text-white font-bold text-xs uppercase tracking-wider rounded shadow transition-all whitespace-nowrap"
+    <div className="w-full bg-white rounded-xl shadow-[0_20px_48px_rgba(7,26,43,0.32)] border border-gray-200/80 overflow-hidden">
+      <form onSubmit={handleSubmit} className="p-4 sm:p-5 lg:p-6">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3.5 lg:gap-4 items-end">
+          {/* Make */}
+          <div className="lg:col-span-2 flex flex-col">
+            <label
+              htmlFor="hero-search-make"
+              className="text-xs font-bold text-gray-600 uppercase tracking-wider mb-2"
             >
-              Start a Car Hunt Request →
+              Make
+            </label>
+            <div className="relative">
+              <select
+                id="hero-search-make"
+                value={selectedMake}
+                onChange={(e) => {
+                  setSelectedMake(e.target.value);
+                  setSelectedModel('');
+                }}
+                className="w-full h-12 pl-3.5 pr-9 bg-gray-50 border border-gray-200 rounded-lg text-sm text-[#071A2B] font-medium focus:bg-white focus:border-[#071A2B] focus:ring-1 focus:ring-[#071A2B] outline-none transition appearance-none cursor-pointer"
+              >
+                <option value="">Any Make</option>
+                {makeOptions.map((make) => (
+                  <option key={make} value={make}>
+                    {make}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="w-4 h-4 text-gray-400 absolute right-3 top-4 pointer-events-none" />
+            </div>
+          </div>
+
+          {/* Model */}
+          <div className="lg:col-span-2 flex flex-col">
+            <label
+              htmlFor="hero-search-model"
+              className="text-xs font-bold text-gray-600 uppercase tracking-wider mb-2"
+            >
+              Model
+            </label>
+            <div className="relative">
+              <select
+                id="hero-search-model"
+                value={selectedModel}
+                onChange={(e) => setSelectedModel(e.target.value)}
+                disabled={!selectedMake}
+                className="w-full h-12 pl-3.5 pr-9 bg-gray-50 border border-gray-200 rounded-lg text-sm text-[#071A2B] font-medium focus:bg-white focus:border-[#071A2B] focus:ring-1 focus:ring-[#071A2B] outline-none transition appearance-none cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed"
+              >
+                <option value="">Any Model</option>
+                {modelOptions.map((model) => (
+                  <option key={model} value={model}>
+                    {model}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="w-4 h-4 text-gray-400 absolute right-3 top-4 pointer-events-none" />
+            </div>
+          </div>
+
+          {/* Budget / Price */}
+          <div className="lg:col-span-2 flex flex-col">
+            <label
+              htmlFor="hero-search-budget"
+              className="text-xs font-bold text-gray-600 uppercase tracking-wider mb-2"
+            >
+              Budget
+            </label>
+            <div className="relative">
+              <select
+                id="hero-search-budget"
+                value={selectedBudget}
+                onChange={(e) => setSelectedBudget(e.target.value)}
+                className="w-full h-12 pl-3.5 pr-9 bg-gray-50 border border-gray-200 rounded-lg text-sm text-[#071A2B] font-medium focus:bg-white focus:border-[#071A2B] focus:ring-1 focus:ring-[#071A2B] outline-none transition appearance-none cursor-pointer"
+              >
+                {BUDGET_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="w-4 h-4 text-gray-400 absolute right-3 top-4 pointer-events-none" />
+            </div>
+          </div>
+
+          {/* Body Type */}
+          <div className="lg:col-span-2 flex flex-col">
+            <label
+              htmlFor="hero-search-body-type"
+              className="text-xs font-bold text-gray-600 uppercase tracking-wider mb-2"
+            >
+              Body Type
+            </label>
+            <div className="relative">
+              <select
+                id="hero-search-body-type"
+                value={selectedBodyType}
+                onChange={(e) => setSelectedBodyType(e.target.value)}
+                className="w-full h-12 pl-3.5 pr-9 bg-gray-50 border border-gray-200 rounded-lg text-sm text-[#071A2B] font-medium focus:bg-white focus:border-[#071A2B] focus:ring-1 focus:ring-[#071A2B] outline-none transition appearance-none cursor-pointer"
+              >
+                <option value="">Any Type</option>
+                {bodyTypeOptions.map((bt) => (
+                  <option key={bt} value={bt}>
+                    {bt}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="w-4 h-4 text-gray-400 absolute right-3 top-4 pointer-events-none" />
+            </div>
+          </div>
+
+          {/* Location */}
+          <div className="lg:col-span-2 flex flex-col">
+            <label
+              htmlFor="hero-search-location"
+              className="text-xs font-bold text-gray-600 uppercase tracking-wider mb-2"
+            >
+              Location
+            </label>
+            <div className="relative">
+              <MapPin className="w-4 h-4 text-[#EF233C] absolute left-3 top-4 pointer-events-none" />
+              <select
+                id="hero-search-location"
+                value={selectedLocation}
+                onChange={(e) => setSelectedLocation(e.target.value)}
+                className="w-full h-12 pl-9 pr-9 bg-gray-50 border border-gray-200 rounded-lg text-sm text-[#071A2B] font-medium focus:bg-white focus:border-[#071A2B] focus:ring-1 focus:ring-[#071A2B] outline-none transition appearance-none cursor-pointer"
+              >
+                <option value="">Any Location</option>
+                {locationOptions.map((loc) => (
+                  <option key={loc} value={loc}>
+                    {loc}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="w-4 h-4 text-gray-400 absolute right-3 top-4 pointer-events-none" />
+            </div>
+          </div>
+
+          {/* Primary Red CTA */}
+          <div className="sm:col-span-2 lg:col-span-2">
+            <button
+              type="submit"
+              className="w-full h-12 px-4 bg-[#EF233C] hover:bg-[#d91b32] active:scale-[0.98] text-white text-xs sm:text-sm font-bold uppercase tracking-wider rounded-lg flex items-center justify-center gap-2 shadow-sm transition-all cursor-pointer whitespace-nowrap"
+            >
+              <Search className="w-4 h-4 shrink-0" />
+              <span>Search Cars</span>
             </button>
           </div>
-        ) : (
-          <div className="flex flex-col md:flex-row items-center justify-between gap-6 py-2">
-            <div className="space-y-1">
-              <h3 className="text-lg font-bold text-[#071A2B] font-display">
-                Sell your car with MANIFOLD concierge verification
-              </h3>
-              <p className="text-sm text-gray-600 max-w-xl">
-                Get an objective physical inspection, professional video review production, and
-                direct access to serious buyers without receiving 100 nuisance phone calls.
-              </p>
-            </div>
-            <button
-              onClick={() => navigate('/sell-a-car')}
-              className="w-full md:w-auto px-6 py-3 bg-[#071A2B] hover:bg-[#0B2239] text-white font-bold text-xs uppercase tracking-wider rounded shadow transition-all whitespace-nowrap"
-            >
-              List with MANIFOLD →
-            </button>
-          </div>
-        )}
-      </div>
+        </div>
+
+        {/* Utility row inside search panel */}
+        <div className="mt-4 pt-3.5 border-t border-gray-100 flex flex-wrap items-center justify-between gap-3 text-xs sm:text-[13px]">
+          <button
+            type="button"
+            onClick={onOpenAdvancedSearch}
+            className="inline-flex items-center gap-2 text-gray-600 hover:text-[#071A2B] font-semibold transition-colors cursor-pointer"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[#EF233C] shrink-0" />
+            <span>More filters (Year, Mileage, Gearbox)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate('/cars?ai=Tokunbo%20SUV%20under%2045M%20Lagos')}
+            className="inline-flex items-center gap-2 text-[#071A2B] hover:text-[#EF233C] font-bold transition-colors cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-[#EF233C] shrink-0" />
+            <span>AI &amp; Voice Search →</span>
+          </button>
+        </div>
+      </form>
     </div>
   );
 };

@@ -10,6 +10,9 @@ interface WatermarkedVehicleImageProps {
   imgClassName?: string;
   fallback?: React.ReactNode;
   loading?: 'lazy' | 'eager';
+  fetchPriority?: 'high' | 'low' | 'auto';
+  width?: number;
+  height?: number;
   showWatermark?: boolean;
   watermarkSize?: 'sm' | 'md' | 'lg';
   onError?: () => void;
@@ -22,6 +25,9 @@ export const WatermarkedVehicleImage: React.FC<WatermarkedVehicleImageProps> = (
   imgClassName = 'w-full h-full object-cover',
   fallback,
   loading = 'lazy',
+  fetchPriority,
+  width = 800,
+  height = 500,
   showWatermark = true,
   watermarkSize = 'md',
   onError,
@@ -66,7 +72,11 @@ export const WatermarkedVehicleImage: React.FC<WatermarkedVehicleImageProps> = (
       <img
         src={cleanSrc}
         alt={alt}
+        width={width}
+        height={height}
         loading={loading}
+        decoding="async"
+        fetchPriority={fetchPriority}
         referrerPolicy="no-referrer"
         className={imgClassName}
         onError={() => {

@@ -34,6 +34,9 @@ import { resolveCarYouTubeVideoId } from '../utils/carMedia';
 import { dealerService } from '../services/dealerService';
 import { getDealerPermalinkSlug } from '../utils/dealerSlug';
 import { WatermarkedVehicleImage } from '../components/WatermarkedVehicleImage';
+import { getSupabaseConfig } from '../lib/supabase';
+import { usePageSeo } from '../utils/seo';
+import { buildVehicleDetailSeo } from '../utils/seoSchema';
 
 interface CarDetailPageProps {
   car: Car;
@@ -58,6 +61,12 @@ export const CarDetailPage: React.FC<CarDetailPageProps> = ({
   onAskAi,
   navigate,
 }) => {
+  const seoMetadata = React.useMemo(
+    () => buildVehicleDetailSeo(car, getSupabaseConfig().url || null),
+    [car]
+  );
+  usePageSeo(seoMetadata);
+
   const videoId = resolveCarYouTubeVideoId(car);
   const hasVideo = Boolean(videoId);
   const hasPhoto1 = Boolean((car.gallery_image_1_url || '').trim());
@@ -230,6 +239,17 @@ const result = await buyerEngagementService.revealDealerPhone(
           <button onClick={() => navigate('/cars')} className="hover:text-gray-900 shrink-0 cursor-pointer">
             Cars
           </button>
+          {car.body_type && (
+            <>
+              <span className="shrink-0">/</span>
+              <button
+                onClick={() => navigate(`/cars?type=${encodeURIComponent(car.body_type)}`)}
+                className="hover:text-gray-900 shrink-0 cursor-pointer"
+              >
+                {car.body_type}
+              </button>
+            </>
+          )}
           <span className="shrink-0">/</span>
           <button
             onClick={() => navigate(`/cars?make=${encodeURIComponent(car.make)}`)}
@@ -389,7 +409,11 @@ const result = await buyerEngagementService.revealDealerPhone(
               ) : activeMediaTab === 'gallery1' && hasPhoto1 && !photo1Error ? (
                 <WatermarkedVehicleImage
                   src={car.gallery_image_1_url}
-                  alt={`${car.title} gallery exterior`}
+                  alt={`${car.year} ${car.make} ${car.model} exterior view`}
+                  width={1200}
+                  height={675}
+                  loading="eager"
+                  fetchPriority="high"
                   className="w-full h-full"
                   imgClassName="w-full h-full object-cover"
                   watermarkSize="lg"
@@ -398,7 +422,11 @@ const result = await buyerEngagementService.revealDealerPhone(
               ) : activeMediaTab === 'gallery2' && hasPhoto2 && !photo2Error ? (
                 <WatermarkedVehicleImage
                   src={car.gallery_image_2_url}
-                  alt={`${car.title} gallery interior showroom`}
+                  alt={`${car.year} ${car.make} ${car.model} interior view`}
+                  width={1200}
+                  height={675}
+                  loading="eager"
+                  fetchPriority="high"
                   className="w-full h-full"
                   imgClassName="w-full h-full object-cover"
                   watermarkSize="lg"

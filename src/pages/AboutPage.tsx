@@ -4,6 +4,7 @@ import heroDealershipBanner from '../assets/images/hero_manifold_dealership_1791
 import { EcosystemGrid } from '../components/EcosystemGrid';
 import { PARTNERSHIP_WHATSAPP_URL } from '../constants/ecosystem';
 import { usePageSeo } from '../utils/seo';
+import { getStaticRouteSeo } from '../utils/seoSchema';
 
 interface AboutPageProps {
   navigate: (route: string) => void;
@@ -32,11 +33,7 @@ const APPROACH_PRINCIPLES = [
 ];
 
 export const AboutPage: React.FC<AboutPageProps> = ({ navigate }) => {
-  usePageSeo({
-    title: 'About MANIFOLD | A Connected Automotive Ecosystem',
-    description:
-      'Discover MANIFOLD Auto Ecosystem and our vision to connect vehicle buyers, sellers, automotive service providers, vehicle security, and interactive driving experiences.',
-  });
+  usePageSeo(getStaticRouteSeo('/about'));
 
   return (
     <div className="min-h-screen bg-[#F7F8FA] text-[#111827]">
@@ -46,6 +43,10 @@ export const AboutPage: React.FC<AboutPageProps> = ({ navigate }) => {
           <img
             src={heroDealershipBanner}
             alt="MANIFOLD Automotive Showroom"
+            width={1600}
+            height={900}
+            loading="eager"
+            decoding="async"
             className="w-full h-full object-cover object-center brightness-40"
           />
           <div className="absolute inset-0 bg-gradient-to-r from-[#071A2B] via-[#071A2B]/90 to-[#071A2B]/75" />

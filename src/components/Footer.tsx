@@ -1,16 +1,21 @@
 import React from 'react';
-import { Youtube, Instagram, Facebook, Twitter, Phone, Mail, MapPin } from 'lucide-react';
-import footerCityscapeBg from '../assets/images/Cinematic Luxury SUV Cityscape at Sunset.png';
+import { Youtube, Instagram, Facebook, Twitter, Mail, MapPin } from 'lucide-react';
 import { useRole } from '../context/RoleContext';
 import { ManifoldBrandMark } from './ManifoldBrandMark';
 
 interface FooterProps {
   navigate: (route: string) => void;
   onFilterBrand: (brandName: string) => void;
+  onOpenInquiry?: () => void;
   onOpenAdminLogin?: () => void;
 }
 
-export const Footer: React.FC<FooterProps> = ({ navigate, onFilterBrand, onOpenAdminLogin }) => {
+export const Footer: React.FC<FooterProps> = ({
+  navigate,
+  onFilterBrand,
+  onOpenInquiry,
+  onOpenAdminLogin,
+}) => {
   const { isGamePlayer, isDealerAccount } = useRole();
 
   const handleNav = (route: string) => {
@@ -19,61 +24,36 @@ export const Footer: React.FC<FooterProps> = ({ navigate, onFilterBrand, onOpenA
   };
 
   return (
-    <footer className="relative bg-[#071A2B] text-white border-t border-white/10 pt-16 pb-12 overflow-hidden">
-      {/* Cinematic Luxury SUV Cityscape at Sunset Background */}
-      <div
-        className="absolute inset-0 z-0 pointer-events-none bg-[#071A2B]"
-        style={{
-          backgroundImage: `url("${footerCityscapeBg}")`,
-          backgroundPosition: 'center bottom',
-          backgroundSize: 'cover',
-          backgroundRepeat: 'no-repeat',
-        }}
-      >
-        <img
-          src={footerCityscapeBg}
-          alt="MANIFOLD Automotive Footer Background"
-          className="w-full h-full object-cover object-bottom filter brightness-70 contrast-110"
-          onError={(e) => {
-            const target = e.currentTarget;
-            if (target.src !== '/assets/images/Cinematic%20Luxury%20SUV%20Cityscape%20at%20Sunset.png') {
-              target.src = '/assets/images/Cinematic%20Luxury%20SUV%20Cityscape%20at%20Sunset.png';
-            }
-          }}
-        />
-        {/* Deep navy overlays for legibility while keeping the cinematic cityscape at sunset vividly visible */}
-        <div className="absolute inset-0 bg-[#071A2B]/80" />
-        <div className="absolute inset-0 bg-gradient-to-t from-[#071A2B] via-[#071A2B]/55 to-[#071A2B]/85" />
-      </div>
-
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 relative z-10">
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-10 pb-12 border-b border-white/10">
+    <footer className="bg-[#071A2B] text-white border-t border-white/10 pt-14 pb-10">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-10 pb-10 border-b border-white/10">
           {/* Brand Column */}
           <div className="lg:col-span-2 space-y-4">
-            <div
+            <button
+              type="button"
               onClick={() => handleNav('/car-marketplace')}
-              className="cursor-pointer inline-flex items-center gap-2.5 group"
+              className="cursor-pointer inline-flex items-center gap-2.5 text-left"
             >
               <ManifoldBrandMark size="md" />
               <div className="flex flex-col">
                 <div className="flex items-center gap-1.5">
-                  <span className="text-2xl font-extrabold tracking-tight text-white font-display">
+                  <span className="text-xl font-extrabold tracking-tight text-white font-display">
                     MANIFOLD
                   </span>
                   <span className="w-2 h-2 rounded-full bg-[#EF233C]" />
                 </div>
-                <span className="text-[9px] font-medium tracking-[0.25em] text-gray-400 uppercase">
+                <span className="text-[10px] font-medium tracking-[0.22em] text-gray-400 uppercase mt-0.5">
                   FIND · VERIFY · DRIVE
                 </span>
               </div>
-            </div>
+            </button>
 
-            <p className="text-sm text-gray-400 max-w-sm leading-relaxed">
-              Nigeria's car discovery and buying concierge. We connect verified buyers to physically
-              inspected vehicles with real video reviews and complete purchase protection.
+            <p className="text-sm text-gray-300 max-w-sm leading-[1.65]">
+              Nigeria&apos;s verified automotive marketplace. Search approved dealer inventory,
+              compare prices transparently, and buy with inspection support.
             </p>
 
-            <div className="pt-2 flex items-center gap-3">
+            <div className="flex items-center gap-3 pt-1">
               <a
                 href="https://www.youtube.com"
                 target="_blank"
@@ -112,268 +92,222 @@ export const Footer: React.FC<FooterProps> = ({ navigate, onFilterBrand, onOpenA
               </a>
             </div>
 
-            <div className="pt-2 text-xs text-gray-400 space-y-1">
-              <div className="flex items-center gap-2">
-                <MapPin className="w-3.5 h-3.5 text-[#EF233C]" />
-                <span>Lekki Phase 1 & Victoria Island, Lagos, Nigeria</span>
+            <div className="pt-1 text-[13px] text-gray-300 space-y-2">
+              <div className="flex items-center gap-2.5">
+                <MapPin className="w-4 h-4 text-[#EF233C] shrink-0" />
+                <span>Lekki Phase 1 &amp; Victoria Island, Lagos, Nigeria</span>
               </div>
-              <div className="flex items-center gap-2">
-                <Mail className="w-3.5 h-3.5 text-[#EF233C]" />
+              <div className="flex items-center gap-2.5">
+                <Mail className="w-4 h-4 text-[#EF233C] shrink-0" />
                 <span>concierge@manifold.ng</span>
               </div>
             </div>
           </div>
 
-          {/* Quick Links */}
-          <div className="space-y-3">
-            <h4 className="text-xs font-bold uppercase tracking-wider text-gray-200">Quick Links</h4>
-            <ul className="space-y-2 text-xs text-gray-400">
+          {/* Marketplace Column */}
+          <div className="space-y-3.5">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-white">Marketplace</h4>
+            <ul className="space-y-2.5 text-[13px] text-gray-300">
               <li>
                 <button
-                  onClick={() => handleNav('/3d-world')}
-                  className="hover:text-white transition-colors text-white font-semibold flex items-center gap-1.5"
-                >
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#EF233C]" />
-                  <span>MANIFOLD WORLD (3D)</span>
-                </button>
-              </li>
-              <li>
-                <button
-                  onClick={() => handleNav('/car-marketplace')}
-                  className="hover:text-white transition-colors"
-                >
-                  Car Marketplace
-                </button>
-              </li>
-              <li>
-                <button
+                  type="button"
                   onClick={() => handleNav('/cars')}
-                  className="hover:text-white transition-colors"
+                  className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
                 >
                   Browse Cars
                 </button>
               </li>
               <li>
                 <button
+                  type="button"
+                  onClick={() => handleNav('/cars?featured=true')}
+                  className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
+                >
+                  Featured Cars
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  onClick={() => handleNav('/cars?sort=views')}
+                  className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
+                >
+                  Popular Cars
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
                   onClick={() => handleNav('/dealers')}
-                  className="hover:text-white transition-colors"
+                  className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
                 >
-                  Dealers Directory
+                  Verified Dealers
                 </button>
               </li>
               <li>
                 <button
+                  type="button"
                   onClick={() => handleNav('/reviews')}
-                  className="hover:text-white transition-colors"
+                  className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
                 >
-                  Car Reviews
+                  Reviews &amp; Buying Guides
                 </button>
               </li>
               <li>
                 <button
-                  onClick={() => handleNav('/car-hunt')}
-                  className="hover:text-white transition-colors"
+                  type="button"
+                  onClick={() => handleNav('/3d-world')}
+                  className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
                 >
-                  Car Hunt
+                  MANIFOLD 3D World
                 </button>
               </li>
+            </ul>
+          </div>
+
+          {/* For Dealers & Sellers */}
+          <div className="space-y-3.5">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-white">
+              Dealers &amp; Sellers
+            </h4>
+            <ul className="space-y-2.5 text-[13px] text-gray-300">
               <li>
                 <button
+                  type="button"
                   onClick={() => handleNav('/sell-a-car')}
-                  className="hover:text-white transition-colors"
+                  className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
                 >
                   Sell a Car
                 </button>
               </li>
               <li>
                 <button
-                  onClick={() => handleNav('/services')}
-                  className="hover:text-white transition-colors"
+                  type="button"
+                  onClick={() => handleNav('/car-hunt')}
+                  className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
                 >
-                  Services
+                  Car Hunt Sourcing
                 </button>
               </li>
+              {!isGamePlayer && (
+                <>
+                  <li>
+                    <button
+                      type="button"
+                      onClick={() => handleNav('/dealer/register')}
+                      className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
+                    >
+                      Dealer Registration
+                    </button>
+                  </li>
+                  <li>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleNav(isDealerAccount ? '/dealer/dashboard' : '/dealer/sign-in')
+                      }
+                      className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
+                    >
+                      {isDealerAccount ? 'Dealer Dashboard' : 'Dealer Login'}
+                    </button>
+                  </li>
+                  <li>
+                    <button
+                      type="button"
+                      onClick={() => handleNav('/dealer/subscription-plans')}
+                      className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
+                    >
+                      Subscription Plans
+                    </button>
+                  </li>
+                </>
+              )}
               <li>
                 <button
+                  type="button"
+                  onClick={() => onFilterBrand('Toyota')}
+                  className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
+                >
+                  Toyota Listings
+                </button>
+              </li>
+            </ul>
+          </div>
+
+          {/* Company & Support */}
+          <div className="space-y-3.5">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-white">
+              Company &amp; Support
+            </h4>
+            <ul className="space-y-2.5 text-[13px] text-gray-300">
+              <li>
+                <button
+                  type="button"
                   onClick={() => handleNav('/about')}
-                  className="hover:text-white transition-colors"
+                  className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
                 >
                   About MANIFOLD
                 </button>
               </li>
               <li>
                 <button
+                  type="button"
                   onClick={() => handleNav('/partners')}
-                  className="hover:text-white transition-colors text-gray-200 font-medium"
+                  className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
                 >
                   Partnerships
                 </button>
               </li>
               <li>
                 <button
-                  onClick={() => handleNav('/reviews')}
-                  className="hover:text-white transition-colors"
+                  type="button"
+                  onClick={() => handleNav('/services')}
+                  className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
                 >
-                  Blog & Market Insights
+                  Inspection &amp; Services
                 </button>
               </li>
-              {!isGamePlayer && (
+              <li>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onOpenInquiry) {
+                      onOpenInquiry();
+                    } else {
+                      handleNav('/services');
+                    }
+                  }}
+                  className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
+                >
+                  Buyer Concierge Support
+                </button>
+              </li>
+              {!isGamePlayer && !isDealerAccount && (
                 <li>
                   <button
-                    onClick={() => handleNav(isDealerAccount ? '/dealer/dashboard' : '/dealer/sign-in')}
-                    className="hover:text-white transition-colors text-gray-300 font-medium"
+                    type="button"
+                    onClick={() => {
+                      if (onOpenAdminLogin) {
+                        onOpenAdminLogin();
+                      } else {
+                        handleNav('/admin/login');
+                      }
+                    }}
+                    className="text-gray-300 hover:text-white transition-colors cursor-pointer font-medium text-left whitespace-normal"
+                    title="MANIFOLD Operational Portal"
                   >
-                    {isDealerAccount ? 'Dealer Dashboard' : 'Dealer Portal'}
+                    Admin Sign In
                   </button>
                 </li>
               )}
             </ul>
           </div>
-
-          {/* Popular Brands */}
-          <div className="space-y-3">
-            <h4 className="text-xs font-bold uppercase tracking-wider text-gray-200">
-              Popular Brands
-            </h4>
-            <ul className="space-y-2 text-xs text-gray-400">
-              {['Toyota', 'Lexus', 'Mercedes-Benz', 'BMW', 'Range Rover', 'Honda', 'Hyundai'].map(
-                (brand) => (
-                  <li key={brand}>
-                    <button
-                      onClick={() => onFilterBrand(brand)}
-                      className="hover:text-white transition-colors"
-                    >
-                      {brand}
-                    </button>
-                  </li>
-                )
-              )}
-            </ul>
-          </div>
-
-          {/* Our Services */}
-          <div className="space-y-3">
-            <h4 className="text-xs font-bold uppercase tracking-wider text-gray-200">
-              Our Services
-            </h4>
-            <ul className="space-y-2 text-xs text-gray-400">
-              <li>
-                <button
-                  onClick={() => handleNav('/services')}
-                  className="hover:text-white transition-colors"
-                >
-                  Car Sourcing (Car Hunt)
-                </button>
-              </li>
-              <li>
-                <button
-                  onClick={() => handleNav('/services')}
-                  className="hover:text-white transition-colors"
-                >
-                  Vehicle Physical Inspection
-                </button>
-              </li>
-              <li>
-                <button
-                  onClick={() => handleNav('/services')}
-                  className="hover:text-white transition-colors"
-                >
-                  Buying Concierge
-                </button>
-              </li>
-              <li>
-                <button
-                  onClick={() => handleNav('/services')}
-                  className="hover:text-white transition-colors"
-                >
-                  Trade-in Support
-                </button>
-              </li>
-              <li>
-                <button
-                  onClick={() => handleNav('/services')}
-                  className="hover:text-white transition-colors"
-                >
-                  Financing Assistance
-                </button>
-              </li>
-              <li>
-                <button
-                  onClick={() => handleNav('/services')}
-                  className="hover:text-white transition-colors"
-                >
-                  Insurance & Registration
-                </button>
-              </li>
-            </ul>
-          </div>
         </div>
 
         {/* Bottom Bar */}
-        <div className="pt-8 flex flex-col sm:flex-row items-center justify-between text-xs text-gray-400 gap-4 text-center sm:text-left">
-          <p>© 2026 MANIFOLD. All rights reserved. Nigeria's Automotive Concierge.</p>
-          <div className="flex flex-wrap items-center justify-center sm:justify-end gap-x-5 gap-y-2">
-            <button
-              onClick={() => handleNav('/about')}
-              className="hover:text-white transition-colors"
-            >
-              About Us
-            </button>
-            <button
-              onClick={() => handleNav('/partners')}
-              className="hover:text-white transition-colors"
-            >
-              Partners
-            </button>
-            {!isGamePlayer && (
-              <>
-                <button
-                  onClick={() => handleNav(isDealerAccount ? '/dealer/dashboard' : '/dealer/sign-in')}
-                  className="hover:text-white transition-colors font-medium text-gray-300"
-                >
-                  {isDealerAccount ? 'Dealer Dashboard' : 'Dealer Portal'}
-                </button>
-                {!isDealerAccount && (
-                  <button
-                    onClick={() => handleNav('/dealer/register')}
-                    className="hover:text-white transition-colors"
-                  >
-                    Register Dealership
-                  </button>
-                )}
-              </>
-            )}
-            <button
-              onClick={() => handleNav('/about')}
-              className="hover:text-white transition-colors"
-            >
-              Privacy Policy
-            </button>
-            <button
-              onClick={() => handleNav('/about')}
-              className="hover:text-white transition-colors"
-            >
-              Terms of Service
-            </button>
-            {!isGamePlayer && !isDealerAccount && (
-              <>
-                <span className="text-gray-600">·</span>
-                <button
-                  onClick={() => {
-                    if (onOpenAdminLogin) {
-                      onOpenAdminLogin();
-                    } else {
-                      handleNav('/admin/login');
-                    }
-                  }}
-                  className="text-[11px] text-gray-300 hover:text-white transition-colors cursor-pointer font-medium hover:underline"
-                  title="MANIFOLD Operational Portal"
-                >
-                  Admin Sign In
-                </button>
-              </>
-            )}
-          </div>
+        <div className="pt-7 flex flex-col sm:flex-row items-center justify-between text-[13px] text-gray-400 gap-3 text-center sm:text-left">
+          <p>© 2026 MANIFOLD. All rights reserved.</p>
+          <p className="text-gray-400">A Nigerian Automotive Marketplace</p>
         </div>
       </div>
     </footer>

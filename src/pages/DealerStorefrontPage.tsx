@@ -21,6 +21,8 @@ import {
   resolveDealerByPermalinkSlug,
   slugifyBusinessName,
 } from '../utils/dealerSlug';
+import { usePageSeo } from '../utils/seo';
+import { buildDealerStorefrontSeo, getStaticRouteSeo } from '../utils/seoSchema';
 
 interface DealerStorefrontPageProps {
   dealerSlug: string;
@@ -151,6 +153,21 @@ export const DealerStorefrontPage: React.FC<DealerStorefrontPageProps> = ({
         return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
       });
   }, [dealerCars, searchQuery, conditionFilter, sortBy]);
+
+  const storefrontSeo = useMemo(() => {
+    if (!resolvedDealer) {
+      return getStaticRouteSeo('/404');
+    }
+    return buildDealerStorefrontSeo({
+      name: resolvedDealer.name,
+      permalinkSlug: resolvedDealer.permalinkSlug,
+      city: resolvedDealer.city,
+      state: resolvedDealer.state,
+      vehicleCount: dealerCars.length,
+    });
+  }, [resolvedDealer, dealerCars.length]);
+
+  usePageSeo(storefrontSeo, !loadingDealers || Boolean(resolvedDealer));
 
   const shareUrl =
     typeof window !== 'undefined' && resolvedDealer

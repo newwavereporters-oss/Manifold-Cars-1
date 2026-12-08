@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { CheckCircle2, ArrowRight, Loader2, AlertCircle, RefreshCw } from 'lucide-react';
 import { supabase } from '../lib/supabase';
+import { usePageSeo } from '../utils/seo';
+import { getStaticRouteSeo } from '../utils/seoSchema';
 
 interface CarHuntPageProps {
   navigate: (route: string) => void;
@@ -34,6 +36,7 @@ const toUuidOrNull = (val?: string | null): string | null => {
 };
 
 export const CarHuntPage: React.FC<CarHuntPageProps> = ({ navigate }) => {
+  usePageSeo(getStaticRouteSeo('/car-hunt'));
   // Database option lists loaded from authoritative Supabase tables
   const [brands, setBrands] = useState<BrandOption[]>([]);
   const [models, setModels] = useState<ModelOption[]>([]);

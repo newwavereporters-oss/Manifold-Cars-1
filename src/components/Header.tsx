@@ -97,7 +97,7 @@ export const Header: React.FC<HeaderProps> = ({
   }, [currentRoute]);
 
   const primaryDesktopLinks = [
-    { label: 'Marketplace', route: '/car-marketplace' },
+    { label: 'Marketplace', route: '/cars' },
     { label: '3D World', route: '/3d-world' },
     { label: 'Dealers', route: '/dealers' },
     { label: 'About', route: '/about' },
@@ -105,7 +105,7 @@ export const Header: React.FC<HeaderProps> = ({
   ];
 
   const exploreMenuLinks = [
-    { label: 'Marketplace', route: '/car-marketplace' },
+    { label: 'Home Marketplace', route: '/car-marketplace' },
     { label: 'Browse Cars', route: '/cars' },
     { label: '3D World', route: '/3d-world' },
     { label: 'Dealers', route: '/dealers' },
@@ -122,7 +122,6 @@ export const Header: React.FC<HeaderProps> = ({
 
   const isRouteActive = (route: string) =>
     currentRoute === route ||
-    (route === '/car-marketplace' && (currentRoute === '/' || currentRoute === '/marketplace')) ||
     (route === '/dealers' &&
       (currentRoute === '/dealers/:dealerSlug' || currentRoute === '/:dealerSlug')) ||
     (route === '/cars' && currentRoute === '/cars/:slug');
@@ -154,7 +153,10 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   const hasHeroBackdrop =
-    currentRoute === '/car-marketplace' || currentRoute === '/3d-world' || currentRoute === '/';
+    currentRoute === '/car-marketplace' ||
+    currentRoute === '/marketplace' ||
+    currentRoute === '/3d-world' ||
+    currentRoute === '/';
   const showSolidHeader = !hasHeroBackdrop || isScrolled || menuOpen;
 
   const accountDisplayName = showAdmin
@@ -172,8 +174,8 @@ export const Header: React.FC<HeaderProps> = ({
       <header
         className={`fixed top-0 left-0 right-0 z-50 transition-colors duration-200 ${
           showSolidHeader
-            ? 'bg-[#071A2B] border-b border-white/10 shadow-lg'
-            : 'bg-gradient-to-b from-[#071A2B]/95 via-[#071A2B]/65 to-transparent'
+            ? 'bg-[#071A2B]/98 backdrop-blur-md border-b border-white/10 shadow-lg'
+            : 'bg-gradient-to-b from-[#071A2B]/95 via-[#071A2B]/75 to-transparent border-b border-white/5'
         }`}
         style={{ height: 'var(--header-height, 76px)' }}
       >
@@ -188,10 +190,10 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <ManifoldBrandMark size="sm" />
               <span className="flex flex-col justify-center">
-                <span className="text-lg sm:text-xl font-extrabold tracking-tight text-white font-display whitespace-nowrap">
+                <span className="text-lg sm:text-xl font-extrabold tracking-tight text-white font-display whitespace-nowrap leading-none">
                   MANIFOLD
                 </span>
-                <span className="text-[8px] sm:text-[9px] font-medium tracking-[0.22em] text-gray-300 uppercase transition-colors group-hover:text-white whitespace-nowrap">
+                <span className="text-[8px] sm:text-[9px] font-medium tracking-[0.22em] text-gray-300 uppercase transition-colors group-hover:text-white whitespace-nowrap mt-0.5">
                   FIND · VERIFY · DRIVE
                 </span>
               </span>
@@ -199,7 +201,7 @@ export const Header: React.FC<HeaderProps> = ({
 
             {/* Zone 2: Clean Desktop Primary Destinations */}
             <nav
-              className="hidden lg:flex items-center gap-5 xl:gap-7"
+              className="hidden lg:flex items-center gap-6 xl:gap-8"
               aria-label="Primary Navigation"
             >
               {primaryDesktopLinks.map((item) => {
@@ -224,9 +226,8 @@ export const Header: React.FC<HeaderProps> = ({
               })}
             </nav>
 
-            {/* Zone 3: Visitor Actions & Hamburger Menu */}
+            {/* Zone 3: Visitor Actions & Unified Menu */}
             <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
-              {/* Search Cars */}
               <button
                 type="button"
                 onClick={onOpenSearch}
@@ -234,10 +235,9 @@ export const Header: React.FC<HeaderProps> = ({
                 aria-label="Search cars"
                 title="Search cars"
               >
-                <Search className="w-5 h-5" />
+                <Search className="w-4 h-4 sm:w-5 sm:h-5" />
               </button>
 
-              {/* Saved Vehicles (visible on tablet/desktop; inside drawer on compact mobile) */}
               <button
                 type="button"
                 onClick={onOpenFavorites}
@@ -245,21 +245,21 @@ export const Header: React.FC<HeaderProps> = ({
                 aria-label="Saved vehicles"
                 title="Saved vehicles"
               >
-                <Heart className="w-5 h-5" />
+                <Heart className="w-4 h-4 sm:w-5 sm:h-5" />
                 {favoritesCount > 0 && (
-                  <span className="absolute -top-0.5 -right-0.5 bg-[#EF233C] text-white text-[10px] font-bold w-4 h-4 rounded-full flex items-center justify-center tabular-nums">
+                  <span className="absolute -top-0.5 -right-0.5 bg-[#EF233C] text-white text-[10px] font-bold min-w-[16px] h-4 px-1 rounded-full flex items-center justify-center tabular-nums">
                     {favoritesCount}
                   </span>
                 )}
               </button>
 
-              {/* Single Clear Visitor CTA on Desktop */}
               <button
                 type="button"
                 onClick={() => handleNavClick('/cars')}
-                className="hidden lg:inline-flex items-center justify-center bg-[#EF233C] hover:bg-[#d91b32] active:scale-[0.98] text-white text-xs font-bold tracking-wide px-4 py-2.5 min-h-[40px] rounded-lg shadow-sm transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                className="hidden md:inline-flex items-center justify-center gap-1.5 bg-[#EF233C] hover:bg-[#d91b32] active:scale-[0.98] text-white text-xs font-bold tracking-wide px-4 py-2.5 min-h-[38px] rounded-lg shadow-sm transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
               >
-                Browse Cars
+                <span>Browse Cars</span>
+                <ChevronRight className="w-3.5 h-3.5 shrink-0" />
               </button>
 
               {/* Unified Hamburger Menu Button (Desktop & Mobile) */}

@@ -13,6 +13,8 @@ import { Car } from '../types';
 import { dealerService, PublicDealerRecord } from '../services/dealerService';
 import { isPublicMarketplaceCar } from '../services/carService';
 import { assignDealerPermalinkSlugs } from '../utils/dealerSlug';
+import { usePageSeo } from '../utils/seo';
+import { getStaticRouteSeo } from '../utils/seoSchema';
 
 interface DealersDirectoryPageProps {
   cars: Car[];
@@ -23,6 +25,7 @@ export const DealersDirectoryPage: React.FC<DealersDirectoryPageProps> = ({
   cars,
   navigate,
 }) => {
+  usePageSeo(getStaticRouteSeo('/dealers'));
   const [dealers, setDealers] = useState<PublicDealerRecord[]>(() =>
     dealerService.getPublicDealersSync()
   );

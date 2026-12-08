@@ -75,6 +75,8 @@ import {
   resolveWebGLProfile,
   type WebGLQualityMode,
 } from '../utils/webglPerformance';
+import { usePageSeo } from '../utils/seo';
+import { getStaticRouteSeo } from '../utils/seoSchema';
 
 interface ManifoldWorldPageProps {
   cars: Car[];
@@ -130,6 +132,8 @@ export const ManifoldWorldPage: React.FC<ManifoldWorldPageProps> = ({
   onPlayVideo,
   onInterested,
 }) => {
+  usePageSeo(getStaticRouteSeo('/3d-world'));
+
   // Authentication, Onboarding & 24h Lock State
   const { role: currentAccountRole, isGamePlayer, refreshRole } = useRole();
   const [authChecking, setAuthChecking] = useState(true);

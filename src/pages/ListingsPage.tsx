@@ -8,6 +8,14 @@ import { categoryService } from '../services/categoryService';
 import { modelService } from '../services/modelService';
 import { carService, CarServiceLoadState } from '../services/carService';
 import { VehicleIntelligenceSearchBar } from '../components/ai/VehicleIntelligenceSearchBar';
+import {
+  buildCarsSearchUrl,
+  EMPTY_FILTER_STATE,
+  ListingSortOption,
+  normalizeBodyTypeKey,
+} from '../utils/listingFilters';
+import { usePageSeo } from '../utils/seo';
+import { buildMarketplaceListingSeo } from '../utils/seoSchema';
 
 interface ListingsPageProps {
   cars: Car[];
@@ -18,6 +26,8 @@ interface ListingsPageProps {
   onInterested: (car: Car) => void;
   navigate: (route: string) => void;
   initialFilters?: Partial<FilterState>;
+  initialSortBy?: ListingSortOption;
+  initialFeaturedOnly?: boolean;
   initialAiQuery?: string;
 }
 
@@ -30,6 +40,8 @@ export const ListingsPage: React.FC<ListingsPageProps> = ({
   onInterested,
   navigate,
   initialFilters,
+  initialSortBy = 'newest',
+  initialFeaturedOnly = false,
   initialAiQuery,
 }) => {
   const [filters, setFilters] = useState<FilterState>({
@@ -49,7 +61,8 @@ export const ListingsPage: React.FC<ListingsPageProps> = ({
     searchQuery: initialFilters?.searchQuery || '',
   });
 
-  const [sortBy, setSortBy] = useState<'newest' | 'price_asc' | 'price_desc' | 'views' | 'featured'>('newest');
+  const [sortBy, setSortBy] = useState<ListingSortOption>(initialSortBy);
+  const [featuredOnly, setFeaturedOnly] = useState<boolean>(initialFeaturedOnly);
   const [visibleCount, setVisibleCount] = useState<number>(9);
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
   const [brands, setBrands] = useState<CarBrand[]>(() =>
@@ -61,6 +74,13 @@ export const ListingsPage: React.FC<ListingsPageProps> = ({
   });
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [loadState, setLoadState] = useState<CarServiceLoadState>(() => carService.getLoadState());
+
+  const listingSeo = useMemo(() => {
+    const url = buildCarsSearchUrl(filters, sortBy, featuredOnly);
+    const queryPart = url.includes('?') ? url.split('?')[1] : '';
+    return buildMarketplaceListingSeo(queryPart);
+  }, [filters, sortBy, featuredOnly]);
+  usePageSeo(listingSeo);
 
   useEffect(() => {
     const unsubLoad = carService.subscribeLoadState((state) => {
@@ -125,66 +145,86 @@ export const ListingsPage: React.FC<ListingsPageProps> = ({
   };
 
   const clearAllFilters = () => {
-    setFilters({
-      make: '',
-      model: '',
-      location: '',
-      minPrice: '',
-      maxPrice: '',
-      yearFrom: '',
-      yearTo: '',
-      bodyType: '',
-      condition: '',
-      transmission: '',
-      fuelType: '',
-      driveType: '',
-      maxMileage: '',
-      searchQuery: '',
-    });
+    setFilters({ ...EMPTY_FILTER_STATE });
+    setFeaturedOnly(false);
+    setSortBy('newest');
+    if (window.location.search) {
+      navigate('/cars');
+    }
   };
 
   // Filter and sort computation
   const filteredCars = useMemo(() => {
-    return cars.filter((car) => {
-      if (filters.searchQuery) {
-        const q = filters.searchQuery.toLowerCase();
-        const matches =
-          car.title.toLowerCase().includes(q) ||
-          car.make.toLowerCase().includes(q) ||
-          car.model.toLowerCase().includes(q) ||
-          car.location.toLowerCase().includes(q);
-        if (!matches) return false;
-      }
-      if (filters.make && car.make !== filters.make) return false;
-      if (filters.model && car.model !== filters.model) return false;
-      if (filters.location && !car.location.toLowerCase().includes(filters.location.toLowerCase()))
-        return false;
-      if (filters.minPrice !== '' && car.price < Number(filters.minPrice)) return false;
-      if (filters.maxPrice !== '' && car.price > Number(filters.maxPrice)) return false;
-      if (filters.yearFrom !== '' && car.year < Number(filters.yearFrom)) return false;
-      if (filters.yearTo !== '' && car.year > Number(filters.yearTo)) return false;
-      if (
-        filters.bodyType &&
-        (car.body_type || '').trim().toLowerCase() !== filters.bodyType.trim().toLowerCase()
-      ) {
-        return false;
-      }
-      if (filters.condition && car.condition !== filters.condition) return false;
-      if (filters.transmission && car.transmission !== filters.transmission) return false;
-      if (filters.fuelType && car.fuel_type !== filters.fuelType) return false;
-      if (filters.maxMileage !== '' && car.mileage > Number(filters.maxMileage)) return false;
-      return true;
-    }).sort((a, b) => {
-      if (sortBy === 'newest') return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
-      if (sortBy === 'price_asc') return a.price - b.price;
-      if (sortBy === 'price_desc') return b.price - a.price;
-      if (sortBy === 'views') return b.views_count - a.views_count;
-      if (sortBy === 'featured') return (b.is_featured ? 1 : 0) - (a.is_featured ? 1 : 0);
-      return 0;
-    });
-  }, [cars, filters, sortBy]);
+    return cars
+      .filter((car) => {
+        if (featuredOnly && !car.is_featured) return false;
+        if (filters.searchQuery) {
+          const q = filters.searchQuery.toLowerCase();
+          const matches =
+            car.title.toLowerCase().includes(q) ||
+            car.make.toLowerCase().includes(q) ||
+            car.model.toLowerCase().includes(q) ||
+            car.location.toLowerCase().includes(q);
+          if (!matches) return false;
+        }
+        if (
+          filters.make &&
+          (car.make || '').trim().toLowerCase() !== filters.make.trim().toLowerCase()
+        ) {
+          return false;
+        }
+        if (
+          filters.model &&
+          (car.model || '').trim().toLowerCase() !== filters.model.trim().toLowerCase()
+        ) {
+          return false;
+        }
+        if (filters.location && !car.location.toLowerCase().includes(filters.location.toLowerCase())) {
+          return false;
+        }
+        if (filters.minPrice !== '' && car.price < Number(filters.minPrice)) return false;
+        if (filters.maxPrice !== '' && car.price > Number(filters.maxPrice)) return false;
+        if (filters.yearFrom !== '' && car.year < Number(filters.yearFrom)) return false;
+        if (filters.yearTo !== '' && car.year > Number(filters.yearTo)) return false;
+        if (
+          filters.bodyType &&
+          normalizeBodyTypeKey(car.body_type) !== normalizeBodyTypeKey(filters.bodyType)
+        ) {
+          return false;
+        }
+        if (
+          filters.condition &&
+          (car.condition || '').trim().toLowerCase() !== filters.condition.trim().toLowerCase()
+        ) {
+          return false;
+        }
+        if (
+          filters.transmission &&
+          (car.transmission || '').trim().toLowerCase() !== filters.transmission.trim().toLowerCase()
+        ) {
+          return false;
+        }
+        if (
+          filters.fuelType &&
+          (car.fuel_type || '').trim().toLowerCase() !== filters.fuelType.trim().toLowerCase()
+        ) {
+          return false;
+        }
+        if (filters.maxMileage !== '' && car.mileage > Number(filters.maxMileage)) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        if (sortBy === 'newest') return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+        if (sortBy === 'price_asc') return a.price - b.price;
+        if (sortBy === 'price_desc') return b.price - a.price;
+        if (sortBy === 'views') return b.views_count - a.views_count;
+        if (sortBy === 'featured') return (b.is_featured ? 1 : 0) - (a.is_featured ? 1 : 0);
+        return 0;
+      });
+  }, [cars, filters, sortBy, featuredOnly]);
 
-  const activeChips: { key: keyof FilterState; label: string }[] = [];
+  const activeChips: { key: keyof FilterState | 'featuredOnly'; label: string }[] = [];
+  if (featuredOnly) activeChips.push({ key: 'featuredOnly', label: 'Featured Only' });
   if (filters.make) activeChips.push({ key: 'make', label: `Make: ${filters.make}` });
   if (filters.model) activeChips.push({ key: 'model', label: `Model: ${filters.model}` });
   if (filters.bodyType) activeChips.push({ key: 'bodyType', label: `Type: ${filters.bodyType}` });
@@ -302,8 +342,17 @@ export const ListingsPage: React.FC<ListingsPageProps> = ({
               >
                 <span>{chip.label}</span>
                 <button
-                  onClick={() => updateFilter(chip.key, '')}
+                  onClick={() => {
+                    if (chip.key === 'featuredOnly') {
+                      setFeaturedOnly(false);
+                    } else if (chip.key === 'maxPrice') {
+                      setFilters((prev) => ({ ...prev, minPrice: '', maxPrice: '' }));
+                    } else {
+                      updateFilter(chip.key, '');
+                    }
+                  }}
                   className="hover:text-[#EF233C]"
+                  aria-label={`Remove ${chip.label} filter`}
                 >
                   <X className="w-3 h-3" />
                 </button>

@@ -44,8 +44,16 @@ import {
   parseManifoldRoute,
   ParsedRouteResult,
 } from './utils/routing';
+import {
+  buildCarsSearchUrl,
+  EMPTY_FILTER_STATE,
+  ListingSortOption,
+  parseListingSearchParams,
+} from './utils/listingFilters';
 import { engineAudio } from './utils/engineAudio';
 import { musicLibrary } from './utils/musicLibraryService';
+import { usePageSeo } from './utils/seo';
+import { getStaticRouteSeo } from './utils/seoSchema';
 import { Car, FilterState } from './types';
 import { YouTubeMediaItem } from './data/brandsAndTypes';
 import { Loader2 } from 'lucide-react';
@@ -67,7 +75,21 @@ export function App() {
   const [dealerEditingCarId, setDealerEditingCarId] = useState<string | null>(
     () => routeState.dealerEditingCarId
   );
-  const [aiSearchQuery, setAiSearchQuery] = useState<string>('');
+  const [aiSearchQuery, setAiSearchQuery] = useState<string>(() =>
+    routeState.normalizedRoute === '/cars'
+      ? parseListingSearchParams(routeState.queryString || window.location.search).aiQuery
+      : ''
+  );
+  const [listingSortBy, setListingSortBy] = useState<ListingSortOption>(() =>
+    routeState.normalizedRoute === '/cars'
+      ? parseListingSearchParams(routeState.queryString || window.location.search).sortBy
+      : 'newest'
+  );
+  const [listingFeaturedOnly, setListingFeaturedOnly] = useState<boolean>(() =>
+    routeState.normalizedRoute === '/cars'
+      ? parseListingSearchParams(routeState.queryString || window.location.search).featuredOnly
+      : false
+  );
   const [assistantSignal, setAssistantSignal] = useState<number>(0);
   const [slugCar, setSlugCar] = useState<Car | null>(null);
   const [slugCarLoading, setSlugCarLoading] = useState(false);
@@ -114,23 +136,12 @@ export function App() {
     );
   };
 
-  // Filter state for search
-  const [filters, setFilters] = useState<FilterState>({
-    make: '',
-    model: '',
-    location: '',
-    minPrice: '',
-    maxPrice: '',
-    yearFrom: '',
-    yearTo: '',
-    bodyType: '',
-    condition: '',
-    transmission: '',
-    fuelType: '',
-    driveType: '',
-    maxMileage: '',
-    searchQuery: '',
-  });
+  // Filter state for search (hydrated cleanly from /cars query params on initial load)
+  const [filters, setFilters] = useState<FilterState>(() =>
+    routeState.normalizedRoute === '/cars'
+      ? parseListingSearchParams(routeState.queryString || window.location.search).filters
+      : { ...EMPTY_FILTER_STATE }
+  );
 
   // Modals state
   const [inquiryModalOpen, setInquiryModalOpen] = useState(false);
@@ -154,22 +165,14 @@ export function App() {
     setDealerEditingCarId(parsed.dealerEditingCarId);
 
     if (parsed.normalizedRoute === '/cars') {
-      const searchParams = new URLSearchParams(parsed.queryString || window.location.search);
-      const makeParam = searchParams.get('make') || '';
-      const typeParam = searchParams.get('type') || '';
-      const qParam = searchParams.get('q') || '';
-      const aiParam = searchParams.get('ai') || '';
-
-      if (makeParam || typeParam || qParam) {
-        setFilters((prev) => ({
-          ...prev,
-          ...(makeParam ? { make: makeParam } : {}),
-          ...(typeParam ? { bodyType: typeParam } : {}),
-          ...(qParam ? { searchQuery: qParam } : {}),
-        }));
-      }
-      setAiSearchQuery(aiParam);
+      const parsedSearch = parseListingSearchParams(parsed.queryString || '');
+      setFilters(parsedSearch.filters);
+      setListingSortBy(parsedSearch.sortBy);
+      setListingFeaturedOnly(parsedSearch.featuredOnly);
+      setAiSearchQuery(parsedSearch.aiQuery);
     } else {
+      setListingSortBy('newest');
+      setListingFeaturedOnly(false);
       setAiSearchQuery('');
     }
   };
@@ -284,16 +287,19 @@ export function App() {
     location: string;
     minPrice: number | '';
     maxPrice: number | '';
+    bodyType?: string;
   }) => {
-    setFilters((prev) => ({
-      ...prev,
+    const nextFilters: FilterState = {
+      ...EMPTY_FILTER_STATE,
       make: searchFilters.make,
       model: searchFilters.model,
       location: searchFilters.location,
       minPrice: searchFilters.minPrice,
       maxPrice: searchFilters.maxPrice,
-    }));
-    navigate('/cars');
+      bodyType: searchFilters.bodyType || '',
+    };
+    setFilters(nextFilters);
+    navigate(buildCarsSearchUrl(nextFilters));
   };
 
   const favoriteCars = publicCars.filter((c) => favorites.includes(c.id));
@@ -302,6 +308,27 @@ export function App() {
   const activeCar = selectedCarSlug
     ? slugCar || cars.find((c) => c.slug === selectedCarSlug || c.id === selectedCarSlug) || null
     : null;
+
+  const isMissingSlugCar =
+    routeState.isKnownRoute &&
+    currentRoute === '/cars/:slug' &&
+    !activeCar &&
+    !slugCarLoading;
+
+  const shouldApplyAppLevelSeo =
+    routeState.scope === 'admin' ||
+    routeState.scope === 'dealer' ||
+    !routeState.isKnownRoute ||
+    isMissingSlugCar;
+
+  const appLevelSeo = React.useMemo(() => {
+    if (!routeState.isKnownRoute || isMissingSlugCar) {
+      return getStaticRouteSeo('/404');
+    }
+    return getStaticRouteSeo(currentRoute, routeState.queryString);
+  }, [routeState.isKnownRoute, isMissingSlugCar, currentRoute, routeState.queryString]);
+
+  usePageSeo(appLevelSeo, shouldApplyAppLevelSeo);
 
   // Section 3: Admin Route Protection
   if (currentRoute === '/admin/login') {
@@ -424,6 +451,7 @@ export function App() {
               onPlayVideo={handlePlayCarVideo}
               onPlayMedia={handlePlayMediaVideo}
               onInterested={(car) => handleOpenInquiry(car)}
+              onOpenGeneralInquiry={() => handleOpenInquiry()}
               onSearch={handleHeroSearch}
               onOpenAdvancedSearch={() => setAdvancedSearchModalOpen(true)}
               navigate={navigate}
@@ -432,7 +460,7 @@ export function App() {
 
         {routeState.isKnownRoute && currentRoute === '/cars' && (
           <ListingsPage
-            key={`cars-${routeState.queryString}-${filters.make}-${filters.bodyType}-${filters.searchQuery}`}
+            key={`cars-${routeState.queryString}`}
             cars={publicCars}
             favorites={favorites}
             onToggleFavorite={toggleFavorite}
@@ -441,6 +469,8 @@ export function App() {
             onInterested={(car) => handleOpenInquiry(car)}
             navigate={navigate}
             initialFilters={filters}
+            initialSortBy={listingSortBy}
+            initialFeaturedOnly={listingFeaturedOnly}
             initialAiQuery={aiSearchQuery}
           />
         )}
@@ -556,9 +586,9 @@ export function App() {
         <Footer
           navigate={navigate}
           onFilterBrand={(brand) => {
-            setFilters((prev) => ({ ...prev, make: brand }));
-            navigate(`/cars?make=${encodeURIComponent(brand)}`);
+            navigate(buildCarsSearchUrl({ make: brand }));
           }}
+          onOpenInquiry={() => handleOpenInquiry()}
           onOpenAdminLogin={() => setAdminLoginModalOpen(true)}
         />
       )}
@@ -604,26 +634,9 @@ export function App() {
         onClose={() => setAdvancedSearchModalOpen(false)}
         filters={filters}
         onFilterChange={(key, value) => setFilters((prev) => ({ ...prev, [key]: value }))}
-        onResetFilters={() =>
-          setFilters({
-            make: '',
-            model: '',
-            location: '',
-            minPrice: '',
-            maxPrice: '',
-            yearFrom: '',
-            yearTo: '',
-            bodyType: '',
-            condition: '',
-            transmission: '',
-            fuelType: '',
-            driveType: '',
-            maxMileage: '',
-            searchQuery: '',
-          })
-        }
+        onResetFilters={() => setFilters({ ...EMPTY_FILTER_STATE })}
         totalMatchingCars={publicCars.length}
-        onApply={() => navigate('/cars')}
+        onApply={() => navigate(buildCarsSearchUrl(filters))}
       />
     </div>
   );

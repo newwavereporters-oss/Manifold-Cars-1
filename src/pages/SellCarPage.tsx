@@ -2,12 +2,15 @@ import React, { useState, useEffect } from 'react';
 import { ShieldCheck, Video, PhoneCall, CheckCircle2, ArrowRight } from 'lucide-react';
 import { CarBrand } from '../types';
 import { brandService } from '../services/brandService';
+import { usePageSeo } from '../utils/seo';
+import { getStaticRouteSeo } from '../utils/seoSchema';
 
 interface SellCarPageProps {
   navigate: (route: string) => void;
 }
 
 export const SellCarPage: React.FC<SellCarPageProps> = ({ navigate }) => {
+  usePageSeo(getStaticRouteSeo('/sell-a-car'));
   const [make, setMake] = useState('');
   const [model, setModel] = useState('');
   const [year, setYear] = useState('2021');

@@ -1,5 +1,7 @@
 import React from 'react';
 import { Compass, ArrowLeft, CarFront, Sparkles } from 'lucide-react';
+import { usePageSeo } from '../utils/seo';
+import { getStaticRouteSeo } from '../utils/seoSchema';
 
 interface NotFoundViewProps {
   path: string;
@@ -8,6 +10,8 @@ interface NotFoundViewProps {
 }
 
 export const NotFoundView: React.FC<NotFoundViewProps> = ({ path, navigate, scope = 'public' }) => {
+  usePageSeo(getStaticRouteSeo('/404'));
+
   const primaryAction =
     scope === 'admin'
       ? { label: 'Return to Admin Dashboard', route: '/admin/dashboard' }

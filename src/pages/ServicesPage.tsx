@@ -9,6 +9,8 @@ import {
   ArrowRight,
   PhoneCall,
 } from 'lucide-react';
+import { usePageSeo } from '../utils/seo';
+import { getStaticRouteSeo } from '../utils/seoSchema';
 
 interface ServicesPageProps {
   navigate: (route: string) => void;
@@ -16,6 +18,7 @@ interface ServicesPageProps {
 }
 
 export const ServicesPage: React.FC<ServicesPageProps> = ({ navigate, onOpenInquiry }) => {
+  usePageSeo(getStaticRouteSeo('/services'));
   const services = [
     {
       icon: Compass,

@@ -4,6 +4,8 @@ import { MEDIA_REVIEWS, YouTubeMediaItem } from '../data/brandsAndTypes';
 import { Car } from '../types';
 import { getCarCardPrimaryImage } from '../utils/carMedia';
 import { WatermarkedVehicleImage } from '../components/WatermarkedVehicleImage';
+import { usePageSeo } from '../utils/seo';
+import { getStaticRouteSeo } from '../utils/seoSchema';
 
 interface ReviewsPageProps {
   cars: Car[];
@@ -18,6 +20,7 @@ export const ReviewsPage: React.FC<ReviewsPageProps> = ({
   onSelectCar,
   navigate,
 }) => {
+  usePageSeo(getStaticRouteSeo('/reviews'));
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
 
   const categories = ['All', 'Car Review', 'Car Hunt', 'Buying Tips', 'Market Insights'];
@@ -94,6 +97,10 @@ export const ReviewsPage: React.FC<ReviewsPageProps> = ({
                 <img
                   src={item.thumbnail_url}
                   alt={item.title}
+                  width={640}
+                  height={360}
+                  loading="lazy"
+                  decoding="async"
                   className="w-full h-full object-cover filter brightness-90 group-hover:scale-105 transition-transform duration-300"
                   referrerPolicy="no-referrer"
                 />
