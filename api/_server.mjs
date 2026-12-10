@@ -16620,6 +16620,7 @@ var DEFAULT_FALLBACK_HTML_TEMPLATE = [
   "    <title>MANIFOLD | Buy Verified Cars in Nigeria</title>",
   '    <meta name="description" content="Discover verified cars for sale in Nigeria on MANIFOLD. Compare vehicle prices, explore trusted dealers and find your next car with confidence." />',
   '    <meta name="robots" content="index, follow" />',
+  '    <meta name="google-site-verification" content="UN8_Z_CX9s3-2OdhYiBuvrhII0sJvUGn1-iB7kEteV8" />',
   '    <link rel="canonical" href="https://manifold.com.ng/car-marketplace" />',
   "  </head>",
   "  <body>",

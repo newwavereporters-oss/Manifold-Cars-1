@@ -271,6 +271,11 @@ test('HTML injection writes escaped SEO tags, valid JSON-LD, and HTTP 404 status
   assert.equal(homeRendered.status, 200);
   assert.ok(homeRendered.html.includes('<title>MANIFOLD | Buy Verified Cars in Nigeria</title>'));
   assert.ok(homeRendered.html.includes('<link rel="canonical" href="https://manifold.com.ng/car-marketplace" />'));
+  assert.ok(
+    homeRendered.html.includes(
+      '<meta name="google-site-verification" content="UN8_Z_CX9s3-2OdhYiBuvrhII0sJvUGn1-iB7kEteV8" />'
+    )
+  );
   assert.ok(homeRendered.html.includes('<script id="manifold-structured-data" type="application/ld+json">'));
   assert.ok(homeRendered.html.includes('Find the right car. With confidence.'));
 
