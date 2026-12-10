@@ -1,76 +1,123 @@
 -- ==============================================================================
 -- MANIFOLD — CAR VIDEO BLOG & 8-IMAGE VEHICLE UPLOAD MIGRATION
 -- ==============================================================================
--- Idempotent, non-destructive PostgreSQL migration.
--- Preserves all existing tables, vehicles, car_images, and car_media records.
--- Does NOT create duplicate tables or duplicate storage buckets.
+-- Reviewed against the existing MANIFOLD schema and records supplied for review.
+-- Safe intent:
+--   * Reuses public.car_media and public.car_images.
+--   * Preserves existing vehicle/image/video records.
+--   * Preserves existing timestamp triggers and existing indexes.
+--   * Replaces only the six known car_media policies inspected for this migration.
+--   * Expands car_images positions from 1-2 to 1-8.
+--   * Does not delete image rows or add a race-prone image-count trigger.
+--
+-- IMPORTANT:
+--   * Run in Supabase SQL Editor during a quiet period.
+--   * Take a database backup first.
+--   * This SQL does not deploy or verify the application code.
+--   * Vimeo records must use media_type = 'external_video' because the existing
+--     car_media_check constraint requires youtube_url for media_type='youtube_video'.
+--   * The vehicle-images bucket remains PUBLIC. Public object URLs bypass Storage
+--     SELECT RLS; do not store sensitive/draft images there expecting RLS privacy.
 -- ==============================================================================
+
+BEGIN;
 
 -- ------------------------------------------------------------------------------
 -- 1. EXTEND public.car_media FOR EDITORIAL VIDEO BLOG + MULTI-PROVIDER EMBEDS
 -- ------------------------------------------------------------------------------
+
+-- Add columns without defaults on fields that need legacy-data inference.
+-- This prevents defaults such as 'youtube' or 'Car Review' from masking Vimeo
+-- and existing video_type values during the backfill.
 ALTER TABLE public.car_media
   ADD COLUMN IF NOT EXISTS slug TEXT,
   ADD COLUMN IF NOT EXISTS video_url TEXT,
-  ADD COLUMN IF NOT EXISTS video_provider TEXT DEFAULT 'youtube',
+  ADD COLUMN IF NOT EXISTS video_provider TEXT,
   ADD COLUMN IF NOT EXISTS embed_url TEXT,
   ADD COLUMN IF NOT EXISTS thumbnail_url TEXT,
-  ADD COLUMN IF NOT EXISTS category TEXT DEFAULT 'Car Review',
+  ADD COLUMN IF NOT EXISTS category TEXT,
   ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS is_featured BOOLEAN DEFAULT false,
-  ADD COLUMN IF NOT EXISTS created_by UUID,
   ADD COLUMN IF NOT EXISTS updated_by UUID;
 
--- Allow Vimeo entries where youtube_video_id or youtube_url may store canonical provider values
+-- Editorial videos are not attached to a vehicle.
+ALTER TABLE public.car_media
+  ALTER COLUMN car_id DROP NOT NULL;
+
+-- The existing youtube_video_id and youtube_url columns are nullable in the
+-- inspected schema. These guarded statements also support a schema where either
+-- column is still NOT NULL.
 DO $$
 BEGIN
   IF EXISTS (
-    SELECT 1 FROM information_schema.columns
-    WHERE table_schema = 'public' AND table_name = 'car_media' AND column_name = 'youtube_video_id'
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'car_media'
+      AND column_name = 'youtube_video_id'
       AND is_nullable = 'NO'
   ) THEN
-    ALTER TABLE public.car_media ALTER COLUMN youtube_video_id DROP NOT NULL;
+    ALTER TABLE public.car_media
+      ALTER COLUMN youtube_video_id DROP NOT NULL;
   END IF;
 
   IF EXISTS (
-    SELECT 1 FROM information_schema.columns
-    WHERE table_schema = 'public' AND table_name = 'car_media' AND column_name = 'youtube_url'
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'car_media'
+      AND column_name = 'youtube_url'
       AND is_nullable = 'NO'
   ) THEN
-    ALTER TABLE public.car_media ALTER COLUMN youtube_url DROP NOT NULL;
+    ALTER TABLE public.car_media
+      ALTER COLUMN youtube_url DROP NOT NULL;
   END IF;
-END $$;
+END
+$$;
 
--- Ensure video_provider check constraint exists safely
+-- Restrict provider values to the two supported providers.
 DO $$
 BEGIN
   IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint
+    SELECT 1
+    FROM pg_constraint
     WHERE conname = 'chk_car_media_video_provider'
       AND conrelid = 'public.car_media'::regclass
   ) THEN
     ALTER TABLE public.car_media
       ADD CONSTRAINT chk_car_media_video_provider
-      CHECK (video_provider IS NULL OR video_provider IN ('youtube', 'vimeo'));
+      CHECK (
+        video_provider IS NULL
+        OR video_provider IN ('youtube', 'vimeo')
+      );
   END IF;
-END $$;
+END
+$$;
 
--- Backfill newly added columns from existing car_media rows without data loss
-UPDATE public.car_media cm
+-- Backfill new fields while correctly detecting legacy Vimeo URLs.
+-- Explicitly stored provider values are retained unless the URL proves Vimeo.
+UPDATE public.car_media AS cm
 SET
-  video_url = COALESCE(NULLIF(pg_catalog.btrim(cm.video_url), ''), NULLIF(pg_catalog.btrim(cm.youtube_url), '')),
-  video_provider = COALESCE(
-    NULLIF(pg_catalog.lower(pg_catalog.btrim(cm.video_provider)), ''),
-    CASE
-      WHEN COALESCE(cm.youtube_url, '') ~* 'vimeo\.com' THEN 'vimeo'
-      ELSE 'youtube'
-    END
+  video_url = COALESCE(
+    NULLIF(pg_catalog.btrim(cm.video_url), ''),
+    NULLIF(pg_catalog.btrim(cm.youtube_url), '')
   ),
+  video_provider = CASE
+    WHEN COALESCE(cm.video_url, '') ~* 'vimeo\.com'
+      OR COALESCE(cm.youtube_url, '') ~* 'vimeo\.com'
+      THEN 'vimeo'
+    WHEN pg_catalog.lower(pg_catalog.btrim(COALESCE(cm.video_provider, '')))
+         IN ('youtube', 'vimeo')
+      THEN pg_catalog.lower(pg_catalog.btrim(cm.video_provider))
+    ELSE 'youtube'
+  END,
   embed_url = COALESCE(
     NULLIF(pg_catalog.btrim(cm.embed_url), ''),
     CASE
       WHEN NULLIF(pg_catalog.btrim(cm.youtube_video_id), '') IS NOT NULL
-        THEN 'https://www.youtube-nocookie.com/embed/' || pg_catalog.btrim(cm.youtube_video_id) || '?rel=0'
+        THEN 'https://www.youtube-nocookie.com/embed/'
+             || pg_catalog.btrim(cm.youtube_video_id)
+             || '?rel=0'
       ELSE NULL
     END
   ),
@@ -80,17 +127,20 @@ SET
   ),
   category = COALESCE(
     NULLIF(pg_catalog.btrim(cm.category), ''),
-    CASE pg_catalog.lower(COALESCE(cm.video_type::TEXT, 'full_review'))
-      WHEN 'walkaround' THEN 'Walkaround'
+    CASE pg_catalog.lower(COALESCE(cm.video_type::TEXT, ''))
+      WHEN 'car_walkaround' THEN 'Walkaround'
       WHEN 'buying_guide' THEN 'Buying Guide'
       WHEN 'car_hunt' THEN 'Car Hunt'
+      WHEN 'market_insight' THEN 'Market Insight'
+      WHEN 'car_review' THEN 'Car Review'
+      WHEN 'other' THEN 'Other'
       ELSE 'Car Review'
     END
   ),
   published_at = COALESCE(
     cm.published_at,
     CASE
-      WHEN COALESCE(NULLIF(pg_catalog.lower(pg_catalog.btrim(cm.status::TEXT)), ''), 'published') = 'published'
+      WHEN pg_catalog.lower(pg_catalog.btrim(cm.status::TEXT)) = 'published'
         THEN COALESCE(cm.created_at, NOW())
       ELSE NULL
     END
@@ -98,9 +148,16 @@ SET
 WHERE cm.video_url IS NULL
    OR cm.embed_url IS NULL
    OR cm.category IS NULL
-   OR (cm.published_at IS NULL AND COALESCE(NULLIF(pg_catalog.lower(pg_catalog.btrim(cm.status::TEXT)), ''), 'published') = 'published');
+   OR cm.published_at IS NULL
+   OR cm.video_provider IS NULL;
 
--- Generate deterministic unique slugs for existing car_media rows missing slugs
+-- Set defaults only after legacy rows have been inferred.
+ALTER TABLE public.car_media
+  ALTER COLUMN video_provider SET DEFAULT 'youtube',
+  ALTER COLUMN category SET DEFAULT 'Car Review',
+  ALTER COLUMN is_featured SET DEFAULT false;
+
+-- Generate unique slugs for existing rows that do not yet have one.
 DO $$
 DECLARE
   v_row RECORD;
@@ -124,19 +181,29 @@ BEGIN
       ),
       '-'
     );
+
     IF v_base = '' THEN
-      v_base := 'video-' || pg_catalog.substring(pg_catalog.regexp_replace(v_row.row_id, '[^a-zA-Z0-9]', '', 'g') FROM 1 FOR 8);
+      v_base := 'video-' || pg_catalog.left(
+        pg_catalog.regexp_replace(v_row.row_id, '[^a-zA-Z0-9]', '', 'g'),
+        8
+      );
     END IF;
 
     v_candidate := v_base;
     v_suffix := 1;
+
     LOOP
       SELECT EXISTS (
-        SELECT 1 FROM public.car_media other
+        SELECT 1
+        FROM public.car_media AS other
         WHERE other.id::TEXT <> v_row.row_id
-          AND pg_catalog.lower(COALESCE(other.slug, '')) = pg_catalog.lower(v_candidate)
-      ) INTO v_exists;
+          AND pg_catalog.lower(COALESCE(other.slug, ''))
+              = pg_catalog.lower(v_candidate)
+      )
+      INTO v_exists;
+
       EXIT WHEN NOT v_exists;
+
       v_suffix := v_suffix + 1;
       v_candidate := v_base || '-' || v_suffix::TEXT;
     END LOOP;
@@ -145,269 +212,198 @@ BEGIN
     SET slug = v_candidate
     WHERE id::TEXT = v_row.row_id;
   END LOOP;
-END $$;
+END
+$$;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_car_media_slug_unique
   ON public.car_media (pg_catalog.lower(slug))
-  WHERE slug IS NOT NULL AND pg_catalog.btrim(slug) <> '';
+  WHERE slug IS NOT NULL
+    AND pg_catalog.btrim(slug) <> '';
 
 CREATE INDEX IF NOT EXISTS idx_car_media_blog_published
   ON public.car_media (status, published_at DESC NULLS LAST, created_at DESC)
   WHERE car_id IS NULL;
 
--- Harden public.car_media RLS:
---   - Public / anon only reads published rows (and vehicle walkarounds only when car is PUBLISHED)
---   - Dealers can manage ONLY their own vehicle walkarounds (car_id IS NOT NULL), NEVER general Video Blog (car_id IS NULL)
---   - Active Admins manage all car_media via public.is_active_admin()
-DO $$
-DECLARE
-  pol RECORD;
-BEGIN
-  ALTER TABLE public.car_media ENABLE ROW LEVEL SECURITY;
-  REVOKE ALL ON public.car_media FROM PUBLIC, anon;
-  GRANT SELECT ON public.car_media TO anon;
-  GRANT SELECT, INSERT, UPDATE, DELETE ON public.car_media TO authenticated;
+-- Reconcile only the six existing policy names that were inspected.
+-- Do not drop unrelated policies on this table.
+ALTER TABLE public.car_media ENABLE ROW LEVEL SECURITY;
 
-  FOR pol IN
-    SELECT policyname FROM pg_policies
-    WHERE schemaname = 'public' AND tablename = 'car_media'
-  LOOP
-    EXECUTE format('DROP POLICY IF EXISTS %I ON public.car_media', pol.policyname);
-  END LOOP;
+DROP POLICY IF EXISTS "Public read car media" ON public.car_media;
+DROP POLICY IF EXISTS "Dealers view own car media" ON public.car_media;
+DROP POLICY IF EXISTS "Dealers insert own car media" ON public.car_media;
+DROP POLICY IF EXISTS "Dealers update own car media" ON public.car_media;
+DROP POLICY IF EXISTS "Dealers delete own car media" ON public.car_media;
+DROP POLICY IF EXISTS "Admins full access car media" ON public.car_media;
 
-  IF EXISTS (
-    SELECT 1 FROM pg_proc p
-    JOIN pg_namespace n ON n.oid = p.pronamespace
-    WHERE n.nspname = 'public' AND p.proname = 'is_car_published'
-  ) THEN
-    EXECUTE $pol$
-      CREATE POLICY "Public read car media" ON public.car_media
-        FOR SELECT TO anon, authenticated
-        USING (
-          pg_catalog.lower(pg_catalog.btrim(COALESCE(status::TEXT, ''))) = 'published'
-          AND (
-            car_id IS NULL
-            OR public.is_car_published(car_id::TEXT)
-          )
-        )
-    $pol$;
-  ELSE
-    EXECUTE $pol$
-      CREATE POLICY "Public read car media" ON public.car_media
-        FOR SELECT TO anon, authenticated
-        USING (
-          pg_catalog.lower(pg_catalog.btrim(COALESCE(status::TEXT, ''))) = 'published'
-          AND (
-            car_id IS NULL
-            OR EXISTS (
-              SELECT 1 FROM public.cars c
-              WHERE c.id::TEXT = car_media.car_id::TEXT
-                AND pg_catalog.upper(COALESCE(c.status::TEXT, '')) = 'PUBLISHED'
-            )
-          )
-        )
-    $pol$;
-  END IF;
+CREATE POLICY "Public read car media"
+  ON public.car_media
+  FOR SELECT
+  TO anon, authenticated
+  USING (
+    pg_catalog.lower(pg_catalog.btrim(status::TEXT)) = 'published'
+    AND (
+      car_id IS NULL
+      OR public.is_car_published(car_id::TEXT)
+    )
+  );
 
-  IF EXISTS (
-    SELECT 1 FROM pg_proc p
-    JOIN pg_namespace n ON n.oid = p.pronamespace
-    WHERE n.nspname = 'public' AND p.proname = 'current_dealer_id'
-  ) THEN
-    EXECUTE $pol$
-      CREATE POLICY "Dealers view own car media" ON public.car_media
-        FOR SELECT TO authenticated
-        USING (
-          public.current_dealer_id() IS NOT NULL
-          AND car_id IS NOT NULL
-          AND EXISTS (
-            SELECT 1 FROM public.cars c
-            WHERE c.id::TEXT = car_media.car_id::TEXT
-              AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
-          )
-        )
-    $pol$;
-    EXECUTE $pol$
-      CREATE POLICY "Dealers insert own car media" ON public.car_media
-        FOR INSERT TO authenticated
-        WITH CHECK (
-          public.current_dealer_id() IS NOT NULL
-          AND car_id IS NOT NULL
-          AND EXISTS (
-            SELECT 1 FROM public.cars c
-            WHERE c.id::TEXT = car_media.car_id::TEXT
-              AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
-          )
-        )
-    $pol$;
-    EXECUTE $pol$
-      CREATE POLICY "Dealers update own car media" ON public.car_media
-        FOR UPDATE TO authenticated
-        USING (
-          public.current_dealer_id() IS NOT NULL
-          AND car_id IS NOT NULL
-          AND EXISTS (
-            SELECT 1 FROM public.cars c
-            WHERE c.id::TEXT = car_media.car_id::TEXT
-              AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
-          )
-        )
-        WITH CHECK (
-          public.current_dealer_id() IS NOT NULL
-          AND car_id IS NOT NULL
-          AND EXISTS (
-            SELECT 1 FROM public.cars c
-            WHERE c.id::TEXT = car_media.car_id::TEXT
-              AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
-          )
-        )
-    $pol$;
-    EXECUTE $pol$
-      CREATE POLICY "Dealers delete own car media" ON public.car_media
-        FOR DELETE TO authenticated
-        USING (
-          public.current_dealer_id() IS NOT NULL
-          AND car_id IS NOT NULL
-          AND EXISTS (
-            SELECT 1 FROM public.cars c
-            WHERE c.id::TEXT = car_media.car_id::TEXT
-              AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
-          )
-        )
-    $pol$;
-  END IF;
+CREATE POLICY "Dealers view own car media"
+  ON public.car_media
+  FOR SELECT
+  TO authenticated
+  USING (
+    public.current_dealer_id() IS NOT NULL
+    AND car_id IS NOT NULL
+    AND EXISTS (
+      SELECT 1
+      FROM public.cars AS c
+      WHERE c.id::TEXT = car_media.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+    )
+  );
 
-  IF EXISTS (
-    SELECT 1 FROM pg_proc p
-    JOIN pg_namespace n ON n.oid = p.pronamespace
-    WHERE n.nspname = 'public' AND p.proname = 'is_active_admin'
-  ) THEN
-    EXECUTE 'CREATE POLICY "Admins full access car media" ON public.car_media FOR ALL TO authenticated USING (public.is_active_admin()) WITH CHECK (public.is_active_admin())';
-  END IF;
-END $$;
+CREATE POLICY "Dealers insert own car media"
+  ON public.car_media
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    public.current_dealer_id() IS NOT NULL
+    AND car_id IS NOT NULL
+    AND EXISTS (
+      SELECT 1
+      FROM public.cars AS c
+      WHERE c.id::TEXT = car_media.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+    )
+  );
+
+CREATE POLICY "Dealers update own car media"
+  ON public.car_media
+  FOR UPDATE
+  TO authenticated
+  USING (
+    public.current_dealer_id() IS NOT NULL
+    AND car_id IS NOT NULL
+    AND EXISTS (
+      SELECT 1
+      FROM public.cars AS c
+      WHERE c.id::TEXT = car_media.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+    )
+  )
+  WITH CHECK (
+    public.current_dealer_id() IS NOT NULL
+    AND car_id IS NOT NULL
+    AND EXISTS (
+      SELECT 1
+      FROM public.cars AS c
+      WHERE c.id::TEXT = car_media.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+    )
+  );
+
+CREATE POLICY "Dealers delete own car media"
+  ON public.car_media
+  FOR DELETE
+  TO authenticated
+  USING (
+    public.current_dealer_id() IS NOT NULL
+    AND car_id IS NOT NULL
+    AND EXISTS (
+      SELECT 1
+      FROM public.cars AS c
+      WHERE c.id::TEXT = car_media.car_id::TEXT
+        AND c.dealer_id::TEXT = public.current_dealer_id()::TEXT
+    )
+  );
+
+CREATE POLICY "Admins full access car media"
+  ON public.car_media
+  FOR ALL
+  TO authenticated
+  USING (public.is_active_admin())
+  WITH CHECK (public.is_active_admin());
 
 -- ------------------------------------------------------------------------------
--- 2. EXTEND public.car_images FOR UP TO 8 ORDERED WEBP IMAGES PER VEHICLE
+-- 2. EXTEND public.car_images FOR UP TO 8 ORDERED IMAGES PER VEHICLE
 -- ------------------------------------------------------------------------------
+
 ALTER TABLE public.car_images
-  ADD COLUMN IF NOT EXISTS storage_path TEXT,
-  ADD COLUMN IF NOT EXISTS position INTEGER DEFAULT 1,
-  ADD COLUMN IF NOT EXISTS is_primary BOOLEAN DEFAULT false;
+  ADD COLUMN IF NOT EXISTS storage_path TEXT;
 
--- Backfill legacy cars.gallery_image_1_url / gallery_image_2_url safely into car_images
-INSERT INTO public.car_images (id, car_id, image_url, position, is_primary)
+-- The existing table already has position and is_primary. Do not redefine them.
+
+-- Backfill legacy gallery columns only where that slot is not already present.
+-- The existing car_images.id is UUID, so use gen_random_uuid().
+INSERT INTO public.car_images
+  (id, car_id, image_url, position, is_primary)
 SELECT
-  c.id::TEXT || '_img_1',
+  gen_random_uuid(),
   c.id,
   pg_catalog.btrim(c.gallery_image_1_url),
   1,
   true
-FROM public.cars c
+FROM public.cars AS c
 WHERE NULLIF(pg_catalog.btrim(COALESCE(c.gallery_image_1_url, '')), '') IS NOT NULL
   AND NOT EXISTS (
-    SELECT 1 FROM public.car_images ci
-    WHERE ci.car_id::TEXT = c.id::TEXT AND ci.position = 1
+    SELECT 1
+    FROM public.car_images AS ci
+    WHERE ci.car_id = c.id
+      AND ci.position = 1
   );
 
-INSERT INTO public.car_images (id, car_id, image_url, position, is_primary)
+INSERT INTO public.car_images
+  (id, car_id, image_url, position, is_primary)
 SELECT
-  c.id::TEXT || '_img_2',
+  gen_random_uuid(),
   c.id,
   pg_catalog.btrim(c.gallery_image_2_url),
   2,
   false
-FROM public.cars c
+FROM public.cars AS c
 WHERE NULLIF(pg_catalog.btrim(COALESCE(c.gallery_image_2_url, '')), '') IS NOT NULL
   AND NOT EXISTS (
-    SELECT 1 FROM public.car_images ci
-    WHERE ci.car_id::TEXT = c.id::TEXT AND ci.position = 2
+    SELECT 1
+    FROM public.car_images AS ci
+    WHERE ci.car_id = c.id
+      AND ci.position = 2
   );
 
--- Deduplicate any rare duplicate (car_id, position) rows before adding constraint/trigger
-DO $$
-DECLARE
-  v_dup RECORD;
-BEGIN
-  FOR v_dup IN
-    SELECT ctid
-    FROM (
-      SELECT
-        ctid,
-        ROW_NUMBER() OVER (
-          PARTITION BY car_id, position
-          ORDER BY is_primary DESC, created_at DESC NULLS LAST, id DESC
-        ) AS rn
-      FROM public.car_images
-    ) ranked
-    WHERE ranked.rn > 1
-  LOOP
-    DELETE FROM public.car_images WHERE ctid = v_dup.ctid;
-  END LOOP;
-END $$;
+-- The inspected table already has UNIQUE (car_id, position), so retain it.
+-- Replace the old CHECK that allowed only positions 1 and 2 with positions 1-8.
+-- Drop the earlier draft constraint name too, if a partial prior attempt created it.
+ALTER TABLE public.car_images
+  DROP CONSTRAINT IF EXISTS car_images_position_check;
 
--- Clamp out-of-range positions if any exist before CHECK
-DELETE FROM public.car_images WHERE position IS NULL OR position < 1 OR position > 8;
+ALTER TABLE public.car_images
+  DROP CONSTRAINT IF EXISTS chk_car_images_position_1_8;
 
-DO $$
-BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint
-    WHERE conname = 'chk_car_images_position_1_8'
-      AND conrelid = 'public.car_images'::regclass
-  ) THEN
-    ALTER TABLE public.car_images
-      ADD CONSTRAINT chk_car_images_position_1_8
-      CHECK (position >= 1 AND position <= 8);
-  END IF;
-END $$;
+ALTER TABLE public.car_images
+  ADD CONSTRAINT car_images_position_check
+  CHECK (position BETWEEN 1 AND 8);
 
-CREATE INDEX IF NOT EXISTS idx_car_images_car_position
-  ON public.car_images (car_id, is_primary DESC, position ASC);
-
-CREATE OR REPLACE FUNCTION public.enforce_max_8_car_images()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-SET search_path = ''
-AS $$
-DECLARE
-  v_count INTEGER;
-BEGIN
-  IF NEW.position IS NULL OR NEW.position < 1 OR NEW.position > 8 THEN
-    RAISE EXCEPTION 'Vehicle image position must be between 1 and 8';
-  END IF;
-
-  IF TG_OP = 'INSERT' THEN
-    SELECT COUNT(*) INTO v_count
-    FROM public.car_images ci
-    WHERE ci.car_id::TEXT = NEW.car_id::TEXT
-      AND ci.id::TEXT <> COALESCE(NEW.id::TEXT, '');
-    IF v_count >= 8 THEN
-      RAISE EXCEPTION 'Maximum of 8 images allowed per vehicle listing';
-    END IF;
-  END IF;
-
-  RETURN NEW;
-END;
-$$;
-
-DROP TRIGGER IF EXISTS trg_enforce_max_8_car_images ON public.car_images;
-CREATE TRIGGER trg_enforce_max_8_car_images
-  BEFORE INSERT OR UPDATE ON public.car_images
-  FOR EACH ROW
-  EXECUTE FUNCTION public.enforce_max_8_car_images();
+-- Do not delete image rows and do not add a COUNT(*) trigger.
+-- UNIQUE (car_id, position) plus CHECK (position BETWEEN 1 AND 8) ensures
+-- that no vehicle can have more than eight distinct image positions.
+-- Preserve existing indexes and trg_car_images_updated_at.
 
 -- ------------------------------------------------------------------------------
 -- 3. ENFORCE WEBP-ONLY NEW UPLOADS IN 'vehicle-images' BUCKET
---    (Existing legacy .jpg/.jpeg objects remain readable via Storage SELECT RLS.)
 -- ------------------------------------------------------------------------------
-INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
-VALUES (
-  'vehicle-images',
-  'vehicle-images',
-  true,
-  102400,
-  ARRAY['image/webp']
-)
+
+-- Existing bucket was verified as public with a 100 KB limit.
+-- Existing Storage policies are intentionally left unchanged.
+-- This changes the bucket's accepted MIME type for NEW uploads to WebP only.
+INSERT INTO storage.buckets
+  (id, name, public, file_size_limit, allowed_mime_types)
+VALUES
+  (
+    'vehicle-images',
+    'vehicle-images',
+    true,
+    102400,
+    ARRAY['image/webp']
+  )
 ON CONFLICT (id) DO UPDATE
 SET
   public = true,
@@ -415,3 +411,5 @@ SET
   allowed_mime_types = ARRAY['image/webp'];
 
 NOTIFY pgrst, 'reload schema';
+
+COMMIT;
