@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { Suspense, useState, useEffect } from 'react';
 import { Header } from './components/Header';
 import { Footer } from './components/Footer';
 import { HomePage } from './pages/HomePage';
@@ -13,6 +13,11 @@ import { SellCarPage } from './pages/SellCarPage';
 import { ServicesPage } from './pages/ServicesPage';
 import { AboutPage } from './pages/AboutPage';
 import { PartnersPage } from './pages/PartnersPage';
+import { SEO_HUB_SLUG_SET } from './data/seoHubMeta';
+
+const SeoGuidePage = React.lazy(() =>
+  import('./pages/SeoGuidePage').then((mod) => ({ default: mod.SeoGuidePage }))
+);
 import { AdminLoginPage } from './pages/admin/AdminLoginPage';
 import { AdminDashboardPage } from './pages/admin/AdminDashboardPage';
 import { AdminEditCarPage } from './pages/admin/AdminEditCarPage';
@@ -561,6 +566,30 @@ export function App() {
 
         {routeState.isKnownRoute && currentRoute === '/partners' && (
           <PartnersPage navigate={navigate} />
+        )}
+
+        {routeState.isKnownRoute && SEO_HUB_SLUG_SET.has(currentRoute) && (
+          <Suspense
+            fallback={
+              <div className="min-h-screen bg-white pt-32 pb-20 flex flex-col items-center justify-center">
+                <Loader2 className="w-8 h-8 animate-spin text-[#EF233C] mb-3" />
+                <p className="text-xs uppercase tracking-widest font-bold text-gray-500">
+                  Loading Automotive Guide...
+                </p>
+              </div>
+            }
+          >
+            <SeoGuidePage
+              slug={currentRoute}
+              cars={publicCars}
+              favorites={favorites}
+              onToggleFavorite={toggleFavorite}
+              onSelectCar={handleSelectCar}
+              onPlayVideo={handlePlayCarVideo}
+              onInterested={(car) => handleOpenInquiry(car)}
+              navigate={navigate}
+            />
+          </Suspense>
         )}
       </main>
 

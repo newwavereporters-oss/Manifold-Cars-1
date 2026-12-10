@@ -1,3 +1,5 @@
+import { SEO_HUB_GUIDES } from '../data/seoHubMeta.js';
+
 export type RouteScope = 'public' | 'dealer' | 'admin';
 
 export interface ParsedRouteResult {
@@ -26,6 +28,7 @@ const KNOWN_PUBLIC_EXACT = new Set([
   '/services',
   '/about',
   '/partners',
+  ...SEO_HUB_GUIDES.map((g) => g.slug),
 ]);
 
 const RESERVED_ROOT_SEGMENTS = new Set([
@@ -48,6 +51,7 @@ const RESERVED_ROOT_SEGMENTS = new Set([
   'favicon.ico',
   'robots.txt',
   'sitemap.xml',
+  ...SEO_HUB_GUIDES.map((g) => g.slug.slice(1).toLowerCase()),
 ]);
 
 const KNOWN_ADMIN_PREFIXES = [

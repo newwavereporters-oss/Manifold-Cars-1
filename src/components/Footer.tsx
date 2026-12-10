@@ -2,6 +2,7 @@ import React from 'react';
 import { Youtube, Instagram, Facebook, Twitter, Mail, MapPin } from 'lucide-react';
 import { useRole } from '../context/RoleContext';
 import { ManifoldBrandMark } from './ManifoldBrandMark';
+import { SEO_HUB_GUIDES, SeoGuideCategory } from '../data/seoHubMeta';
 
 interface FooterProps {
   navigate: (route: string) => void;
@@ -301,6 +302,56 @@ export const Footer: React.FC<FooterProps> = ({
                 </li>
               )}
             </ul>
+          </div>
+        </div>
+
+        {/* Dedicated SEO Content Hub Navigation Section */}
+        <div
+          aria-label="Automotive Buying Guides & Resources"
+          className="py-8 border-b border-white/10 space-y-5"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-white">
+              Nigerian Car Buying Guides &amp; Ownership Resources
+            </h4>
+            <span className="text-xs text-gray-400">
+              Practical advice on pricing, models, inspections &amp; maintenance
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6 sm:gap-8">
+            {(
+              [
+                'Buying & Pricing Guides',
+                'Brands & Vehicle Types',
+                'Inspections & Maintenance',
+              ] as SeoGuideCategory[]
+            ).map((category) => {
+              const items = SEO_HUB_GUIDES.filter((g) => g.category === category);
+              return (
+                <div key={category} className="space-y-2.5">
+                  <h5 className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
+                    {category}
+                  </h5>
+                  <ul className="space-y-2 text-[13px] text-gray-300">
+                    {items.map((guide) => (
+                      <li key={guide.slug}>
+                        <a
+                          href={guide.slug}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            handleNav(guide.slug);
+                          }}
+                          className="hover:text-white transition-colors inline-block leading-snug"
+                        >
+                          {guide.shortTitle}
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              );
+            })}
           </div>
         </div>
 

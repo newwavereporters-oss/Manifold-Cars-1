@@ -29,6 +29,7 @@ import {
   buildVehicleDetailSeo,
   getStaticRouteSeo,
 } from '../../src/utils/seoSchema.js';
+import { SEO_HUB_GUIDES, getSeoGuideMetaBySlug } from '../../src/data/seoHubMeta.js';
 
 export const SITEMAP_SPLIT_THRESHOLD = 40000;
 
@@ -49,6 +50,11 @@ export const STATIC_SITEMAP_ROUTES: StaticSitemapRoute[] = [
   { path: '/about', changefreq: 'monthly', priority: '0.6' },
   { path: '/partners', changefreq: 'monthly', priority: '0.6' },
   { path: '/3d-world', changefreq: 'weekly', priority: '0.6' },
+  ...SEO_HUB_GUIDES.map((g) => ({
+    path: g.slug,
+    changefreq: 'weekly' as const,
+    priority: '0.8',
+  })),
 ];
 
 export function generateRobotsTxt(siteUrl = CANONICAL_SITE_URL): string {
@@ -759,8 +765,44 @@ export async function resolveSeoAndHtmlForRequest(
     };
   }
 
-  // 5. Public Static & Marketplace Routes
+  // 5. Public Static, SEO Hub Guides & Marketplace Routes
   const seo = getStaticRouteSeo(parsed.normalizedRoute, parsed.queryString);
+  const matchedGuide = getSeoGuideMetaBySlug(parsed.normalizedRoute);
+  if (matchedGuide) {
+    const relatedLinksHtml = matchedGuide.relatedSlugs
+      .map((relSlug) => getSeoGuideMetaBySlug(relSlug))
+      .filter((g): g is NonNullable<typeof g> => Boolean(g))
+      .map((g) => `<a href="${escapeHtml(g.slug)}">${escapeHtml(g.shortTitle)}</a>`)
+      .join(' · ');
+
+    const faqHtml = matchedGuide.faqs
+      .map(
+        (faq) =>
+          `<section><h2>${escapeHtml(faq.question)}</h2><p>${escapeHtml(faq.answer)}</p></section>`
+      )
+      .join('\n');
+
+    const guideExtraHtml = [
+      `<p>${escapeHtml(matchedGuide.introSummary)}</p>`,
+      `<p><a href="${escapeHtml(matchedGuide.browseHref)}">${escapeHtml(matchedGuide.browseLabel)}</a></p>`,
+      faqHtml,
+      relatedLinksHtml ? `<nav aria-label="Related Buying Guides">${relatedLinksHtml}</nav>` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const html = injectSeoIntoHtml(
+      baseHtml,
+      seo,
+      buildSemanticPageSummaryHtml({
+        heading: matchedGuide.h1,
+        description: matchedGuide.metaDescription,
+        extraHtml: guideExtraHtml,
+      })
+    );
+    return { status: 200, html, seo };
+  }
+
   const staticHeadingMap: Record<string, string> = {
     '/car-marketplace': 'Find the right car. With confidence.',
     '/cars': 'Verified Cars for Sale in Nigeria',
@@ -785,6 +827,11 @@ export async function resolveSeoAndHtmlForRequest(
           '<a href="/cars?make=Lexus">Lexus Cars</a> · ',
           '<a href="/cars?make=Mercedes-Benz">Mercedes-Benz Cars</a>',
           '</section>',
+          '<nav aria-label="Nigerian Car Buying Guides">',
+          SEO_HUB_GUIDES.map(
+            (g) => `<a href="${escapeHtml(g.slug)}">${escapeHtml(g.shortTitle)}</a>`
+          ).join(' · '),
+          '</nav>',
         ].join('')
       : '';
 

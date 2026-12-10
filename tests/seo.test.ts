@@ -12,10 +12,14 @@ import {
 import {
   buildDealerStorefrontSeo,
   buildMarketplaceListingSeo,
+  buildSeoGuideMetadata,
   buildVehicleDetailSeo,
   CANONICAL_SITE_URL,
   getStaticRouteSeo,
 } from '../src/utils/seoSchema.ts';
+import { SEO_HUB_GUIDES } from '../src/data/seoHubMeta.ts';
+import { countSeoGuideWords, getSeoGuideContentBySlug } from '../src/data/seoGuides/index.ts';
+import { parseManifoldRoute } from '../src/utils/routing.ts';
 
 function isBlockedByRobots(robotsTxt: string, testPath: string): boolean {
   const lines = robotsTxt
@@ -49,6 +53,7 @@ test('robots.txt blocks private portals and APIs without blocking public marketp
   assert.equal(isBlockedByRobots(txt, '/cars/toyota-camry-2022'), false);
   assert.equal(isBlockedByRobots(txt, '/dealers'), false);
   assert.equal(isBlockedByRobots(txt, '/dealers/apex-luxury-motors'), false);
+  assert.equal(isBlockedByRobots(txt, '/cars-for-sale-in-nigeria'), false);
   assert.equal(isBlockedByRobots(txt, '/assets/main.js'), false);
 
   // Verify static public/robots.txt matches dynamic generator
@@ -289,4 +294,99 @@ test('HTML injection writes escaped SEO tags, valid JSON-LD, and HTTP 404 status
   });
   assert.equal(injected.includes('</script><script>alert(1)'), false);
   assert.ok(injected.includes('\\u003c/script>'));
+});
+
+test('15-page automotive SEO content hub satisfies depth (>=1500 words), unique titles, routing, SSR, and sitemap coverage', async () => {
+  assert.equal(SEO_HUB_GUIDES.length, 15, 'Must define exactly 15 SEO guide pages');
+
+  const slugs = new Set<string>();
+  const seoTitles = new Set<string>();
+  const h1s = new Set<string>();
+  const descriptions = new Set<string>();
+
+  const sitemapResult = generateSitemapXml({ cars: [], dealers: [] });
+  const indexHtml = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf8');
+
+  for (const guide of SEO_HUB_GUIDES) {
+    assert.ok(guide.slug.startsWith('/'), `Slug must start with '/': ${guide.slug}`);
+    assert.ok(/^Manifold Cars \| .+$/.test(guide.seoTitle), `Invalid SEO title format: ${guide.seoTitle}`);
+
+    assert.equal(slugs.has(guide.slug), false, `Duplicate slug: ${guide.slug}`);
+    assert.equal(seoTitles.has(guide.seoTitle), false, `Duplicate SEO title: ${guide.seoTitle}`);
+    assert.equal(h1s.has(guide.h1), false, `Duplicate H1: ${guide.h1}`);
+    assert.equal(descriptions.has(guide.metaDescription), false, `Duplicate meta description: ${guide.slug}`);
+
+    slugs.add(guide.slug);
+    seoTitles.add(guide.seoTitle);
+    h1s.add(guide.h1);
+    descriptions.add(guide.metaDescription);
+
+    // Article prose & mid-article split verification
+    const content = getSeoGuideContentBySlug(guide.slug);
+    assert.ok(content, `Missing article content for ${guide.slug}`);
+    assert.ok(content.beforeListingsSections.length >= 2, `Expected pre-listings sections for ${guide.slug}`);
+    assert.ok(content.afterListingsSections.length >= 2, `Expected post-listings sections for ${guide.slug}`);
+
+    const wordCount = countSeoGuideWords(guide.slug);
+    assert.ok(
+      wordCount >= 1500,
+      `Guide ${guide.slug} has ${wordCount} words; expected >= 1500`
+    );
+
+    // Route parsing must NOT collapse into /:dealerSlug
+    const parsed = parseManifoldRoute(guide.slug);
+    assert.equal(parsed.isKnownRoute, true, `Route not marked known: ${guide.slug}`);
+    assert.equal(parsed.normalizedRoute, guide.slug, `Route misrouted to ${parsed.normalizedRoute}`);
+    assert.equal(parsed.dealerSlug, null, `Route collided with dealerSlug: ${guide.slug}`);
+
+    // Sitemap inclusion
+    assert.ok(
+      STATIC_SITEMAP_ROUTES.some((r) => r.path === guide.slug),
+      `Missing from STATIC_SITEMAP_ROUTES: ${guide.slug}`
+    );
+    assert.ok(
+      sitemapResult.xml.includes(`<loc>https://manifold.com.ng${guide.slug}</loc>`),
+      `Missing from sitemap XML: ${guide.slug}`
+    );
+
+    // JSON-LD & SEO metadata builder
+    const builtSeo = buildSeoGuideMetadata(guide);
+    assert.equal(builtSeo.title, guide.seoTitle);
+    assert.equal(builtSeo.canonicalUrl, `https://manifold.com.ng${guide.slug}`);
+    assert.equal(builtSeo.robots, 'index, follow');
+    assert.ok(builtSeo.jsonLd.some((s) => s['@type'] === 'Article'));
+    assert.ok(builtSeo.jsonLd.some((s) => s['@type'] === 'WebPage'));
+    assert.ok(builtSeo.jsonLd.some((s) => s['@type'] === 'BreadcrumbList'));
+    assert.ok(builtSeo.jsonLd.some((s) => s['@type'] === 'FAQPage'));
+
+    // SSR metadata & semantic HTML rendering
+    const rendered = await resolveSeoAndHtmlForRequest(guide.slug, indexHtml);
+    assert.equal(rendered.status, 200, `Expected SSR 200 for ${guide.slug}`);
+    assert.equal(rendered.seo.title, guide.seoTitle);
+    assert.ok(
+      rendered.html.includes(`<link rel="canonical" href="https://manifold.com.ng${guide.slug}" />`),
+      `Canonical missing in SSR HTML for ${guide.slug}`
+    );
+    assert.ok(
+      rendered.html.includes(guide.h1.replace(/&/g, '&amp;')),
+      `H1 missing in SSR semantic HTML for ${guide.slug}`
+    );
+  }
+});
+
+test('Footer and HomePage render crawlable SEO hub navigation links and three-paragraph expansion', () => {
+  const footerSrc = fs.readFileSync(path.resolve(process.cwd(), 'src', 'components', 'Footer.tsx'), 'utf8');
+  assert.ok(footerSrc.includes('SEO_HUB_GUIDES'));
+  assert.ok(footerSrc.includes('Nigerian Car Buying Guides'));
+  assert.ok(footerSrc.includes('href={guide.slug}'));
+
+  const homeSrc = fs.readFileSync(path.resolve(process.cwd(), 'src', 'pages', 'HomePage.tsx'), 'utf8');
+  assert.ok(homeSrc.includes('Ready to find your next car?'));
+  assert.ok(homeSrc.includes('/cars-for-sale-in-nigeria'));
+  assert.ok(homeSrc.includes('/tokunbo-cars-in-nigeria'));
+  assert.ok(homeSrc.includes('/how-to-inspect-a-used-car-in-nigeria'));
+
+  const seoPageSrc = fs.readFileSync(path.resolve(process.cwd(), 'src', 'pages', 'SeoGuidePage.tsx'), 'utf8');
+  assert.ok(seoPageSrc.includes('<LatestAvailableCarsSection'));
+  assert.ok(seoPageSrc.includes('limit={10}'));
 });

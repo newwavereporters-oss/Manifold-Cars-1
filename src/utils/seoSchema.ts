@@ -1,4 +1,5 @@
 import { isApprovedVehicleImageUrl } from './vehicleImageUrl.js';
+import { getSeoGuideMetaBySlug, SeoGuideMeta } from '../data/seoHubMeta.js';
 
 function formatNgnCurrency(amount: number): string {
   return `₦${Math.round(amount).toLocaleString('en-NG')}`;
@@ -352,10 +353,90 @@ export function buildMarketplaceListingSeo(queryString: string): SeoPageMetadata
   };
 }
 
+export function buildSeoGuideMetadata(guide: SeoGuideMeta): SeoPageMetadata {
+  const canonicalUrl = buildCanonicalUrl(guide.slug);
+
+  const articleSchema: Record<string, any> = {
+    '@context': 'https://schema.org',
+    '@type': 'Article',
+    headline: guide.h1,
+    name: guide.seoTitle,
+    description: guide.metaDescription,
+    url: canonicalUrl,
+    mainEntityOfPage: canonicalUrl,
+    datePublished: guide.publishedDate,
+    dateModified: guide.lastReviewedDate,
+    inLanguage: 'en-NG',
+    author: {
+      '@type': 'Organization',
+      name: guide.author,
+      url: `${CANONICAL_SITE_URL}/about`,
+    },
+    publisher: {
+      '@type': 'Organization',
+      name: 'MANIFOLD',
+      url: `${CANONICAL_SITE_URL}/car-marketplace`,
+      logo: {
+        '@type': 'ImageObject',
+        url: ORGANIZATION_LOGO_URL,
+      },
+    },
+    about: {
+      '@type': 'Place',
+      name: 'Nigeria',
+    },
+  };
+
+  const breadcrumbs = buildBreadcrumbListSchema([
+    { name: 'Home', url: buildCanonicalUrl('/car-marketplace') },
+    { name: 'Marketplace', url: buildCanonicalUrl('/cars') },
+    { name: guide.shortTitle, url: canonicalUrl },
+  ]);
+
+  const schemas: Record<string, any>[] = [
+    articleSchema,
+    buildWebPageSchema({
+      name: guide.seoTitle,
+      description: guide.metaDescription,
+      url: canonicalUrl,
+    }),
+    breadcrumbs,
+  ];
+
+  if (guide.faqs && guide.faqs.length > 0) {
+    schemas.push({
+      '@context': 'https://schema.org',
+      '@type': 'FAQPage',
+      mainEntity: guide.faqs.map((faq) => ({
+        '@type': 'Question',
+        name: faq.question,
+        acceptedAnswer: {
+          '@type': 'Answer',
+          text: faq.answer,
+        },
+      })),
+    });
+  }
+
+  return {
+    title: guide.seoTitle,
+    description: guide.metaDescription,
+    canonicalUrl,
+    robots: 'index, follow',
+    ogType: 'article',
+    ogImage: DEFAULT_OG_IMAGE_URL,
+    jsonLd: schemas,
+  };
+}
+
 export function getStaticRouteSeo(
   normalizedRoute: string,
   queryString = ''
 ): SeoPageMetadata {
+  const matchedGuide = getSeoGuideMetaBySlug(normalizedRoute);
+  if (matchedGuide) {
+    return buildSeoGuideMetadata(matchedGuide);
+  }
   if (normalizedRoute === '/' || normalizedRoute === '/car-marketplace' || normalizedRoute === '/marketplace') {
     const url = buildCanonicalUrl('/car-marketplace');
     const title = 'MANIFOLD | Buy Verified Cars in Nigeria';

@@ -519,6 +519,119 @@ export const HomePage: React.FC<HomePageProps> = ({
               <ArrowRight className="w-4 h-4 shrink-0" />
             </button>
           </div>
+
+          {/* 3-Paragraph SEO-Rich Marketplace Guide Summary */}
+          <div className="mt-8 bg-white rounded-2xl border border-gray-200 px-6 py-7 sm:px-9 sm:py-8 space-y-4">
+            <p className="text-sm sm:text-[15px] text-[#374151] leading-[1.75]">
+              Buying a dependable vehicle starts with clear comparison across{' '}
+              <a
+                href="/cars-for-sale-in-nigeria"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate('/cars-for-sale-in-nigeria');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="font-semibold text-[#071A2B] underline decoration-gray-300 hover:text-[#EF233C] hover:decoration-[#EF233C] transition-colors"
+              >
+                cars for sale in Nigeria
+              </a>{' '}
+              from accountable, approved showrooms. MANIFOLD brings verified dealership stock in
+              Lagos, Abuja, Port Harcourt, and other cities together so buyers can review model
+              year, mileage, transmission, fuel type, and dealer details before booking a viewing
+              or asking for inspection support.
+            </p>
+            <p className="text-sm sm:text-[15px] text-[#374151] leading-[1.75]">
+              Whether comparing clean foreign-used{' '}
+              <a
+                href="/tokunbo-cars-in-nigeria"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate('/tokunbo-cars-in-nigeria');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="font-semibold text-[#071A2B] underline decoration-gray-300 hover:text-[#EF233C] hover:decoration-[#EF233C] transition-colors"
+              >
+                Tokunbo cars in Nigeria
+              </a>{' '}
+              against documented{' '}
+              <a
+                href="/used-cars-for-sale-in-nigeria"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate('/used-cars-for-sale-in-nigeria');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="font-semibold text-[#071A2B] underline decoration-gray-300 hover:text-[#EF233C] hover:decoration-[#EF233C] transition-colors"
+              >
+                used cars for sale
+              </a>
+              , understanding what shapes{' '}
+              <a
+                href="/car-prices-in-nigeria"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate('/car-prices-in-nigeria');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="font-semibold text-[#071A2B] underline decoration-gray-300 hover:text-[#EF233C] hover:decoration-[#EF233C] transition-colors"
+              >
+                Nigerian car prices
+              </a>{' '}
+              protects your budget. Explore fuel-saving commuters, popular{' '}
+              <a
+                href="/toyota-cars-in-nigeria"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate('/toyota-cars-in-nigeria');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="font-semibold text-[#071A2B] underline decoration-gray-300 hover:text-[#EF233C] hover:decoration-[#EF233C] transition-colors"
+              >
+                Toyota
+              </a>
+              , Honda, and Mercedes-Benz models, or spacious{' '}
+              <a
+                href="/suvs-for-sale-in-nigeria"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate('/suvs-for-sale-in-nigeria');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="font-semibold text-[#071A2B] underline decoration-gray-300 hover:text-[#EF233C] hover:decoration-[#EF233C] transition-colors"
+              >
+                SUVs suited to Nigerian roads
+              </a>{' '}
+              right inside our live marketplace.
+            </p>
+            <p className="text-sm sm:text-[15px] text-[#374151] leading-[1.75]">
+              Every smooth purchase pairs clear digital discovery with thorough physical checks. Use
+              MANIFOLD&apos;s{' '}
+              <a
+                href="/how-to-inspect-a-used-car-in-nigeria"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate('/how-to-inspect-a-used-car-in-nigeria');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="font-semibold text-[#071A2B] underline decoration-gray-300 hover:text-[#EF233C] hover:decoration-[#EF233C] transition-colors"
+              >
+                used-car inspection checklist
+              </a>{' '}
+              alongside VIN history verification, diagnostic OBD scanning, and{' '}
+              <a
+                href="/car-hunt"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate('/car-hunt');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="font-semibold text-[#071A2B] underline decoration-gray-300 hover:text-[#EF233C] hover:decoration-[#EF233C] transition-colors"
+              >
+                Car Hunt sourcing
+              </a>{' '}
+              to compare shortlisted cars fairly and drive away with genuine peace of mind.
+            </p>
+          </div>
         </div>
       </section>
     </div>
