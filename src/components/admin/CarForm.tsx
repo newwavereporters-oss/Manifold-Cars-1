@@ -25,7 +25,12 @@ import {
 import { brandService } from '../../services/brandService';
 import { modelService } from '../../services/modelService';
 import { categoryService } from '../../services/categoryService';
-import { buildVehicleModelTitle, generateUuid } from '../../utils/carMedia';
+import {
+  buildVehicleModelTitle,
+  generateUuid,
+  getOrderedVehicleImages,
+  MAX_VEHICLE_IMAGES,
+} from '../../utils/carMedia';
 import { DealerPhotoGallery } from '../dealer/DealerPhotoGallery';
 import { WatermarkedVehicleImage } from '../WatermarkedVehicleImage';
 
@@ -108,22 +113,13 @@ export const CarForm: React.FC<CarFormProps> = ({
   const [videoPresenter, setVideoPresenter] = useState(
     initialCar?.video?.presenter_name || 'MANIFOLD Presenter'
   );
-  const [galleryImage1Url, setGalleryImage1Url] = useState(
-    initialCar?.gallery_image_1_url || ''
-  );
-  const [galleryImage2Url, setGalleryImage2Url] = useState(
-    initialCar?.gallery_image_2_url || ''
-  );
+  const [images, setImages] = useState<string[]>(() => getOrderedVehicleImages(initialCar));
 
   // Derived YouTube state
   const [detectedVideoId, setDetectedVideoId] = useState<string | null>(null);
   const [youtubeThumbnail, setYoutubeThumbnail] = useState<string>('');
   const [isVideoValid, setIsVideoValid] = useState<boolean>(false);
   const [youtubeInputTouched, setYoutubeInputTouched] = useState<boolean>(false);
-
-  // Gallery error states
-  const [img1Error, setImg1Error] = useState(false);
-  const [img2Error, setImg2Error] = useState(false);
 
   // Form Validation & Feedback
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -281,8 +277,7 @@ export const CarForm: React.FC<CarFormProps> = ({
     videoTitle,
     videoDuration,
     videoPresenter,
-    galleryImage1Url,
-    galleryImage2Url,
+    images,
   ]);
 
   // Warn on browser tab close if unsaved
@@ -336,7 +331,7 @@ export const CarForm: React.FC<CarFormProps> = ({
       return;
     }
     if (targetStatus === 'PUBLISHED') {
-      if (!galleryImage1Url.trim() && !galleryImage2Url.trim()) {
+      if (images.length === 0) {
         setValidationError('Please attach at least one gallery image before publishing this vehicle.');
         return;
       }
@@ -392,8 +387,10 @@ export const CarForm: React.FC<CarFormProps> = ({
         is_primary: true,
         presenter_name: videoPresenter.trim() || 'MANIFOLD Presenter',
       },
-      gallery_image_1_url: galleryImage1Url.trim(),
-      gallery_image_2_url: galleryImage2Url.trim(),
+      gallery_image_1_url: images[0]?.trim() || '',
+      gallery_image_2_url: images[1]?.trim() || '',
+      additional_images: images.slice(2),
+      images,
       verification: {
         is_verified: isVerified,
         dealer_verified: isVerified,
@@ -1049,21 +1046,13 @@ export const CarForm: React.FC<CarFormProps> = ({
           )}
         </div>
 
-        {/* 2B: GALLERY IMAGES 1 & 2 */}
+        {/* 2B: GALLERY IMAGES (UP TO 8) */}
         <DealerPhotoGallery
           dealerId={initialCar?.dealer?.id || 'admin'}
           vehicleId={uploadVehicleIdRef.current}
           mode={initialCar?.id ? 'edit' : 'create'}
-          image1Url={galleryImage1Url}
-          image2Url={galleryImage2Url}
-          onChangeImage1={(nextUrl) => {
-            setGalleryImage1Url(nextUrl);
-            setImg1Error(false);
-          }}
-          onChangeImage2={(nextUrl) => {
-            setGalleryImage2Url(nextUrl);
-            setImg2Error(false);
-          }}
+          images={images}
+          onChangeImages={setImages}
           disabled={isSaving}
         />
 
@@ -1078,12 +1067,12 @@ export const CarForm: React.FC<CarFormProps> = ({
 
           <div className="bg-[#071A2B] p-4 sm:p-5 rounded-xl border border-white/10 text-white space-y-3">
             <div className="text-[10px] font-mono text-gray-400 uppercase tracking-widest">
-              Live Listing Layout Preview (Video First + 2 Gallery Images)
+              Live Listing Layout Preview (Video + {images.length} / {MAX_VEHICLE_IMAGES} Gallery Photos)
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-center">
-              {/* Primary Video (Col 8) */}
-              <div className="lg:col-span-8 relative aspect-video bg-black rounded-lg overflow-hidden border border-white/15">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
+              {/* Primary Video (Col 7) */}
+              <div className="lg:col-span-7 relative aspect-video bg-black rounded-lg overflow-hidden border border-white/15">
                 {detectedVideoId ? (
                   <>
                     <WatermarkedVehicleImage
@@ -1111,45 +1100,31 @@ export const CarForm: React.FC<CarFormProps> = ({
                 )}
               </div>
 
-              {/* Two Gallery Images (Col 4) */}
-              <div className="lg:col-span-4 grid grid-cols-2 lg:grid-cols-1 gap-2.5">
-                <div className="relative aspect-video bg-black/40 rounded-lg overflow-hidden border border-white/10">
-                  {galleryImage1Url ? (
-                    <WatermarkedVehicleImage
-                      src={galleryImage1Url}
-                      alt="Customer gallery 1"
-                      className="w-full h-full"
-                      imgClassName="w-full h-full object-cover"
-                      watermarkSize="sm"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-[10px] text-gray-500">
-                      Gallery 1
+              {/* Gallery Thumbnails (Col 5) */}
+              <div className="lg:col-span-5 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-2">
+                {images.length > 0 ? (
+                  images.map((imgUrl, idx) => (
+                    <div
+                      key={`${imgUrl}-${idx}`}
+                      className="relative aspect-video bg-black/40 rounded-lg overflow-hidden border border-white/10"
+                    >
+                      <WatermarkedVehicleImage
+                        src={imgUrl}
+                        alt={`Customer gallery ${idx + 1}`}
+                        className="w-full h-full"
+                        imgClassName="w-full h-full object-cover"
+                        watermarkSize="sm"
+                      />
+                      <span className="absolute bottom-1 left-1 bg-black/75 text-[9px] px-1.5 py-0.2 rounded text-white/90">
+                        {idx === 0 ? 'Primary #1' : `Photo #${idx + 1}`}
+                      </span>
                     </div>
-                  )}
-                  <span className="absolute bottom-1 left-1 bg-black/70 text-[9px] px-1.5 py-0.2 rounded text-white/90">
-                    Photo 1
-                  </span>
-                </div>
-
-                <div className="relative aspect-video bg-black/40 rounded-lg overflow-hidden border border-white/10">
-                  {galleryImage2Url ? (
-                    <WatermarkedVehicleImage
-                      src={galleryImage2Url}
-                      alt="Customer gallery 2"
-                      className="w-full h-full"
-                      imgClassName="w-full h-full object-cover"
-                      watermarkSize="sm"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-[10px] text-gray-500">
-                      Gallery 2
-                    </div>
-                  )}
-                  <span className="absolute bottom-1 left-1 bg-black/70 text-[9px] px-1.5 py-0.2 rounded text-white/90">
-                    Photo 2
-                  </span>
-                </div>
+                  ))
+                ) : (
+                  <div className="col-span-2 aspect-video bg-black/40 rounded-lg border border-white/10 flex items-center justify-center text-[11px] text-gray-400">
+                    No gallery photos attached yet
+                  </div>
+                )}
               </div>
             </div>
           </div>

@@ -61,7 +61,13 @@ import { useAuth } from '../../context/AuthContext';
 import { FORMAT_CURRENCY, FORMAT_NUMBER } from '../../data/mockCars';
 import { Car, CarBrand, BodyTypeCategory } from '../../types';
 import { carService } from '../../services/carService';
-import { mediaService, MediaVideoItem } from '../../services/mediaService';
+import {
+  videoBlogService,
+  type VideoBlogCreateInput,
+  type VideoBlogPost,
+} from '../../services/videoBlogService';
+import { parseVideoBlogUrl } from '../../utils/videoBlog';
+import { getOrderedVehicleImages, MAX_VEHICLE_IMAGES } from '../../utils/carMedia';
 import { brandService } from '../../services/brandService';
 import { modelService } from '../../services/modelService';
 import { categoryService } from '../../services/categoryService';
@@ -184,7 +190,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
   // State from authoritative Supabase Services
   const [inventoryList, setInventoryList] = useState<Car[]>([]);
-  const [mediaList, setMediaList] = useState<MediaVideoItem[]>([]);
+  const [mediaList, setMediaList] = useState<VideoBlogPost[]>([]);
   const [inquiries, setInquiries] = useState<InquiryRecord[]>([]);
   const [carHunts, setCarHunts] = useState<CarHuntRequestRecord[]>([]);
   const [inspections, setInspections] = useState<InspectionRecord[]>([]);
@@ -217,6 +223,11 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   // Search & Filter states
   const [searchTerm, setSearchTerm] = useState('');
   const [mediaSearchTerm, setMediaSearchTerm] = useState('');
+  const [videoStatusFilter, setVideoStatusFilter] = useState<'all' | 'published' | 'draft' | 'archived'>('all');
+  const [videoScopeFilter, setVideoScopeFilter] = useState<'editorial' | 'vehicle' | 'all'>('editorial');
+  const [videoSortOrder, setVideoSortOrder] = useState<'newest' | 'oldest'>('newest');
+  const [busyVideoId, setBusyVideoId] = useState<string | null>(null);
+  const [previewVideo, setPreviewVideo] = useState<VideoBlogPost | null>(null);
   const [loadingData, setLoadingData] = useState(false);
   const [loadingDealers, setLoadingDealers] = useState(false);
 
@@ -225,12 +236,12 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const [showAddMediaModal, setShowAddMediaModal] = useState(false);
   const [showSupabaseModal, setShowSupabaseModal] = useState(false);
   const [supabaseActive, setSupabaseActive] = useState(() => checkIsSupabaseConfigured());
-  const [editingMedia, setEditingMedia] = useState<MediaVideoItem | null>(null);
+  const [editingMedia, setEditingMedia] = useState<VideoBlogPost | null>(null);
 
   // Safety Confirmation Modals
   const [carToDelete, setCarToDelete] = useState<Car | null>(null);
   const [carToDuplicate, setCarToDuplicate] = useState<Car | null>(null);
-  const [videoToDelete, setVideoToDelete] = useState<MediaVideoItem | null>(null);
+  const [videoToDelete, setVideoToDelete] = useState<VideoBlogPost | null>(null);
 
   // Create / Edit Brand Modal State
   const [newBrandModal, setNewBrandModal] = useState(false);
@@ -263,15 +274,11 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     const unsubCars = carService.subscribe((updatedCars) => {
       setInventoryList(updatedCars);
     });
-    const unsubMedia = mediaService.subscribe((updatedMedia) => {
-      setMediaList(updatedMedia);
-    });
 
     loadLiveSupabaseData();
 
     return () => {
       unsubCars();
-      unsubMedia();
     };
   }, []);
 
@@ -354,6 +361,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         commRes,
         rulesRes,
         negRes,
+        videosRes,
       ] = await Promise.allSettled([
         inquiryService.getInquiries(),
         carHuntService.getRequests(),
@@ -365,6 +373,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         salesService.getCommissions(),
         commissionService.getRules(),
         buyerEngagementService.getAdminNegotiations(),
+        videoBlogService.getAdminVideos({ scope: 'all' }),
       ]);
 
       if (inqRes.status === 'fulfilled') setInquiries(inqRes.value);
@@ -377,10 +386,20 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       if (commRes.status === 'fulfilled') setCommissions(commRes.value);
       if (rulesRes.status === 'fulfilled') setCommissionRules(rulesRes.value);
       if (negRes.status === 'fulfilled') setAdminNegotiations(negRes.value);
+      if (videosRes.status === 'fulfilled') setMediaList(videosRes.value);
     } catch (e: any) {
       console.warn('Notice loading Supabase auxiliary datasets:', e.message);
     } finally {
       setLoadingData(false);
+    }
+  };
+
+  const refreshAdminVideos = async () => {
+    try {
+      const updated = await videoBlogService.getAdminVideos({ scope: 'all' });
+      setMediaList(updated);
+    } catch (err: any) {
+      notify(`Failed to refresh videos: ${err?.message || 'Unknown error'}`);
     }
   };
 
@@ -590,43 +609,65 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     }
   };
 
-  // Media Actions
-  const handleSaveMedia = async (videoData: Partial<MediaVideoItem>) => {
-    try {
-      if (editingMedia) {
-        await mediaService.updateVideo(editingMedia.id, videoData);
-        notify(`Video review "${videoData.title}" updated in Supabase.`);
-      } else {
-        await mediaService.createVideo(videoData);
-        notify(`Video review "${videoData.title}" persisted to public.car_media.`);
-      }
+  // Car Video Blog & Media Actions
+  const handleSaveMedia = async (videoData: VideoBlogCreateInput, existingId?: string) => {
+    if (existingId || editingMedia?.id) {
+      const targetId = existingId || editingMedia!.id;
+      const updated = await videoBlogService.updateVideo(targetId, videoData);
+      await refreshAdminVideos();
+      notify(`Video "${updated.title}" updated (${updated.status}).`);
       setEditingMedia(null);
+    } else {
+      const created = await videoBlogService.createVideo(videoData);
+      await refreshAdminVideos();
+      notify(`Video "${created.title}" saved (${created.status}).`);
+    }
+  };
+
+  const handleToggleVideoStatus = async (video: VideoBlogPost, nextStatus: 'published' | 'draft' | 'archived') => {
+    if (busyVideoId) return;
+    setBusyVideoId(video.id);
+    try {
+      const updated = await videoBlogService.updateVideo(video.id, { status: nextStatus });
+      await refreshAdminVideos();
+      notify(`"${updated.title}" marked as ${updated.status}.`);
     } catch (e: any) {
-      notify(`Error saving video: ${e.message}`);
+      notify(`Failed to update status: ${e?.message || 'Unknown error'}`);
+    } finally {
+      setBusyVideoId(null);
     }
   };
 
   const confirmDeleteVideo = async () => {
-    if (!videoToDelete) return;
+    if (!videoToDelete || busyVideoId) return;
+    const target = videoToDelete;
+    setBusyVideoId(target.id);
     try {
-      await mediaService.deleteVideo(videoToDelete.id);
+      await videoBlogService.deleteVideo(target.id);
       setVideoToDelete(null);
-      notify(`Video review removed from public.car_media.`);
+      await refreshAdminVideos();
+      notify(`Deleted video "${target.title}".`);
     } catch (e: any) {
-      notify(`Failed to delete video: ${e.message}`);
+      notify(`Failed to delete video: ${e?.message || 'Unknown error'}`);
+    } finally {
+      setBusyVideoId(null);
     }
   };
 
-  const handleSetPrimaryVideo = async (video: MediaVideoItem) => {
-    if (!video.car_id) {
+  const handleSetPrimaryVideo = async (video: VideoBlogPost) => {
+    if (!video.car_id || busyVideoId) {
       notify('This video is not associated with any vehicle.');
       return;
     }
+    setBusyVideoId(video.id);
     try {
-      await mediaService.updateVideo(video.id, { is_primary: true });
+      await videoBlogService.updateVideo(video.id, { is_primary: true });
+      await refreshAdminVideos();
       notify(`Video set as primary for associated vehicle!`);
     } catch (e: any) {
-      notify(`Error setting primary video: ${e.message}`);
+      notify(`Error setting primary video: ${e?.message || 'Unknown error'}`);
+    } finally {
+      setBusyVideoId(null);
     }
   };
 
@@ -812,12 +853,27 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       c.location.toLowerCase().includes(searchTerm.toLowerCase())
   );
 
-  const filteredMedia = mediaList.filter(
-    (m) =>
-      m.title.toLowerCase().includes(mediaSearchTerm.toLowerCase()) ||
-      (m.car_title && m.car_title.toLowerCase().includes(mediaSearchTerm.toLowerCase())) ||
-      m.video_type.toLowerCase().includes(mediaSearchTerm.toLowerCase())
-  );
+  const filteredMedia = React.useMemo(() => {
+    const q = mediaSearchTerm.trim().toLowerCase();
+    return mediaList
+      .filter((m) => {
+        if (videoScopeFilter === 'editorial' && m.car_id) return false;
+        if (videoScopeFilter === 'vehicle' && !m.car_id) return false;
+        if (videoStatusFilter !== 'all' && m.status !== videoStatusFilter) return false;
+        if (!q) return true;
+        return (
+          m.title.toLowerCase().includes(q) ||
+          m.description.toLowerCase().includes(q) ||
+          m.category.toLowerCase().includes(q) ||
+          (m.car_title ? m.car_title.toLowerCase().includes(q) : false)
+        );
+      })
+      .sort((a, b) => {
+        const aTime = Date.parse(a.published_at || a.created_at) || 0;
+        const bTime = Date.parse(b.published_at || b.created_at) || 0;
+        return videoSortOrder === 'oldest' ? aTime - bTime : bTime - aTime;
+      });
+  }, [mediaList, mediaSearchTerm, videoScopeFilter, videoStatusFilter, videoSortOrder]);
 
   const totalValuation = inventoryList.reduce((acc, c) => acc + c.price, 0);
 
@@ -937,7 +993,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 className="inline-flex items-center gap-2 bg-[#EF233C] hover:bg-[#d91b32] text-white text-xs font-bold uppercase tracking-wider px-4 py-2.5 rounded-lg shadow transition transform hover:-translate-y-0.5 active:translate-y-0 cursor-pointer"
               >
                 <Plus className="w-4 h-4" />
-                <span>Add Review Video</span>
+                <span>Add Video Post</span>
               </button>
             )}
 
@@ -1039,9 +1095,14 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
             </div>
             <div>
               <p className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
-                Review Videos CMS
+                Car Video Blog
               </p>
-              <p className="text-2xl font-extrabold text-[#071A2B]">{mediaList.length}</p>
+              <p className="text-2xl font-extrabold text-[#071A2B]">
+                {mediaList.filter((m) => !m.car_id && m.status === 'published').length}
+                <span className="text-xs font-normal text-gray-400 ml-1.5">
+                  / {mediaList.length} total
+                </span>
+              </p>
             </div>
           </div>
         </div>
@@ -1094,7 +1155,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
               }`}
             >
               <Video className="w-4 h-4" />
-              <span>Media & Reviews ({mediaList.length})</span>
+              <span>Video Blog ({mediaList.length})</span>
             </button>
 
             <button
@@ -1320,14 +1381,16 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 <tbody className="divide-y divide-gray-100">
                   {filteredInventory.map((car) => {
                     const hasVideo = !!(car.video?.youtube_url && car.video?.youtube_video_id);
-                    const hasGallery = !!(car.gallery_image_1_url && car.gallery_image_2_url);
+                    const orderedImages = getOrderedVehicleImages(car);
+                    const photoCount = orderedImages.length;
+                    const primaryPhoto = orderedImages[0] || '';
 
                     return (
                       <tr key={car.id} className="hover:bg-gray-50/80 transition">
                         <td className="py-3.5 px-4">
                           <div className="flex items-center gap-3">
                             <WatermarkedVehicleImage
-                              src={car.video?.youtube_thumbnail_url || car.gallery_image_1_url}
+                              src={car.video?.youtube_thumbnail_url || primaryPhoto}
                               alt={car.title}
                               className="w-16 h-10 rounded-md bg-gray-100 border border-gray-200 shrink-0"
                               imgClassName="w-full h-full object-cover"
@@ -1371,15 +1434,15 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                               </span>
                             )}
 
-                            {hasGallery ? (
-                              <span className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded border border-blue-200 w-fit">
+                            {photoCount > 0 ? (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded border border-blue-200 w-fit tabular-nums">
                                 <ImageIcon className="w-3 h-3" />
-                                2 Images
+                                {photoCount} / {MAX_VEHICLE_IMAGES} Photos
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded border border-amber-200 w-fit">
                                 <AlertCircle className="w-3 h-3" />
-                                Gallery Incomplete
+                                No Photos
                               </span>
                             )}
                           </div>
@@ -1814,150 +1877,327 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
           </div>
         )}
 
-        {/* TAB 4: MEDIA & VIDEO REVIEWS CMS */}
+        {/* TAB 4: CAR VIDEO BLOG & MEDIA CMS */}
         {activeTab === 'media' && (
           <div className="space-y-6">
-            <div className="bg-white rounded-2xl border border-gray-200 shadow-sm p-5 flex flex-col sm:flex-row items-center justify-between gap-4">
-              <div className="relative w-full sm:w-80">
-                <Search className="w-4 h-4 text-gray-400 absolute left-3 top-3" />
-                <input
-                  type="text"
-                  value={mediaSearchTerm}
-                  onChange={(e) => setMediaSearchTerm(e.target.value)}
-                  placeholder="Search reviews by title, car, or type..."
-                  className="w-full h-10 pl-9 pr-3 bg-gray-50 border border-gray-200 rounded-lg text-xs text-gray-900 focus:bg-white focus:border-[#071A2B] outline-none"
-                />
+            <div className="bg-white rounded-2xl border border-gray-200 shadow-sm p-5 space-y-4">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-base font-extrabold text-[#071A2B] font-display">
+                    Car Video Blog Management
+                  </h2>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    Published editorial videos automatically appear on the homepage Car Video Blog section and /video-blog.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => void refreshAdminVideos()}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 border border-gray-200 hover:border-[#071A2B] rounded-lg text-xs font-semibold text-gray-700 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Refresh</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingMedia(null);
+                      setShowAddMediaModal(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#EF233C] hover:bg-[#d91b32] text-white text-xs font-bold uppercase tracking-wider rounded-lg shadow transition cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Add Video Post</span>
+                  </button>
+                </div>
               </div>
 
-              <div className="flex items-center gap-3">
-                <span className="text-xs text-gray-500">
-                  Total Reviews: <strong className="text-gray-900">{mediaList.length}</strong>
-                </span>
+              {/* Filter & Search Toolbar */}
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pt-3 border-t border-gray-100">
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Scope Toggle */}
+                  <div className="inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5">
+                    {(
+                      [
+                        { id: 'editorial', label: 'Video Blog' },
+                        { id: 'vehicle', label: 'Vehicle Walkarounds' },
+                        { id: 'all', label: 'All' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setVideoScopeFilter(opt.id)}
+                        className={`px-3 py-1.5 rounded-md text-xs font-bold transition cursor-pointer ${
+                          videoScopeFilter === opt.id
+                            ? 'bg-[#071A2B] text-white shadow-sm'
+                            : 'text-gray-600 hover:text-gray-900'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Status Filter */}
+                  <div className="inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5">
+                    {(['all', 'published', 'draft', 'archived'] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setVideoStatusFilter(st)}
+                        className={`px-3 py-1.5 rounded-md text-xs font-bold capitalize transition cursor-pointer ${
+                          videoStatusFilter === st
+                            ? 'bg-[#EF233C] text-white shadow-sm'
+                            : 'text-gray-600 hover:text-gray-900'
+                        }`}
+                      >
+                        {st}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="relative w-full sm:w-64">
+                    <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={mediaSearchTerm}
+                      onChange={(e) => setMediaSearchTerm(e.target.value)}
+                      placeholder="Search title, category, description..."
+                      className="w-full h-9 pl-9 pr-3 bg-gray-50 border border-gray-200 rounded-lg text-xs text-gray-900 focus:bg-white focus:border-[#071A2B] outline-none"
+                    />
+                  </div>
+
+                  <select
+                    value={videoSortOrder}
+                    onChange={(e) => setVideoSortOrder(e.target.value as 'newest' | 'oldest')}
+                    aria-label="Sort videos"
+                    className="h-9 px-2.5 bg-gray-50 border border-gray-200 rounded-lg text-xs font-semibold text-gray-700"
+                  >
+                    <option value="newest">Newest First</option>
+                    <option value="oldest">Oldest First</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            {filteredMedia.length === 0 ? (
+              <div className="bg-white rounded-2xl border border-gray-200 p-12 text-center space-y-3">
+                <Video className="w-9 h-9 text-[#EF233C] mx-auto" />
+                <h3 className="text-base font-bold text-[#071A2B]">No Videos Found</h3>
+                <p className="text-xs text-gray-500 max-w-md mx-auto">
+                  {mediaList.length === 0
+                    ? 'Add your first automotive review, walkaround, or buying guide video to populate the Car Video Blog.'
+                    : 'No videos match the current search or status filters.'}
+                </p>
                 <button
+                  type="button"
                   onClick={() => {
                     setEditingMedia(null);
                     setShowAddMediaModal(true);
                   }}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#EF233C] hover:bg-[#d91b32] text-white text-xs font-bold uppercase tracking-wider rounded-lg shadow transition"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#EF233C] hover:bg-[#d91b32] text-white text-xs font-bold rounded-lg shadow cursor-pointer"
                 >
                   <Plus className="w-4 h-4" />
-                  <span>Add Review Video</span>
+                  <span>Add Video Post</span>
                 </button>
               </div>
-            </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                {filteredMedia.map((video) => {
+                  const isBusy = busyVideoId === video.id;
+                  const statusColor =
+                    video.status === 'published'
+                      ? 'bg-emerald-600 text-white'
+                      : video.status === 'archived'
+                      ? 'bg-gray-600 text-white'
+                      : 'bg-amber-500 text-white';
+                  return (
+                    <div
+                      key={video.id}
+                      className="bg-white rounded-2xl border border-gray-200 overflow-hidden shadow-sm flex flex-col justify-between hover:shadow-md transition"
+                    >
+                      <div>
+                        <div className="relative aspect-video bg-[#071A2B] overflow-hidden group">
+                          {video.thumbnail_url ? (
+                            <img
+                              src={video.thumbnail_url}
+                              alt={video.title}
+                              className="w-full h-full object-cover filter brightness-90 group-hover:scale-105 transition duration-300"
+                              referrerPolicy="no-referrer"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center text-white/40">
+                              <Video className="w-8 h-8" />
+                            </div>
+                          )}
+                          <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/20" />
 
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {filteredMedia.map((video) => (
-                <div
-                  key={video.id}
-                  className="bg-white rounded-2xl border border-gray-200 overflow-hidden shadow-sm flex flex-col justify-between hover:shadow-md transition"
-                >
-                  <div>
-                    <div className="relative aspect-video bg-black overflow-hidden group">
-                      <img
-                        src={video.youtube_thumbnail_url}
-                        alt={video.title}
-                        className="w-full h-full object-cover filter brightness-90 group-hover:scale-105 transition duration-300"
-                        onError={(e) => {
-                          e.currentTarget.src = `https://img.youtube.com/vi/${video.youtube_video_id}/hqdefault.jpg`;
-                        }}
-                      />
-                      <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/20" />
+                          <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-1.5">
+                              <span className="bg-[#EF233C] text-white text-[9px] font-extrabold uppercase px-2 py-0.5 rounded">
+                                {video.category}
+                              </span>
+                              <span className={`text-[9px] font-extrabold uppercase px-2 py-0.5 rounded ${statusColor}`}>
+                                {video.status}
+                              </span>
+                            </div>
 
-                      <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
-                        <span className="bg-[#EF233C] text-white text-[9px] font-extrabold uppercase px-2 py-0.5 rounded">
-                          {video.video_type}
-                        </span>
-                        {video.is_primary && (
-                          <span className="bg-amber-400 text-gray-900 text-[9px] font-black uppercase px-2 py-0.5 rounded flex items-center gap-1 shadow">
-                            <Star className="w-3 h-3 fill-current" />
-                            Primary
-                          </span>
-                        )}
+                            {video.is_primary && (
+                              <span className="bg-amber-400 text-gray-900 text-[9px] font-black uppercase px-2 py-0.5 rounded flex items-center gap-1 shadow">
+                                <Star className="w-3 h-3 fill-current" />
+                                Primary
+                              </span>
+                            )}
+                          </div>
+
+                          {video.duration && (
+                            <span className="absolute bottom-2 right-2 bg-black/80 text-white text-[10px] px-1.5 py-0.5 rounded font-mono">
+                              {video.duration}
+                            </span>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => setPreviewVideo(video)}
+                            className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition bg-black/40 cursor-pointer"
+                            title="Preview Embedded Video"
+                          >
+                            <div className="w-11 h-11 rounded-full bg-[#EF233C] text-white flex items-center justify-center shadow-lg">
+                              <Play className="w-5 h-5 fill-current ml-0.5" />
+                            </div>
+                          </button>
+                        </div>
+
+                        <div className="p-4 space-y-2">
+                          <h4 className="text-xs sm:text-sm font-bold text-[#071A2B] line-clamp-2 leading-snug">
+                            {video.title}
+                          </h4>
+
+                          {video.car_title ? (
+                            <div className="text-[11px] font-semibold text-[#071A2B] bg-blue-50 px-2 py-1 rounded border border-blue-100 flex items-center gap-1.5">
+                              <CarIcon className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                              <span className="truncate">Vehicle: {video.car_title}</span>
+                            </div>
+                          ) : (
+                            <div className="text-[11px] text-gray-500 flex items-center justify-between">
+                              <span>Car Video Blog · {video.video_provider.toUpperCase()}</span>
+                              <span className="tabular-nums">
+                                {video.published_at
+                                  ? new Date(video.published_at).toLocaleDateString('en-NG')
+                                  : 'Unpublished'}
+                              </span>
+                            </div>
+                          )}
+
+                          <p className="text-[11px] text-gray-500 line-clamp-2 leading-relaxed">
+                            {video.description}
+                          </p>
+                        </div>
                       </div>
 
-                      <span className="absolute bottom-2 right-2 bg-black/80 text-white text-[10px] px-1.5 py-0.5 rounded font-mono">
-                        {video.duration || '12:00'}
-                      </span>
+                      <div className="p-3 bg-gray-50 border-t border-gray-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-1.5">
+                          {video.status !== 'published' ? (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleToggleVideoStatus(video, 'published')}
+                              className="text-[10px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1 rounded border border-emerald-200 transition cursor-pointer disabled:opacity-50"
+                            >
+                              Publish
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleToggleVideoStatus(video, 'draft')}
+                              className="text-[10px] font-bold text-amber-700 bg-amber-50 hover:bg-amber-100 px-2.5 py-1 rounded border border-amber-200 transition cursor-pointer disabled:opacity-50"
+                            >
+                              Unpublish
+                            </button>
+                          )}
 
-                      <a
-                        href={video.youtube_url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition bg-black/40"
-                      >
-                        <div className="w-11 h-11 rounded-full bg-[#EF233C] text-white flex items-center justify-center shadow-lg">
-                          <Play className="w-5 h-5 fill-current ml-0.5" />
+                          {video.status !== 'archived' && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleToggleVideoStatus(video, 'archived')}
+                              className="text-[10px] font-bold text-gray-700 bg-white hover:bg-gray-100 px-2 py-1 rounded border border-gray-200 transition cursor-pointer disabled:opacity-50"
+                              title="Archive Video"
+                            >
+                              Archive
+                            </button>
+                          )}
+
+                          {video.car_id && !video.is_primary && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleSetPrimaryVideo(video)}
+                              className="text-[10px] font-bold text-amber-700 bg-amber-50 hover:bg-amber-100 px-2 py-1 rounded border border-amber-200 transition cursor-pointer disabled:opacity-50"
+                            >
+                              Make Primary
+                            </button>
+                          )}
                         </div>
-                      </a>
-                    </div>
 
-                    <div className="p-4 space-y-2">
-                      <h4 className="text-xs font-bold text-gray-900 line-clamp-1 leading-snug">
-                        {video.title}
-                      </h4>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setPreviewVideo(video)}
+                            className="p-1.5 text-gray-600 hover:text-[#071A2B] hover:bg-gray-100 rounded cursor-pointer"
+                            title="Preview Player"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                          </button>
 
-                      {video.car_title ? (
-                        <div className="text-[11px] font-semibold text-[#071A2B] bg-blue-50 px-2 py-1 rounded border border-blue-100 flex items-center gap-1.5">
-                          <CarIcon className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                          <span className="truncate">Vehicle: {video.car_title}</span>
+                          {!video.car_id && video.status === 'published' && (
+                            <a
+                              href={`/video-blog/${encodeURIComponent(video.slug)}`}
+                              onClick={(e) => {
+                                e.preventDefault();
+                                navigate(`/video-blog/${encodeURIComponent(video.slug)}`);
+                              }}
+                              className="p-1.5 text-gray-500 hover:text-gray-900 rounded"
+                              title="Open Public Blog Post"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingMedia(video);
+                              setShowAddMediaModal(true);
+                            }}
+                            className="p-1.5 text-blue-600 hover:bg-blue-50 rounded cursor-pointer"
+                            title="Edit Video"
+                          >
+                            <Edit className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setVideoToDelete(video)}
+                            className="p-1.5 text-red-500 hover:bg-red-50 rounded cursor-pointer disabled:opacity-50"
+                            title="Delete Video"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
                         </div>
-                      ) : (
-                        <span className="text-[11px] text-gray-400 italic">
-                          No vehicle association (General Editorial)
-                        </span>
-                      )}
-
-                      <p className="text-[11px] text-gray-500 line-clamp-2">
-                        {video.description || 'Verified MANIFOLD automotive review.'}
-                      </p>
+                      </div>
                     </div>
-                  </div>
-
-                  <div className="p-3 bg-gray-50 border-t border-gray-100 flex items-center justify-between text-xs">
-                    <div className="flex items-center gap-2">
-                      {video.car_id && !video.is_primary && (
-                        <button
-                          onClick={() => handleSetPrimaryVideo(video)}
-                          className="text-[10px] font-bold text-amber-700 bg-amber-50 hover:bg-amber-100 px-2 py-1 rounded border border-amber-200 transition cursor-pointer"
-                        >
-                          Make Primary
-                        </button>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-1.5">
-                      <a
-                        href={video.youtube_url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="p-1.5 text-gray-500 hover:text-gray-900 rounded"
-                        title="Watch on YouTube"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
-                      <button
-                        onClick={() => {
-                          setEditingMedia(video);
-                          setShowAddMediaModal(true);
-                        }}
-                        className="p-1.5 text-blue-600 hover:bg-blue-50 rounded"
-                        title="Edit Video"
-                      >
-                        <Edit className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        onClick={() => setVideoToDelete(video)}
-                        className="p-1.5 text-red-500 hover:bg-red-50 rounded"
-                        title="Delete Video"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
@@ -2981,6 +3221,51 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         </div>
       )}
 
+      {/* PREVIEW VIDEO BLOG POST MODAL */}
+      {previewVideo && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-[#071A2B] w-full max-w-3xl rounded-2xl overflow-hidden shadow-2xl border border-white/15">
+            <div className="px-5 py-3.5 bg-[#0B2239] flex items-center justify-between border-b border-white/10 text-white">
+              <div className="min-w-0">
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#EF233C] mr-2">
+                  {previewVideo.category} · {previewVideo.status}
+                </span>
+                <h4 className="text-sm font-bold truncate">{previewVideo.title}</h4>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewVideo(null)}
+                className="p-1.5 text-gray-400 hover:text-white rounded-lg hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="aspect-video w-full bg-black">
+              {(() => {
+                const safeParsed = parseVideoBlogUrl(previewVideo.video_url);
+                const src = safeParsed ? safeParsed.embedUrl : null;
+                return src ? (
+                  <iframe
+                    src={src}
+                    title={previewVideo.title}
+                    className="w-full h-full border-0"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowFullScreen
+                  />
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center text-gray-400 text-xs">
+                    Embed preview unavailable for this link.
+                  </div>
+                );
+              })()}
+            </div>
+            <div className="p-5 text-white space-y-2">
+              <p className="text-xs text-gray-300 leading-relaxed">{previewVideo.description}</p>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* DELETE MEDIA SAFETY MODAL */}
       {videoToDelete && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
@@ -2990,24 +3275,27 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
             </div>
 
             <div className="text-center space-y-1.5">
-              <h3 className="font-bold text-gray-900 text-lg font-display">Delete Video Review?</h3>
+              <h3 className="font-bold text-gray-900 text-lg font-display">Delete Video Post?</h3>
               <p className="text-xs text-gray-600 leading-relaxed">
-                Remove <strong>{videoToDelete.title}</strong> from public.car_media?
+                Permanently remove <strong>{videoToDelete.title}</strong> from the Car Video Blog? This cannot be undone.
               </p>
             </div>
 
             <div className="pt-2 flex items-center gap-3">
               <button
+                type="button"
                 onClick={() => setVideoToDelete(null)}
-                className="flex-1 py-2.5 border border-gray-300 rounded-lg text-xs font-semibold text-gray-700 hover:bg-gray-100 transition"
+                className="flex-1 py-2.5 border border-gray-300 rounded-lg text-xs font-semibold text-gray-700 hover:bg-gray-100 transition cursor-pointer"
               >
                 Cancel
               </button>
               <button
-                onClick={confirmDeleteVideo}
-                className="flex-1 py-2.5 bg-[#EF233C] hover:bg-[#d91b32] text-white rounded-lg text-xs font-bold uppercase tracking-wider transition shadow"
+                type="button"
+                disabled={Boolean(busyVideoId)}
+                onClick={() => void confirmDeleteVideo()}
+                className="flex-1 py-2.5 bg-[#EF233C] hover:bg-[#d91b32] text-white rounded-lg text-xs font-bold uppercase tracking-wider transition shadow cursor-pointer disabled:opacity-50"
               >
-                Delete Video
+                {busyVideoId ? 'Deleting...' : 'Delete Video'}
               </button>
             </div>
           </div>

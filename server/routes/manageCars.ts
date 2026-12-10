@@ -10,7 +10,11 @@ import {
   type AuthenticatedRequest,
 } from '../middleware/auth.js';
 import { standardApiLimiter } from '../middleware/rateLimit.js';
-import { isVerifiedManifoldStorageImageUrl } from '../../src/utils/vehicleImageUrl.js';
+import {
+  extractVehicleImageStoragePath,
+  isVerifiedManifoldStorageImageUrl,
+} from '../../src/utils/vehicleImageUrl.js';
+import { MAX_VEHICLE_IMAGES } from '../../src/utils/carMedia.js';
 import { extractMissingColumnFromError } from '../../src/utils/publicCarColumns.js';
 import {
   checkDealerPublishEligibility,
@@ -50,6 +54,8 @@ const DealerCarPayloadSchema = z.object({
   youtube_description: z.string().trim().max(2000).optional(),
   gallery_image_1_url: z.string().trim().max(1000).nullable().optional(),
   gallery_image_2_url: z.string().trim().max(1000).nullable().optional(),
+  images: z.array(z.string().trim().max(1000)).max(MAX_VEHICLE_IMAGES, 'Maximum of 8 vehicle images allowed.').optional(),
+  additional_images: z.array(z.string().trim().max(1000)).max(MAX_VEHICLE_IMAGES).optional(),
   isDraft: z.boolean().optional().default(false),
 });
 
@@ -84,6 +90,8 @@ const DealerCarPatchPayloadSchema = z.object({
   youtube_description: z.string().trim().max(2000).optional(),
   gallery_image_1_url: z.string().trim().max(1000).nullable().optional(),
   gallery_image_2_url: z.string().trim().max(1000).nullable().optional(),
+  images: z.array(z.string().trim().max(1000)).max(MAX_VEHICLE_IMAGES, 'Maximum of 8 vehicle images allowed.').optional(),
+  additional_images: z.array(z.string().trim().max(1000)).max(MAX_VEHICLE_IMAGES).optional(),
   isDraft: z.boolean().optional(),
 });
 
@@ -136,6 +144,8 @@ const AdminCarPayloadSchema = z.object({
   presenter_name: z.string().trim().max(120).optional(),
   gallery_image_1_url: z.string().trim().max(1000).nullable().optional(),
   gallery_image_2_url: z.string().trim().max(1000).nullable().optional(),
+  images: z.array(z.string().trim().max(1000)).max(MAX_VEHICLE_IMAGES, 'Maximum of 8 vehicle images allowed.').optional(),
+  additional_images: z.array(z.string().trim().max(1000)).max(MAX_VEHICLE_IMAGES).optional(),
 });
 
 function extractYouTubeId(rawUrl?: string | null): string {
@@ -167,6 +177,133 @@ function validateMinimumPriceAgainstAskingPrice(
     return 'Private minimum selling price cannot exceed the vehicle asking price.';
   }
   return null;
+}
+
+function resolveSubmittedImages(
+  input: {
+    images?: string[] | null;
+    gallery_image_1_url?: string | null;
+    gallery_image_2_url?: string | null;
+    additional_images?: string[] | null;
+  },
+  options: { requireVerifiedStorage: boolean; configuredSupabaseUrl: string | null }
+):
+  | {
+      provided: boolean;
+      ordered: string[];
+      image1: string | null;
+      image2: string | null;
+      error?: undefined;
+      code?: undefined;
+    }
+  | {
+      provided: boolean;
+      ordered: string[];
+      image1: null;
+      image2: null;
+      error: string;
+      code: string;
+    } {
+  const hasAnyImageField =
+    input.images !== undefined ||
+    input.gallery_image_1_url !== undefined ||
+    input.gallery_image_2_url !== undefined ||
+    input.additional_images !== undefined;
+
+  if (!hasAnyImageField) {
+    return { provided: false, ordered: [], image1: null, image2: null };
+  }
+
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  const pushUrl = (raw?: string | null) => {
+    const clean = typeof raw === 'string' ? raw.trim() : '';
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    ordered.push(clean);
+  };
+
+  if (Array.isArray(input.images)) {
+    input.images.forEach((url) => pushUrl(url));
+  } else {
+    pushUrl(input.gallery_image_1_url);
+    pushUrl(input.gallery_image_2_url);
+    if (Array.isArray(input.additional_images)) {
+      input.additional_images.forEach((url) => pushUrl(url));
+    }
+  }
+
+  if (ordered.length > MAX_VEHICLE_IMAGES) {
+    return {
+      provided: true,
+      ordered: [],
+      image1: null,
+      image2: null,
+      error: `Maximum of ${MAX_VEHICLE_IMAGES} vehicle images allowed per listing.`,
+      code: 'MAX_IMAGES_EXCEEDED',
+    };
+  }
+
+  if (options.requireVerifiedStorage) {
+    const invalid = ordered.find(
+      (url) => !isVerifiedManifoldStorageImageUrl(url, options.configuredSupabaseUrl)
+    );
+    if (invalid) {
+      return {
+        provided: true,
+        ordered: [],
+        image1: null,
+        image2: null,
+        error: 'Vehicle photos must be uploaded or imported through the MANIFOLD image verifier.',
+        code: 'UNVERIFIED_IMAGE_URL',
+      };
+    }
+  }
+
+  return {
+    provided: true,
+    ordered,
+    image1: ordered[0] || null,
+    image2: ordered[1] || null,
+  };
+}
+
+async function syncCarImagesRows(db: any, carId: string, orderedUrls: string[]): Promise<boolean> {
+  const { error: deleteErr } = await db.from('car_images').delete().eq('car_id', carId);
+  if (deleteErr) {
+    return false;
+  }
+
+  if (orderedUrls.length === 0) {
+    return true;
+  }
+
+  const rowsWithStoragePath = orderedUrls.slice(0, MAX_VEHICLE_IMAGES).map((imageUrl, idx) => ({
+    id: crypto.randomUUID(),
+    car_id: carId,
+    image_url: imageUrl,
+    storage_path: extractVehicleImageStoragePath(imageUrl),
+    position: idx + 1,
+    is_primary: idx === 0,
+  }));
+
+  const { error: insertErr } = await db.from('car_images').insert(rowsWithStoragePath);
+  if (!insertErr) return true;
+
+  const missingCol = extractMissingColumnFromError(insertErr);
+  if (missingCol === 'storage_path') {
+    const rowsFallback = orderedUrls.slice(0, MAX_VEHICLE_IMAGES).map((imageUrl, idx) => ({
+      id: crypto.randomUUID(),
+      car_id: carId,
+      image_url: imageUrl,
+      position: idx + 1,
+      is_primary: idx === 0,
+    }));
+    const { error: fallbackErr } = await db.from('car_images').insert(rowsFallback);
+    return !fallbackErr;
+  }
+
+  return false;
 }
 
 async function writeVehicleAuditLog(
@@ -210,7 +347,7 @@ dealerCarsRouter.get(
       .select(`
         *,
         car_media (id, youtube_url, youtube_video_id, youtube_thumbnail_url, title, is_primary),
-        car_images (id, image_url, position)
+        car_images (id, image_url, position, is_primary)
       `)
       .eq('dealer_id', dealerId)
       .order('created_at', { ascending: false });
@@ -242,7 +379,7 @@ dealerCarsRouter.get(
       .select(`
         *,
         car_media (id, youtube_url, youtube_video_id, youtube_thumbnail_url, title, description, is_primary),
-        car_images (id, image_url, position)
+        car_images (id, image_url, position, is_primary)
       `)
       .eq('id', carId)
       .maybeSingle();
@@ -329,17 +466,19 @@ dealerCarsRouter.post(
     }
 
     const configuredUrl = getServerEnv().supabaseUrl || null;
-    const image1 = (input.gallery_image_1_url || '').trim() || null;
-    const image2 = (input.gallery_image_2_url || '').trim() || null;
-    if (
-      (image1 && !isVerifiedManifoldStorageImageUrl(image1, configuredUrl)) ||
-      (image2 && !isVerifiedManifoldStorageImageUrl(image2, configuredUrl))
-    ) {
+    const resolvedImages = resolveSubmittedImages(input, {
+      requireVerifiedStorage: true,
+      configuredSupabaseUrl: configuredUrl,
+    });
+    if (resolvedImages.error) {
       res.status(400).json({
-        error: 'Vehicle photos must be uploaded or imported through the MANIFOLD image verifier.',
+        error: resolvedImages.error,
+        code: resolvedImages.code,
       });
       return;
     }
+    const image1 = resolvedImages.image1;
+    const image2 = resolvedImages.image2;
 
     const rawYoutube = (input.youtube_url || '').trim();
     const vidId = rawYoutube ? extractYouTubeId(rawYoutube) : '';
@@ -451,26 +590,11 @@ dealerCarsRouter.post(
       if (mediaErr) mediaWarnings.push('Video details could not be attached');
     }
 
-    if (image1) {
-      const { error: img1Err } = await db.from('car_images').insert({
-        id: crypto.randomUUID(),
-        car_id: carId,
-        image_url: image1,
-        position: 1,
-        is_primary: true,
-      });
-      if (img1Err) mediaWarnings.push('Primary photo could not be attached');
-    }
-
-    if (image2) {
-      const { error: img2Err } = await db.from('car_images').insert({
-        id: crypto.randomUUID(),
-        car_id: carId,
-        image_url: image2,
-        position: 2,
-        is_primary: false,
-      });
-      if (img2Err) mediaWarnings.push('Secondary photo could not be attached');
+    if (resolvedImages.provided && resolvedImages.ordered.length > 0) {
+      const synced = await syncCarImagesRows(db, carId, resolvedImages.ordered);
+      if (!synced) {
+        mediaWarnings.push('Vehicle gallery photos could not be attached');
+      }
     }
 
     await writeVehicleAuditLog(db, {
@@ -581,16 +705,14 @@ dealerCarsRouter.patch(
     }
 
     const configuredUrl = getServerEnv().supabaseUrl || null;
-    const image1 =
-      input.gallery_image_1_url !== undefined ? (input.gallery_image_1_url || '').trim() || null : undefined;
-    const image2 =
-      input.gallery_image_2_url !== undefined ? (input.gallery_image_2_url || '').trim() || null : undefined;
-    if (
-      (image1 && !isVerifiedManifoldStorageImageUrl(image1, configuredUrl)) ||
-      (image2 && !isVerifiedManifoldStorageImageUrl(image2, configuredUrl))
-    ) {
+    const resolvedImages = resolveSubmittedImages(input, {
+      requireVerifiedStorage: true,
+      configuredSupabaseUrl: configuredUrl,
+    });
+    if (resolvedImages.error) {
       res.status(400).json({
-        error: 'Vehicle photos must be uploaded or imported through the MANIFOLD image verifier.',
+        error: resolvedImages.error,
+        code: resolvedImages.code,
       });
       return;
     }
@@ -649,8 +771,10 @@ dealerCarsRouter.patch(
       updates.youtube_video_id = vidId || null;
       updates.youtube_thumbnail_url = vidId ? `https://img.youtube.com/vi/${vidId}/hqdefault.jpg` : null;
     }
-    if (image1 !== undefined) updates.gallery_image_1_url = image1;
-    if (image2 !== undefined) updates.gallery_image_2_url = image2;
+    if (resolvedImages.provided) {
+      updates.gallery_image_1_url = resolvedImages.image1;
+      updates.gallery_image_2_url = resolvedImages.image2;
+    }
 
     const candidate = { ...updates };
     let updatedRow: any = null;
@@ -707,30 +831,8 @@ dealerCarsRouter.patch(
       }
     }
 
-    if (image1 !== undefined) {
-      await db.from('car_images').delete().eq('car_id', carId).eq('position', 1);
-      if (image1) {
-        await db.from('car_images').insert({
-          id: crypto.randomUUID(),
-          car_id: carId,
-          image_url: image1,
-          position: 1,
-          is_primary: true,
-        });
-      }
-    }
-
-    if (image2 !== undefined) {
-      await db.from('car_images').delete().eq('car_id', carId).eq('position', 2);
-      if (image2) {
-        await db.from('car_images').insert({
-          id: crypto.randomUUID(),
-          car_id: carId,
-          image_url: image2,
-          position: 2,
-          is_primary: false,
-        });
-      }
+    if (resolvedImages.provided) {
+      await syncCarImagesRows(db, carId, resolvedImages.ordered);
     }
 
     await writeVehicleAuditLog(db, {
@@ -791,6 +893,18 @@ adminCarsRouter.post(
       .replace(/^-|-$/g, '') || 'vehicle';
     const slug = `${slugBase}-${id.slice(0, 8)}`;
 
+    const resolvedImages = resolveSubmittedImages(input, {
+      requireVerifiedStorage: false,
+      configuredSupabaseUrl: getServerEnv().supabaseUrl || null,
+    });
+    if (resolvedImages.error) {
+      res.status(400).json({
+        error: resolvedImages.error,
+        code: resolvedImages.code,
+      });
+      return;
+    }
+
     const vidId = input.youtube_video_id || extractYouTubeId(input.youtube_url);
     const insertRow: Record<string, unknown> = {
       id,
@@ -837,8 +951,8 @@ adminCarsRouter.post(
       youtube_url: input.youtube_url || '',
       youtube_thumbnail_url:
         input.youtube_thumbnail_url || (vidId ? `https://img.youtube.com/vi/${vidId}/hqdefault.jpg` : ''),
-      gallery_image_1_url: input.gallery_image_1_url || '',
-      gallery_image_2_url: input.gallery_image_2_url || '',
+      gallery_image_1_url: resolvedImages.image1 || '',
+      gallery_image_2_url: resolvedImages.image2 || '',
     };
 
     const candidate = { ...insertRow };
@@ -883,24 +997,8 @@ adminCarsRouter.post(
       });
     }
 
-    if (input.gallery_image_1_url) {
-      await db.from('car_images').insert({
-        id: crypto.randomUUID(),
-        car_id: id,
-        image_url: input.gallery_image_1_url,
-        position: 1,
-        is_primary: false,
-      });
-    }
-
-    if (input.gallery_image_2_url) {
-      await db.from('car_images').insert({
-        id: crypto.randomUUID(),
-        car_id: id,
-        image_url: input.gallery_image_2_url,
-        position: 2,
-        is_primary: false,
-      });
+    if (resolvedImages.provided && resolvedImages.ordered.length > 0) {
+      await syncCarImagesRows(db, id, resolvedImages.ordered);
     }
 
     await writeVehicleAuditLog(db, {
@@ -971,6 +1069,18 @@ adminCarsRouter.patch(
       return;
     }
 
+    const resolvedImages = resolveSubmittedImages(input, {
+      requireVerifiedStorage: false,
+      configuredSupabaseUrl: getServerEnv().supabaseUrl || null,
+    });
+    if (resolvedImages.error) {
+      res.status(400).json({
+        error: resolvedImages.error,
+        code: resolvedImages.code,
+      });
+      return;
+    }
+
     const updates: Record<string, unknown> = {
       updated_at: new Date().toISOString(),
     };
@@ -1005,14 +1115,17 @@ adminCarsRouter.patch(
       'inspection_score',
       'verified_date',
       'verified_by',
-      'gallery_image_1_url',
-      'gallery_image_2_url',
     ] as const;
 
     for (const key of directFields) {
       if ((input as any)[key] !== undefined) {
         updates[key] = (input as any)[key];
       }
+    }
+
+    if (resolvedImages.provided) {
+      updates.gallery_image_1_url = resolvedImages.image1 || '';
+      updates.gallery_image_2_url = resolvedImages.image2 || '';
     }
 
     if (input.trim !== undefined) {
@@ -1078,30 +1191,8 @@ adminCarsRouter.patch(
       }
     }
 
-    if (input.gallery_image_1_url !== undefined) {
-      await db.from('car_images').delete().eq('car_id', carId).eq('position', 1);
-      if (input.gallery_image_1_url) {
-        await db.from('car_images').insert({
-          id: crypto.randomUUID(),
-          car_id: carId,
-          image_url: input.gallery_image_1_url,
-          position: 1,
-          is_primary: false,
-        });
-      }
-    }
-
-    if (input.gallery_image_2_url !== undefined) {
-      await db.from('car_images').delete().eq('car_id', carId).eq('position', 2);
-      if (input.gallery_image_2_url) {
-        await db.from('car_images').insert({
-          id: crypto.randomUUID(),
-          car_id: carId,
-          image_url: input.gallery_image_2_url,
-          position: 2,
-          is_primary: false,
-        });
-      }
+    if (resolvedImages.provided) {
+      await syncCarImagesRows(db, carId, resolvedImages.ordered);
     }
 
     await writeVehicleAuditLog(db, {

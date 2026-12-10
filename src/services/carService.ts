@@ -1,8 +1,18 @@
 import { Car } from '../types';
 import { supabase, isSupabaseConfigured, checkIsSupabaseConfigured, getSupabaseConfig } from '../lib/supabase';
 import { extractYouTubeVideoId, getYouTubeThumbnailUrl, formatStandardYouTubeUrl } from '../utils/youtube';
-import { buildVehicleModelTitle, generateUuid, normalizeVehicleCondition } from '../utils/carMedia';
-import { isApprovedVehicleImageUrl } from '../utils/vehicleImageUrl';
+import {
+  buildVehicleModelTitle,
+  generateUuid,
+  getOrderedVehicleImages,
+  MAX_VEHICLE_IMAGES,
+  normalizeVehicleCondition,
+  sortCarImageRecords,
+} from '../utils/carMedia';
+import {
+  extractVehicleImageStoragePath,
+  isApprovedVehicleImageUrl,
+} from '../utils/vehicleImageUrl';
 import {
   extractMissingColumnFromError,
   PUBLIC_CAR_COLUMN_LIST,
@@ -89,24 +99,36 @@ function mapSupabaseToCar(row: any): Car {
     }
   }
 
-  // 2. Resolve Gallery Images from joined car_images (position 1 & 2) and filter untrusted URLs
-  let gallery1 = row.gallery_image_1_url || '';
-  let gallery2 = row.gallery_image_2_url || '';
-
-  if (Array.isArray(row.car_images) && row.car_images.length > 0) {
-    const img1 = row.car_images.find((img: any) => img.position === 1);
-    const img2 = row.car_images.find((img: any) => img.position === 2);
-    if (img1 && img1.image_url) gallery1 = img1.image_url;
-    if (img2 && img2.image_url) gallery2 = img2.image_url;
-  }
-
+  // 2. Resolve Gallery Images (positions 1..8) and filter untrusted URLs
   const configuredSupabaseUrl = getSupabaseConfig().url || null;
-  if (gallery1 && !isApprovedVehicleImageUrl(gallery1, configuredSupabaseUrl)) {
-    gallery1 = '';
-  }
-  if (gallery2 && !isApprovedVehicleImageUrl(gallery2, configuredSupabaseUrl)) {
-    gallery2 = '';
-  }
+  const sortedApprovedRecords = sortCarImageRecords(
+    Array.isArray(row.car_images) ? row.car_images : []
+  ).filter((img: any) => isApprovedVehicleImageUrl(img?.image_url, configuredSupabaseUrl));
+
+  const safeCol1 =
+    row.gallery_image_1_url && isApprovedVehicleImageUrl(row.gallery_image_1_url, configuredSupabaseUrl)
+      ? row.gallery_image_1_url
+      : '';
+  const safeCol2 =
+    row.gallery_image_2_url && isApprovedVehicleImageUrl(row.gallery_image_2_url, configuredSupabaseUrl)
+      ? row.gallery_image_2_url
+      : '';
+  const safeAdditional = Array.isArray(row.additional_images)
+    ? row.additional_images.filter((url: unknown) =>
+        typeof url === 'string' && isApprovedVehicleImageUrl(url, configuredSupabaseUrl)
+      )
+    : [];
+
+  const orderedGallery = getOrderedVehicleImages({
+    car_images: sortedApprovedRecords,
+    gallery_image_1_url: safeCol1,
+    gallery_image_2_url: safeCol2,
+    additional_images: safeAdditional,
+  });
+
+  const gallery1 = orderedGallery[0] || '';
+  const gallery2 = orderedGallery[1] || '';
+  const additionalImages = orderedGallery.slice(2);
 
   // 3. Resolve Dealer info (strictly public fields only — never expose phone/email/address)
   const safeJoinedDealer = sanitizePublicDealerRow(row.dealers);
@@ -172,6 +194,7 @@ function mapSupabaseToCar(row: any): Car {
     video: videoObj,
     gallery_image_1_url: gallery1,
     gallery_image_2_url: gallery2,
+    additional_images: additionalImages,
     verification: {
       is_verified: Boolean(row.is_verified ?? false),
       dealer_verified: Boolean(dealerObj.verified_partner),
@@ -802,6 +825,12 @@ class CarService {
       throw new Error('Supabase is not configured. Unable to persist vehicle.');
     }
 
+    const orderedInputImages = getOrderedVehicleImages({
+      gallery_image_1_url: carData.gallery_image_1_url,
+      gallery_image_2_url: carData.gallery_image_2_url,
+      additional_images: carData.additional_images,
+    });
+
     const { data: sessionResult } = await supabase.auth.getSession();
     const accessToken = sessionResult?.session?.access_token;
     if (accessToken && typeof window !== 'undefined') {
@@ -813,6 +842,10 @@ class CarService {
         },
         body: JSON.stringify({
           ...carData,
+          gallery_image_1_url: orderedInputImages[0] || '',
+          gallery_image_2_url: orderedInputImages[1] || '',
+          images: orderedInputImages,
+          additional_images: orderedInputImages.slice(2),
           youtube_url: carData.video?.youtube_url,
           youtube_video_id: carData.video?.youtube_video_id,
           youtube_thumbnail_url: carData.video?.youtube_thumbnail_url,
@@ -908,8 +941,8 @@ class CarService {
       youtube_video_id: carData.video?.youtube_video_id || extractYouTubeVideoId(carData.video?.youtube_url || '') || '',
       youtube_url: carData.video?.youtube_url || '',
       youtube_thumbnail_url: carData.video?.youtube_thumbnail_url || '',
-      gallery_image_1_url: carData.gallery_image_1_url || '',
-      gallery_image_2_url: carData.gallery_image_2_url || '',
+      gallery_image_1_url: orderedInputImages[0] || '',
+      gallery_image_2_url: orderedInputImages[1] || '',
     };
 
     // 1. Insert into public.cars
@@ -944,27 +977,28 @@ class CarService {
       }
     }
 
-    // 3. Section 12: Save Gallery Images to public.car_images
-    if (carData.gallery_image_1_url) {
-      const { error: img1Err } = await supabase.from('car_images').insert({
+    // 3. Section 12: Save Gallery Images (positions 1..8) to public.car_images
+    if (orderedInputImages.length > 0) {
+      const imageRows = orderedInputImages.slice(0, MAX_VEHICLE_IMAGES).map((imageUrl, idx) => ({
         id: generateUuid(),
         car_id: id,
-        image_url: carData.gallery_image_1_url,
-        position: 1,
-        is_primary: false,
-      });
-      if (img1Err) console.warn('Warning: car_images 1 insert error:', img1Err.message);
-    }
-
-    if (carData.gallery_image_2_url) {
-      const { error: img2Err } = await supabase.from('car_images').insert({
-        id: generateUuid(),
-        car_id: id,
-        image_url: carData.gallery_image_2_url,
-        position: 2,
-        is_primary: false,
-      });
-      if (img2Err) console.warn('Warning: car_images 2 insert error:', img2Err.message);
+        image_url: imageUrl,
+        storage_path: extractVehicleImageStoragePath(imageUrl),
+        position: idx + 1,
+        is_primary: idx === 0,
+      }));
+      const { error: imgsErr } = await supabase.from('car_images').insert(imageRows);
+      if (imgsErr) {
+        const fallbackRows = orderedInputImages.slice(0, MAX_VEHICLE_IMAGES).map((imageUrl, idx) => ({
+          id: generateUuid(),
+          car_id: id,
+          image_url: imageUrl,
+          position: idx + 1,
+          is_primary: idx === 0,
+        }));
+        const { error: retryErr } = await supabase.from('car_images').insert(fallbackRows);
+        if (retryErr) console.warn('Warning: car_images insert error:', retryErr.message);
+      }
     }
 
     // Refresh database list
@@ -984,6 +1018,18 @@ class CarService {
       throw new Error('Supabase is not configured. Unable to update vehicle.');
     }
 
+    const hasImageUpdates =
+      updates.gallery_image_1_url !== undefined ||
+      updates.gallery_image_2_url !== undefined ||
+      updates.additional_images !== undefined;
+    const orderedUpdateImages = hasImageUpdates
+      ? getOrderedVehicleImages({
+          gallery_image_1_url: updates.gallery_image_1_url,
+          gallery_image_2_url: updates.gallery_image_2_url,
+          additional_images: updates.additional_images,
+        })
+      : [];
+
     const { data: sessionResult } = await supabase.auth.getSession();
     const accessToken = sessionResult?.session?.access_token;
     if (accessToken && typeof window !== 'undefined') {
@@ -995,6 +1041,14 @@ class CarService {
         },
         body: JSON.stringify({
           ...updates,
+          ...(hasImageUpdates
+            ? {
+                gallery_image_1_url: orderedUpdateImages[0] || '',
+                gallery_image_2_url: orderedUpdateImages[1] || '',
+                images: orderedUpdateImages,
+                additional_images: orderedUpdateImages.slice(2),
+              }
+            : {}),
           ...(updates.video !== undefined
             ? {
                 youtube_url: updates.video?.youtube_url ?? null,
@@ -1071,8 +1125,10 @@ class CarService {
     if (updates.status !== undefined) carUpdateRow.status = updates.status;
     if (updates.is_featured !== undefined) carUpdateRow.is_featured = updates.is_featured;
     if (updates.verification?.is_verified !== undefined) carUpdateRow.is_verified = updates.verification.is_verified;
-    if (updates.gallery_image_1_url !== undefined) carUpdateRow.gallery_image_1_url = updates.gallery_image_1_url;
-    if (updates.gallery_image_2_url !== undefined) carUpdateRow.gallery_image_2_url = updates.gallery_image_2_url;
+    if (hasImageUpdates) {
+      carUpdateRow.gallery_image_1_url = orderedUpdateImages[0] || '';
+      carUpdateRow.gallery_image_2_url = orderedUpdateImages[1] || '';
+    }
 
     if (updates.video) {
       const vidId = updates.video.youtube_video_id || extractYouTubeVideoId(updates.video.youtube_url || '') || '';
@@ -1115,30 +1171,29 @@ class CarService {
       });
     }
 
-    // 3. Section 12: Update Gallery Images (Position 1 & 2) in public.car_images
-    if (updates.gallery_image_1_url !== undefined) {
-      await supabase.from('car_images').delete().eq('car_id', id).eq('position', 1);
-      if (updates.gallery_image_1_url) {
-        await supabase.from('car_images').insert({
+    // 3. Section 12: Sync Gallery Images (positions 1..8) in public.car_images
+    if (hasImageUpdates) {
+      await supabase.from('car_images').delete().eq('car_id', id);
+      if (orderedUpdateImages.length > 0) {
+        const imageRows = orderedUpdateImages.slice(0, MAX_VEHICLE_IMAGES).map((imageUrl, idx) => ({
           id: generateUuid(),
           car_id: id,
-          image_url: updates.gallery_image_1_url,
-          position: 1,
-          is_primary: false,
-        });
-      }
-    }
-
-    if (updates.gallery_image_2_url !== undefined) {
-      await supabase.from('car_images').delete().eq('car_id', id).eq('position', 2);
-      if (updates.gallery_image_2_url) {
-        await supabase.from('car_images').insert({
-          id: generateUuid(),
-          car_id: id,
-          image_url: updates.gallery_image_2_url,
-          position: 2,
-          is_primary: false,
-        });
+          image_url: imageUrl,
+          storage_path: extractVehicleImageStoragePath(imageUrl),
+          position: idx + 1,
+          is_primary: idx === 0,
+        }));
+        const { error: imgsErr } = await supabase.from('car_images').insert(imageRows);
+        if (imgsErr) {
+          const fallbackRows = orderedUpdateImages.slice(0, MAX_VEHICLE_IMAGES).map((imageUrl, idx) => ({
+            id: generateUuid(),
+            car_id: id,
+            image_url: imageUrl,
+            position: idx + 1,
+            is_primary: idx === 0,
+          }));
+          await supabase.from('car_images').insert(fallbackRows);
+        }
       }
     }
 
@@ -1200,6 +1255,9 @@ class CarService {
       status: 'DRAFT',
       is_featured: false,
       views_count: 0,
+      additional_images: Array.isArray(source.additional_images)
+        ? [...source.additional_images]
+        : [],
     };
 
     return this.createCar(duplicateData);

@@ -18,6 +18,10 @@ import {
   Loader2,
   AlertCircle,
   Lock,
+  ChevronLeft,
+  ChevronRight,
+  Maximize2,
+  X,
 } from 'lucide-react';
 import { Car } from '../types';
 import { FORMAT_CURRENCY, FORMAT_NUMBER } from '../data/mockCars';
@@ -30,7 +34,7 @@ import {
   RevealPhoneResponse,
   WhatsAppContactResponse,
 } from '../services/buyerEngagementService';
-import { resolveCarYouTubeVideoId } from '../utils/carMedia';
+import { getOrderedVehicleImages, resolveCarYouTubeVideoId } from '../utils/carMedia';
 import { dealerService } from '../services/dealerService';
 import { getDealerPermalinkSlug } from '../utils/dealerSlug';
 import { WatermarkedVehicleImage } from '../components/WatermarkedVehicleImage';
@@ -69,26 +73,24 @@ export const CarDetailPage: React.FC<CarDetailPageProps> = ({
 
   const videoId = resolveCarYouTubeVideoId(car);
   const hasVideo = Boolean(videoId);
-  const hasPhoto1 = Boolean((car.gallery_image_1_url || '').trim());
-  const hasPhoto2 = Boolean((car.gallery_image_2_url || '').trim());
+  const galleryImages = React.useMemo(() => getOrderedVehicleImages(car), [car]);
+  const hasAnyPhoto = galleryImages.length > 0;
 
-  const getDefaultTab = (): 'video' | 'gallery1' | 'gallery2' => {
-    if (hasVideo) return 'video';
-    if (hasPhoto1) return 'gallery1';
-    if (hasPhoto2) return 'gallery2';
-    return 'video';
+  type ActiveMediaState = { type: 'video' } | { type: 'photo'; index: number };
+
+  const getDefaultMedia = (): ActiveMediaState => {
+    if (hasVideo) return { type: 'video' };
+    if (galleryImages.length > 0) return { type: 'photo', index: 0 };
+    return { type: 'video' };
   };
 
   const isSold = String(car.status || '').trim().toUpperCase() === 'SOLD';
 
-  const [activeMediaTab, setActiveMediaTab] = useState<'video' | 'gallery1' | 'gallery2'>(
-    getDefaultTab
-  );
-  const [enlargedImage, setEnlargedImage] = useState<{ url: string; title: string } | null>(null);
+  const [activeMedia, setActiveMedia] = useState<ActiveMediaState>(getDefaultMedia);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [copiedShare, setCopiedShare] = useState(false);
   const [videoPlaybackFailed, setVideoPlaybackFailed] = useState(false);
-  const [photo1Error, setPhoto1Error] = useState(false);
-  const [photo2Error, setPhoto2Error] = useState(false);
+  const [failedIndices, setFailedIndices] = useState<Set<number>>(() => new Set());
 
   // Buyer Engagement Actions State
   const [phoneRevealLoading, setPhoneRevealLoading] = useState(false);
@@ -102,16 +104,55 @@ export const CarDetailPage: React.FC<CarDetailPageProps> = ({
   const [bargainModalOpen, setBargainModalOpen] = useState(false);
 
   useEffect(() => {
-    setActiveMediaTab(getDefaultTab());
+    setActiveMedia(getDefaultMedia());
+    setLightboxIndex(null);
     setVideoPlaybackFailed(false);
-    setPhoto1Error(false);
-    setPhoto2Error(false);
+    setFailedIndices(new Set());
     setPhoneRevealResult(null);
     setPhoneRevealError(null);
     setWhatsappResult(null);
     setWhatsappError(null);
     setBargainModalOpen(false);
   }, [car.id]);
+
+  useEffect(() => {
+    if (lightboxIndex === null || galleryImages.length === 0) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLightboxIndex(null);
+      } else if (e.key === 'ArrowLeft' && galleryImages.length > 1) {
+        e.preventDefault();
+        setLightboxIndex((prev) =>
+          prev === null ? 0 : (prev - 1 + galleryImages.length) % galleryImages.length
+        );
+      } else if (e.key === 'ArrowRight' && galleryImages.length > 1) {
+        e.preventDefault();
+        setLightboxIndex((prev) => (prev === null ? 0 : (prev + 1) % galleryImages.length));
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [lightboxIndex, galleryImages.length]);
+
+  const activePhotoIndex =
+    activeMedia.type === 'photo'
+      ? Math.min(Math.max(0, activeMedia.index), Math.max(0, galleryImages.length - 1))
+      : 0;
+  const activePhotoUrl = galleryImages[activePhotoIndex] || '';
+
+  const stepActivePhoto = (delta: number) => {
+    if (galleryImages.length === 0) return;
+    const baseIndex = activeMedia.type === 'photo' ? activeMedia.index : 0;
+    const nextIndex = (baseIndex + delta + galleryImages.length) % galleryImages.length;
+    setActiveMedia({ type: 'photo', index: nextIndex });
+  };
+
+  const stepLightboxPhoto = (delta: number) => {
+    if (galleryImages.length === 0 || lightboxIndex === null) return;
+    setLightboxIndex((lightboxIndex + delta + galleryImages.length) % galleryImages.length);
+  };
 
   const handleRevealPhone = async () => {
     if (isSold || phoneRevealLoading) return;
@@ -356,13 +397,13 @@ const result = await buyerEngagementService.revealDealerPhone(
 
         {/* SIGNATURE MANIFOLD MEDIA HIERARCHY:
             1. PRIMARY VIDEO FIRST (16:9 dominant embed/player)
-            2. TWO STATIC GALLERY IMAGES SECOND
+            2. UP TO 8 GALLERY IMAGES SECOND WITH THUMBNAIL STRIP & LIGHTBOX
         */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 mb-10">
           {/* Main Media Viewer (Col 8) */}
           <div className="lg:col-span-8 bg-white rounded-xl border border-gray-200 overflow-hidden shadow-sm flex flex-col">
             <div className="relative aspect-video w-full bg-[#071A2B]">
-              {activeMediaTab === 'video' ? (
+              {activeMedia.type === 'video' ? (
                 hasVideo && !videoPlaybackFailed ? (
                   <iframe
                     src={`https://www.youtube-nocookie.com/embed/${videoId}?autoplay=0&rel=0`}
@@ -374,9 +415,9 @@ const result = await buyerEngagementService.revealDealerPhone(
                   />
                 ) : (
                   <div className="w-full h-full relative flex flex-col items-center justify-center text-white p-6 text-center">
-                    {(hasPhoto1 || hasPhoto2) && (
+                    {hasAnyPhoto && (
                       <WatermarkedVehicleImage
-                        src={car.gallery_image_1_url || car.gallery_image_2_url}
+                        src={galleryImages[0]}
                         alt={car.title}
                         className="absolute inset-0 w-full h-full opacity-25"
                         imgClassName="w-full h-full object-cover"
@@ -393,45 +434,100 @@ const result = await buyerEngagementService.revealDealerPhone(
                           ? 'The embedded video could not load in this view. You can inspect vehicle photos or request a fresh walkaround via Concierge.'
                           : 'A walkaround video has not been attached to this listing yet. Browse all available photos and full specifications below.'}
                       </p>
-                      {(hasPhoto1 || hasPhoto2) && (
+                      {hasAnyPhoto && (
                         <button
                           type="button"
-                          onClick={() => setActiveMediaTab(hasPhoto1 ? 'gallery1' : 'gallery2')}
+                          onClick={() => setActiveMedia({ type: 'photo', index: 0 })}
                           className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#EF233C] hover:bg-[#d91b32] text-white text-xs font-bold uppercase tracking-wider rounded-lg transition cursor-pointer"
                         >
                           <ImageIcon className="w-3.5 h-3.5" />
-                          <span>View Vehicle Photos</span>
+                          <span>View Vehicle Photos ({galleryImages.length})</span>
                         </button>
                       )}
                     </div>
                   </div>
                 )
-              ) : activeMediaTab === 'gallery1' && hasPhoto1 && !photo1Error ? (
-                <WatermarkedVehicleImage
-                  src={car.gallery_image_1_url}
-                  alt={`${car.year} ${car.make} ${car.model} exterior view`}
-                  width={1200}
-                  height={675}
-                  loading="eager"
-                  fetchPriority="high"
-                  className="w-full h-full"
-                  imgClassName="w-full h-full object-cover"
-                  watermarkSize="lg"
-                  onError={() => setPhoto1Error(true)}
-                />
-              ) : activeMediaTab === 'gallery2' && hasPhoto2 && !photo2Error ? (
-                <WatermarkedVehicleImage
-                  src={car.gallery_image_2_url}
-                  alt={`${car.year} ${car.make} ${car.model} interior view`}
-                  width={1200}
-                  height={675}
-                  loading="eager"
-                  fetchPriority="high"
-                  className="w-full h-full"
-                  imgClassName="w-full h-full object-cover"
-                  watermarkSize="lg"
-                  onError={() => setPhoto2Error(true)}
-                />
+              ) : activePhotoUrl && !failedIndices.has(activePhotoIndex) ? (
+                <>
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => setLightboxIndex(activePhotoIndex)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setLightboxIndex(activePhotoIndex);
+                      }
+                    }}
+                    className="w-full h-full cursor-zoom-in relative group"
+                    aria-label={`Open full-size photo ${activePhotoIndex + 1} of ${galleryImages.length}`}
+                  >
+                    <WatermarkedVehicleImage
+                      src={activePhotoUrl}
+                      alt={`${car.year} ${car.make} ${car.model} photo ${activePhotoIndex + 1}`}
+                      width={1200}
+                      height={675}
+                      loading="eager"
+                      fetchPriority="high"
+                      className="w-full h-full"
+                      imgClassName="w-full h-full object-cover"
+                      watermarkSize="lg"
+                      onError={() =>
+                        setFailedIndices((prev) => {
+                          const next = new Set(prev);
+                          next.add(activePhotoIndex);
+                          return next;
+                        })
+                      }
+                    />
+                  </div>
+
+                  {galleryImages.length > 1 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          stepActivePhoto(-1);
+                        }}
+                        aria-label="Previous vehicle photo"
+                        className="absolute left-3 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-black/65 hover:bg-black/85 text-white flex items-center justify-center shadow-lg transition cursor-pointer z-10"
+                      >
+                        <ChevronLeft className="w-5 h-5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          stepActivePhoto(1);
+                        }}
+                        aria-label="Next vehicle photo"
+                        className="absolute right-3 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-black/65 hover:bg-black/85 text-white flex items-center justify-center shadow-lg transition cursor-pointer z-10"
+                      >
+                        <ChevronRight className="w-5 h-5" />
+                      </button>
+                    </>
+                  )}
+
+                  <div className="absolute bottom-3 left-3 z-10 flex items-center gap-2">
+                    <span className="bg-[#071A2B]/85 text-white text-[11px] font-bold px-2.5 py-1 rounded-md tabular-nums">
+                      {activePhotoIndex + 1} / {galleryImages.length}
+                      {activePhotoIndex === 0 ? ' · Primary' : ''}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setLightboxIndex(activePhotoIndex);
+                    }}
+                    className="absolute bottom-3 right-3 z-10 bg-black/70 hover:bg-black/90 text-white text-[11px] font-bold px-2.5 py-1 rounded-md inline-flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    <Maximize2 className="w-3.5 h-3.5" />
+                    <span>Enlarge</span>
+                  </button>
+                </>
               ) : (
                 <div className="w-full h-full flex flex-col items-center justify-center text-gray-300 p-6 text-center">
                   <CarFront className="w-10 h-10 text-gray-400 mb-2" />
@@ -440,14 +536,14 @@ const result = await buyerEngagementService.revealDealerPhone(
               )}
             </div>
 
-            {/* Media Selector Strip (Photos & Video) */}
+            {/* Media Controls Bar */}
             <div className="p-3 bg-gray-50 border-t border-gray-200 flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex items-center gap-2 overflow-x-auto max-w-full pb-0.5">
                 <button
                   type="button"
-                  onClick={() => setActiveMediaTab('video')}
+                  onClick={() => setActiveMedia({ type: 'video' })}
                   className={`h-10 flex items-center gap-2 px-3.5 rounded-lg text-xs font-bold uppercase tracking-wider transition cursor-pointer whitespace-nowrap shrink-0 ${
-                    activeMediaTab === 'video'
+                    activeMedia.type === 'video'
                       ? 'bg-[#EF233C] text-white shadow'
                       : 'bg-white border border-gray-200 text-gray-700 hover:bg-gray-100'
                   }`}
@@ -465,116 +561,69 @@ const result = await buyerEngagementService.revealDealerPhone(
                   )}
                 </button>
 
-                {hasPhoto1 && (
+                {hasAnyPhoto && (
                   <button
                     type="button"
-                    onClick={() => setActiveMediaTab('gallery1')}
+                    onClick={() => setActiveMedia({ type: 'photo', index: activeMedia.type === 'photo' ? activePhotoIndex : 0 })}
                     className={`h-10 flex items-center gap-2 px-3.5 rounded-lg text-xs font-bold uppercase tracking-wider transition cursor-pointer whitespace-nowrap shrink-0 ${
-                      activeMediaTab === 'gallery1'
+                      activeMedia.type === 'photo'
                         ? 'bg-[#071A2B] text-white shadow'
                         : 'bg-white border border-gray-200 text-gray-700 hover:bg-gray-100'
                     }`}
                   >
-                    <span>Photo 1</span>
-                  </button>
-                )}
-
-                {hasPhoto2 && (
-                  <button
-                    type="button"
-                    onClick={() => setActiveMediaTab('gallery2')}
-                    className={`h-10 flex items-center gap-2 px-3.5 rounded-lg text-xs font-bold uppercase tracking-wider transition cursor-pointer whitespace-nowrap shrink-0 ${
-                      activeMediaTab === 'gallery2'
-                        ? 'bg-[#071A2B] text-white shadow'
-                        : 'bg-white border border-gray-200 text-gray-700 hover:bg-gray-100'
-                    }`}
-                  >
-                    <span>Photo 2</span>
+                    <ImageIcon className="w-3.5 h-3.5" />
+                    <span className="tabular-nums">
+                      Photos ({galleryImages.length})
+                    </span>
                   </button>
                 )}
               </div>
 
-              {activeMediaTab !== 'video' &&
-                ((activeMediaTab === 'gallery1' && hasPhoto1 && !photo1Error) ||
-                  (activeMediaTab === 'gallery2' && hasPhoto2 && !photo2Error)) && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setEnlargedImage({
-                        url:
-                          activeMediaTab === 'gallery1'
-                            ? car.gallery_image_1_url
-                            : car.gallery_image_2_url,
-                        title: `${car.title} - ${
-                          activeMediaTab === 'gallery1' ? 'Gallery Photo 1' : 'Gallery Photo 2'
-                        }`,
-                      })
-                    }
-                    className="text-xs font-bold text-[#071A2B] hover:text-[#EF233C] flex items-center gap-1 cursor-pointer"
-                  >
-                    <span>Enlarge Full Resolution</span>
-                  </button>
-                )}
+              {activeMedia.type === 'photo' && activePhotoUrl && !failedIndices.has(activePhotoIndex) && (
+                <button
+                  type="button"
+                  onClick={() => setLightboxIndex(activePhotoIndex)}
+                  className="text-xs font-bold text-[#071A2B] hover:text-[#EF233C] flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  <span>Enlarge Full Resolution</span>
+                </button>
+              )}
             </div>
 
-            {/* Gallery Preview Tiles */}
-            {(hasPhoto1 || hasPhoto2) && (
-              <div className={`p-3 bg-white border-t border-gray-100 grid gap-3 ${hasPhoto1 && hasPhoto2 ? 'grid-cols-2' : 'grid-cols-1 max-w-sm'}`}>
-                {hasPhoto1 && (
-                  <div
-                    onClick={() =>
-                      setEnlargedImage({
-                        url: car.gallery_image_1_url,
-                        title: `${car.title} - Gallery Image 1`,
-                      })
-                    }
-                    className="relative aspect-video rounded-lg overflow-hidden border border-gray-200 cursor-pointer group bg-gray-100"
-                  >
-                    <WatermarkedVehicleImage
-                      src={car.gallery_image_1_url}
-                      alt={`${car.title} gallery 1`}
-                      className="w-full h-full"
-                      imgClassName="w-full h-full object-cover group-hover:scale-105 transition duration-300"
-                      watermarkSize="sm"
-                    />
-                    <div className="absolute inset-0 bg-black/20 group-hover:bg-black/40 transition flex items-center justify-center pointer-events-none">
-                      <span className="opacity-0 group-hover:opacity-100 transition bg-black/75 text-white text-[10px] font-bold px-2 py-1 rounded">
-                        Click to Enlarge Photo 1
+            {/* Thumbnail Gallery Strip (1..8 Photos) */}
+            {hasAnyPhoto && (
+              <div className="p-3 bg-white border-t border-gray-100 grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                {galleryImages.map((imgUrl, idx) => {
+                  const isActive = activeMedia.type === 'photo' && activePhotoIndex === idx;
+                  return (
+                    <button
+                      key={`${imgUrl}-${idx}`}
+                      type="button"
+                      onClick={() => setActiveMedia({ type: 'photo', index: idx })}
+                      className={`relative aspect-video rounded-lg overflow-hidden border transition group bg-gray-100 text-left cursor-pointer ${
+                        isActive
+                          ? 'border-[#EF233C] ring-2 ring-[#EF233C]/40 shadow-sm'
+                          : 'border-gray-200 hover:border-[#071A2B]'
+                      }`}
+                    >
+                      <WatermarkedVehicleImage
+                        src={imgUrl}
+                        alt={`${car.title} photo ${idx + 1}`}
+                        className="w-full h-full"
+                        imgClassName="w-full h-full object-cover group-hover:scale-105 transition duration-300"
+                        watermarkSize="sm"
+                      />
+                      <span
+                        className={`absolute bottom-1.5 left-1.5 text-white text-[9px] font-bold px-1.5 py-0.5 rounded pointer-events-none tabular-nums ${
+                          idx === 0 ? 'bg-[#EF233C]/90' : 'bg-[#071A2B]/85'
+                        }`}
+                      >
+                        {idx === 0 ? 'Primary · #1' : `Photo ${idx + 1}`}
                       </span>
-                    </div>
-                    <span className="absolute bottom-1.5 left-1.5 bg-[#071A2B]/85 text-white text-[9px] font-bold px-1.5 py-0.5 rounded pointer-events-none">
-                      Gallery Photo 1
-                    </span>
-                  </div>
-                )}
-
-                {hasPhoto2 && (
-                  <div
-                    onClick={() =>
-                      setEnlargedImage({
-                        url: car.gallery_image_2_url,
-                        title: `${car.title} - Gallery Image 2`,
-                      })
-                    }
-                    className="relative aspect-video rounded-lg overflow-hidden border border-gray-200 cursor-pointer group bg-gray-100"
-                  >
-                    <WatermarkedVehicleImage
-                      src={car.gallery_image_2_url}
-                      alt={`${car.title} gallery 2`}
-                      className="w-full h-full"
-                      imgClassName="w-full h-full object-cover group-hover:scale-105 transition duration-300"
-                      watermarkSize="sm"
-                    />
-                    <div className="absolute inset-0 bg-black/20 group-hover:bg-black/40 transition flex items-center justify-center pointer-events-none">
-                      <span className="opacity-0 group-hover:opacity-100 transition bg-black/75 text-white text-[10px] font-bold px-2 py-1 rounded">
-                        Click to Enlarge Photo 2
-                      </span>
-                    </div>
-                    <span className="absolute bottom-1.5 left-1.5 bg-[#071A2B]/85 text-white text-[9px] font-bold px-1.5 py-0.5 rounded">
-                      Gallery Photo 2
-                    </span>
-                  </div>
-                )}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -988,34 +1037,94 @@ const result = await buyerEngagementService.revealDealerPhone(
         onClose={() => setBargainModalOpen(false)}
       />
 
-      {/* Lightbox Modal for Gallery Images */}
-      {enlargedImage && (
+      {/* Interactive Lightbox Modal for Gallery Images (1..8) */}
+      {lightboxIndex !== null && galleryImages[lightboxIndex] && (
         <div
-          className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-150"
-          onClick={() => setEnlargedImage(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${car.title} Photo ${lightboxIndex + 1} of ${galleryImages.length}`}
+          className="fixed inset-0 z-50 bg-black/92 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-150"
+          onClick={() => setLightboxIndex(null)}
         >
           <div
-            className="relative max-w-5xl max-h-[90vh] flex flex-col items-center gap-3"
+            className="relative max-w-5xl w-full max-h-[92vh] flex flex-col items-center gap-3"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="w-full flex items-center justify-between gap-3">
-              <p className="text-white text-xs font-semibold truncate">{enlargedImage.title}</p>
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="bg-[#EF233C] text-white text-[11px] font-extrabold px-2.5 py-1 rounded tabular-nums shrink-0">
+                  Photo {lightboxIndex + 1} of {galleryImages.length}
+                </span>
+                <p className="text-white text-xs font-semibold truncate">
+                  {car.title}
+                </p>
+              </div>
               <button
                 type="button"
-                onClick={() => setEnlargedImage(null)}
-                className="text-white hover:text-gray-200 text-xs font-bold uppercase tracking-wider py-2 px-3.5 bg-white/15 hover:bg-white/25 rounded-lg cursor-pointer shrink-0"
+                onClick={() => setLightboxIndex(null)}
+                className="text-white hover:text-gray-200 text-xs font-bold uppercase tracking-wider py-2 px-3.5 bg-white/15 hover:bg-white/25 rounded-lg cursor-pointer shrink-0 inline-flex items-center gap-1.5"
               >
-                ✕ Close
+                <X className="w-4 h-4" />
+                <span>Close</span>
               </button>
             </div>
-            <WatermarkedVehicleImage
-              src={enlargedImage.url}
-              alt={enlargedImage.title}
-              className="max-w-full max-h-[78vh] rounded-lg shadow-2xl border border-white/15 bg-black"
-              imgClassName="max-w-full max-h-[78vh] object-contain"
-              watermarkSize="lg"
-              loading="eager"
-            />
+
+            <div className="relative w-full flex items-center justify-center">
+              {galleryImages.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => stepLightboxPhoto(-1)}
+                  aria-label="Previous photo"
+                  className="absolute left-2 sm:left-4 z-10 w-11 h-11 rounded-full bg-black/70 hover:bg-black/90 text-white border border-white/20 flex items-center justify-center shadow-xl cursor-pointer"
+                >
+                  <ChevronLeft className="w-6 h-6" />
+                </button>
+              )}
+
+              <WatermarkedVehicleImage
+                src={galleryImages[lightboxIndex]}
+                alt={`${car.title} - Photo ${lightboxIndex + 1}`}
+                className="max-w-full max-h-[76vh] rounded-lg shadow-2xl border border-white/15 bg-black"
+                imgClassName="max-w-full max-h-[76vh] object-contain"
+                watermarkSize="lg"
+                loading="eager"
+              />
+
+              {galleryImages.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => stepLightboxPhoto(1)}
+                  aria-label="Next photo"
+                  className="absolute right-2 sm:right-4 z-10 w-11 h-11 rounded-full bg-black/70 hover:bg-black/90 text-white border border-white/20 flex items-center justify-center shadow-xl cursor-pointer"
+                >
+                  <ChevronRight className="w-6 h-6" />
+                </button>
+              )}
+            </div>
+
+            {galleryImages.length > 1 && (
+              <div className="flex items-center gap-2 overflow-x-auto max-w-full py-1 px-2">
+                {galleryImages.map((thumbUrl, idx) => (
+                  <button
+                    key={`lb-${thumbUrl}-${idx}`}
+                    type="button"
+                    onClick={() => setLightboxIndex(idx)}
+                    className={`w-16 h-11 rounded-md overflow-hidden border transition shrink-0 cursor-pointer ${
+                      idx === lightboxIndex
+                        ? 'border-[#EF233C] ring-2 ring-[#EF233C]'
+                        : 'border-white/25 opacity-60 hover:opacity-100'
+                    }`}
+                    aria-label={`View photo ${idx + 1}`}
+                  >
+                    <img
+                      src={thumbUrl}
+                      alt={`${car.title} thumbnail ${idx + 1}`}
+                      className="w-full h-full object-cover"
+                    />
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}

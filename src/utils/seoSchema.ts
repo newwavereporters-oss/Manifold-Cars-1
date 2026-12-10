@@ -122,6 +122,7 @@ export interface VehicleSeoInput {
   description?: string;
   gallery_image_1_url?: string | null;
   gallery_image_2_url?: string | null;
+  additional_images?: string[];
   dealer?: {
     name?: string;
     city?: string;
@@ -146,9 +147,13 @@ export function buildVehicleDetailSeo(
     160
   );
 
-  const rawImages = [car.gallery_image_1_url, car.gallery_image_2_url]
-    .map((u) => (u || '').trim())
-    .filter((u) => u && isApprovedVehicleImageUrl(u, supabaseUrl || null));
+  const rawImages = Array.from(
+    new Set(
+      [car.gallery_image_1_url, car.gallery_image_2_url, ...(car.additional_images || [])]
+        .map((u) => (u || '').trim())
+        .filter((u) => u && isApprovedVehicleImageUrl(u, supabaseUrl || null))
+    )
+  ).slice(0, 8);
 
   const ogImage = rawImages[0] || DEFAULT_OG_IMAGE_URL;
   const upperStatus = String(car.status || '').trim().toUpperCase();
@@ -505,6 +510,28 @@ export function getStaticRouteSeo(
     };
   }
 
+  if (normalizedRoute === '/video-blog') {
+    const url = buildCanonicalUrl('/video-blog');
+    const title = 'Manifold Cars | Car Video Blog';
+    const description =
+      'Watch car reviews, vehicle walkarounds, buying guides and automotive videos on MANIFOLD. Explore cars and learn more before making your next vehicle purchase.';
+    return {
+      title,
+      description,
+      canonicalUrl: url,
+      robots: 'index, follow',
+      ogType: 'website',
+      ogImage: DEFAULT_OG_IMAGE_URL,
+      jsonLd: [
+        buildWebPageSchema({ name: title, description, url }),
+        buildBreadcrumbListSchema([
+          { name: 'Home', url: buildCanonicalUrl('/car-marketplace') },
+          { name: 'Car Video Blog', url },
+        ]),
+      ],
+    };
+  }
+
   if (normalizedRoute === '/car-hunt') {
     const url = buildCanonicalUrl('/car-hunt');
     const title = 'MANIFOLD Car Hunt | Source Verified Cars in Nigeria';
@@ -652,5 +679,90 @@ export function getStaticRouteSeo(
     ogType: 'website',
     ogImage: DEFAULT_OG_IMAGE_URL,
     jsonLd: [],
+  };
+}
+
+export interface VideoBlogSeoInput {
+  slug: string;
+  title: string;
+  description: string;
+  embed_url: string;
+  thumbnail_url?: string | null;
+  category?: string | null;
+  published_at?: string | null;
+  updated_at?: string | null;
+}
+
+export function buildVideoBlogDetailSeo(video: VideoBlogSeoInput): SeoPageMetadata {
+  const canonicalUrl = buildCanonicalUrl(`/video-blog/${encodeURIComponent(video.slug)}`);
+  const title = `${video.title} | Car Video Blog | MANIFOLD`;
+  const description = (video.description || '').trim().slice(0, 160) ||
+    'Watch this automotive video review and buying guide on the MANIFOLD Car Video Blog.';
+  const ogImage = (video.thumbnail_url || '').trim() || DEFAULT_OG_IMAGE_URL;
+  const uploadDate = video.published_at || video.updated_at || new Date().toISOString();
+
+  const videoObjectSchema: Record<string, any> = {
+    '@context': 'https://schema.org',
+    '@type': 'VideoObject',
+    name: video.title,
+    description,
+    thumbnailUrl: [ogImage],
+    uploadDate,
+    embedUrl: video.embed_url,
+    url: canonicalUrl,
+    publisher: {
+      '@type': 'Organization',
+      name: 'MANIFOLD',
+      logo: {
+        '@type': 'ImageObject',
+        url: ORGANIZATION_LOGO_URL,
+      },
+    },
+  };
+
+  const blogPostingSchema: Record<string, any> = {
+    '@context': 'https://schema.org',
+    '@type': 'BlogPosting',
+    headline: video.title,
+    description,
+    image: ogImage,
+    url: canonicalUrl,
+    mainEntityOfPage: canonicalUrl,
+    datePublished: uploadDate,
+    dateModified: video.updated_at || uploadDate,
+    articleSection: video.category || 'Car Review',
+    author: {
+      '@type': 'Organization',
+      name: 'MANIFOLD',
+    },
+    publisher: {
+      '@type': 'Organization',
+      name: 'MANIFOLD',
+      logo: {
+        '@type': 'ImageObject',
+        url: ORGANIZATION_LOGO_URL,
+      },
+    },
+  };
+
+  const breadcrumbs = buildBreadcrumbListSchema([
+    { name: 'Home', url: buildCanonicalUrl('/car-marketplace') },
+    { name: 'Car Video Blog', url: buildCanonicalUrl('/video-blog') },
+    { name: video.title, url: canonicalUrl },
+  ]);
+
+  return {
+    title,
+    description,
+    canonicalUrl,
+    robots: 'index, follow',
+    ogType: 'article',
+    ogImage,
+    jsonLd: [
+      videoObjectSchema,
+      blogPostingSchema,
+      breadcrumbs,
+      buildWebPageSchema({ name: title, description, url: canonicalUrl }),
+    ],
   };
 }

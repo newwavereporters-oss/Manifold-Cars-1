@@ -130,9 +130,8 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
   const [youtubeTitle, setYoutubeTitle] = useState('');
   const [derivedVideoId, setDerivedVideoId] = useState('');
 
-  // Two Image Gallery (2 images maximum)
-  const [image1Url, setImage1Url] = useState('');
-  const [image2Url, setImage2Url] = useState('');
+  // Vehicle Photo Gallery (up to 8 photos)
+  const [images, setImages] = useState<string[]>([]);
 
   // UI States
   const [currentStep, setCurrentStep] = useState<number>(1);
@@ -197,8 +196,9 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
       description,
       youtubeUrl,
       youtubeTitle,
-      image1Url,
-      image2Url,
+      image1Url: images[0] || '',
+      image2Url: images[1] || '',
+      images,
     }),
     [
       brandId,
@@ -227,8 +227,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
       description,
       youtubeUrl,
       youtubeTitle,
-      image1Url,
-      image2Url,
+      images,
     ]
   );
 
@@ -392,8 +391,11 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
         setDescription(p.description || '');
         setYoutubeUrl(p.youtubeUrl || '');
         setYoutubeTitle(p.youtubeTitle || '');
-        setImage1Url(p.image1Url || '');
-        setImage2Url(p.image2Url || '');
+        const restoredImages =
+          Array.isArray(p.images) && p.images.length > 0
+            ? p.images
+            : [p.image1Url, p.image2Url].filter((u): u is string => Boolean(u && u.trim()));
+        setImages(restoredImages);
         setCurrentStep(result.draft.currentStep || 1);
 
         autosaveControllerRef.current.seedSavedHash(
@@ -445,17 +447,15 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
   }, [user?.id, dealerAccount?.dealerId, currentStep, buildDraftPayload]);
 
   // Immediate flush when uploaded gallery URLs change so Storage URLs never get lost
-  const prevMediaUrlsRef = useRef({ image1Url: '', image2Url: '' });
+  const prevMediaUrlsRef = useRef('');
   useEffect(() => {
+    const serialized = images.join('|');
     if (!hasHydratedDraftRef.current || !user?.id || isPublishingRef.current) {
-      prevMediaUrlsRef.current = { image1Url, image2Url };
+      prevMediaUrlsRef.current = serialized;
       return;
     }
-    if (
-      prevMediaUrlsRef.current.image1Url !== image1Url ||
-      prevMediaUrlsRef.current.image2Url !== image2Url
-    ) {
-      prevMediaUrlsRef.current = { image1Url, image2Url };
+    if (prevMediaUrlsRef.current !== serialized) {
+      prevMediaUrlsRef.current = serialized;
       void autosaveControllerRef.current.flushNow({
         draftId: draftIdRef.current,
         userId: user.id,
@@ -465,7 +465,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
         payload: buildDraftPayload(),
       });
     }
-  }, [image1Url, image2Url, user?.id, dealerAccount?.dealerId, currentStep, buildDraftPayload]);
+  }, [images, user?.id, dealerAccount?.dealerId, currentStep, buildDraftPayload]);
 
   // Immediate save on tab switch (visibilitychange hidden), pagehide, and reconnect retry
   useEffect(() => {
@@ -589,8 +589,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
     setDescription('');
     setYoutubeUrl('');
     setYoutubeTitle('');
-    setImage1Url('');
-    setImage2Url('');
+    setImages([]);
     setCurrentStep(1);
     setRestoredNotice(null);
   }, [user?.id]);
@@ -706,8 +705,9 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
       description: description.trim(),
       youtube_url: youtubeUrl.trim() || undefined,
       youtube_title: youtubeTitle.trim() || undefined,
-      gallery_image_1_url: image1Url.trim() || undefined,
-      gallery_image_2_url: image2Url.trim() || undefined,
+      gallery_image_1_url: images[0]?.trim() || undefined,
+      gallery_image_2_url: images[1]?.trim() || undefined,
+      images,
     };
   };
 
@@ -814,8 +814,8 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
       setSubmitError('The YouTube URL entered is invalid. Clear the field or provide a valid YouTube link.');
       return;
     }
-    if (!image1Url.trim() && !image2Url.trim()) {
-      setSubmitError('Please attach at least one vehicle photo (Front Exterior recommended) before submitting.');
+    if (images.length === 0) {
+      setSubmitError('Please attach at least one vehicle photo (Primary Photo recommended) before submitting.');
       return;
     }
 
@@ -1752,7 +1752,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
             )}
           </div>
 
-          {/* SECTION 6: TWO IMAGE GALLERY (Section 18) */}
+          {/* SECTION 6: VEHICLE PHOTO GALLERY (UP TO 8 PHOTOS) */}
           <div
             ref={(el) => {
               sectionRefs.current[6] = el;
@@ -1770,7 +1770,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
                 </h2>
               </div>
               <span className="text-[11px] font-extrabold uppercase px-2.5 py-0.5 rounded-full bg-red-100 text-[#EF233C]">
-                Up to 2 Photos
+                Up to 8 Photos
               </span>
             </div>
 
@@ -1778,10 +1778,8 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
               dealerId={dealerAccount?.dealerId || 'dealer'}
               vehicleId={submissionAttemptIdRef.current}
               mode="create"
-              image1Url={image1Url}
-              image2Url={image2Url}
-              onChangeImage1={setImage1Url}
-              onChangeImage2={setImage2Url}
+              images={images}
+              onChangeImages={setImages}
               disabled={submitting || !isApproved}
             />
           </div>
@@ -1881,7 +1879,7 @@ export const DealerAddCarPage: React.FC<DealerAddCarPageProps> = ({ navigate }) 
               <div className="flex justify-between">
                 <span className="text-gray-500">Static Images:</span>
                 <strong className="text-gray-900">
-                  {[image1Url.trim(), image2Url.trim()].filter(Boolean).length} Gallery Photo(s) Attached
+                  {images.length} Gallery Photo(s) Attached
                 </strong>
               </div>
             </div>

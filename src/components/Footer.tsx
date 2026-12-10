@@ -148,6 +148,15 @@ export const Footer: React.FC<FooterProps> = ({
               <li>
                 <button
                   type="button"
+                  onClick={() => handleNav('/video-blog')}
+                  className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
+                >
+                  Car Video Blog
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
                   onClick={() => handleNav('/reviews')}
                   className="hover:text-white transition-colors cursor-pointer text-left whitespace-normal"
                 >

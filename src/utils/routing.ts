@@ -24,6 +24,7 @@ const KNOWN_PUBLIC_EXACT = new Set([
   '/dealers',
   '/car-hunt',
   '/reviews',
+  '/video-blog',
   '/sell-a-car',
   '/services',
   '/about',
@@ -44,6 +45,7 @@ const RESERVED_ROOT_SEGMENTS = new Set([
   'world',
   'car-hunt',
   'reviews',
+  'video-blog',
   'sell-a-car',
   'services',
   'about',
@@ -286,6 +288,35 @@ export function parseManifoldRoute(rawInput: string): ParsedRouteResult {
         isKnownRoute: true,
         slug: null,
         dealerSlug: decodeURIComponent(dealerSlug),
+        editingCarId: null,
+        dealerEditingCarId: null,
+      };
+    }
+    return {
+      normalizedRoute: pathname,
+      pathname,
+      queryString,
+      scope: 'public',
+      isKnownRoute: false,
+      slug: null,
+      dealerSlug: null,
+      editingCarId: null,
+      dealerEditingCarId: null,
+    };
+  }
+
+  // 3C. Public Video Blog Detail Route (/video-blog/:slug)
+  if (pathname.startsWith('/video-blog/')) {
+    const videoSlug = pathname.slice('/video-blog/'.length).trim();
+    if (videoSlug && !videoSlug.includes('/')) {
+      return {
+        normalizedRoute: '/video-blog/:slug',
+        pathname,
+        queryString,
+        scope: 'public',
+        isKnownRoute: true,
+        slug: decodeURIComponent(videoSlug),
+        dealerSlug: null,
         editingCarId: null,
         dealerEditingCarId: null,
       };

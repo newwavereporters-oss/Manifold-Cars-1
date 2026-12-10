@@ -7,6 +7,11 @@ import { standardApiLimiter } from '../middleware/rateLimit.js';
 import { extractSupabaseHost } from './world.js';
 import { isApprovedVehicleImageUrl } from '../../src/utils/vehicleImageUrl.js';
 import {
+  getOrderedVehicleImages,
+  MAX_VEHICLE_IMAGES,
+  sortCarImageRecords,
+} from '../../src/utils/carMedia.js';
+import {
   extractMissingColumnFromError,
   PUBLIC_CAR_COLUMN_LIST,
   PUBLIC_CAR_IMAGE_COLUMNS,
@@ -293,16 +298,24 @@ export async function fetchPublicCarsFromSupabase(client: SupabaseClient): Promi
       const safeImg2 = isApprovedVehicleImageUrl(row?.gallery_image_2_url, configuredSupabaseUrl)
         ? row.gallery_image_2_url
         : null;
-      const safeCarImages = Array.isArray(row?.car_images)
-        ? row.car_images.filter((img: any) =>
-            isApprovedVehicleImageUrl(img?.image_url, configuredSupabaseUrl)
-          )
-        : [];
+      const safeCarImages = sortCarImageRecords(
+        Array.isArray(row?.car_images)
+          ? row.car_images.filter((img: any) =>
+              isApprovedVehicleImageUrl(img?.image_url, configuredSupabaseUrl)
+            )
+          : []
+      ).slice(0, MAX_VEHICLE_IMAGES);
+      const orderedUrls = getOrderedVehicleImages({
+        gallery_image_1_url: safeImg1,
+        gallery_image_2_url: safeImg2,
+        car_images: safeCarImages,
+      });
       const safeRow = sanitizePublicCarRow(row);
       return {
         ...safeRow,
-        gallery_image_1_url: safeImg1,
-        gallery_image_2_url: safeImg2,
+        gallery_image_1_url: orderedUrls[0] || safeImg1,
+        gallery_image_2_url: orderedUrls[1] || safeImg2,
+        additional_images: orderedUrls.slice(2),
         car_images: safeCarImages,
         dealers: sanitizePublicDealerPayload(row?.dealers),
       };
@@ -427,9 +440,16 @@ router.get('/:slugOrId', standardApiLimiter, async (req: Request, res: Response)
     imagesRes.status === 'fulfilled' && Array.isArray((imagesRes.value as any)?.data)
       ? (imagesRes.value as any).data
       : [];
-  const safeImages = rawImages.filter((img: any) =>
-    isApprovedVehicleImageUrl(img?.image_url, configuredSupabaseUrl)
-  );
+  const safeImages = sortCarImageRecords(
+    rawImages.filter((img: any) =>
+      isApprovedVehicleImageUrl(img?.image_url, configuredSupabaseUrl)
+    )
+  ).slice(0, MAX_VEHICLE_IMAGES);
+  const orderedUrls = getOrderedVehicleImages({
+    gallery_image_1_url: safeImg1,
+    gallery_image_2_url: safeImg2,
+    car_images: safeImages,
+  });
   const rawMedia =
     mediaRes.status === 'fulfilled' && Array.isArray((mediaRes.value as any)?.data)
       ? (mediaRes.value as any).data
@@ -439,8 +459,9 @@ router.get('/:slugOrId', standardApiLimiter, async (req: Request, res: Response)
 
   const safeCar = {
     ...sanitizePublicCarRow(row),
-    gallery_image_1_url: safeImg1,
-    gallery_image_2_url: safeImg2,
+    gallery_image_1_url: orderedUrls[0] || safeImg1,
+    gallery_image_2_url: orderedUrls[1] || safeImg2,
+    additional_images: orderedUrls.slice(2),
     car_media: rawMedia,
     car_images: safeImages,
     dealers: sanitizePublicDealerPayload(rawDealer),

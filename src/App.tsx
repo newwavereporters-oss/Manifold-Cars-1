@@ -9,6 +9,8 @@ import { DealersDirectoryPage } from './pages/DealersDirectoryPage';
 import { DealerStorefrontPage } from './pages/DealerStorefrontPage';
 import { CarHuntPage } from './pages/CarHuntPage';
 import { ReviewsPage } from './pages/ReviewsPage';
+import { VideoBlogPage } from './pages/VideoBlogPage';
+import { VideoBlogDetailPage } from './pages/VideoBlogDetailPage';
 import { SellCarPage } from './pages/SellCarPage';
 import { ServicesPage } from './pages/ServicesPage';
 import { AboutPage } from './pages/AboutPage';
@@ -275,12 +277,6 @@ export function App() {
     setVideoModalOpen(true);
   };
 
-  const handlePlayMediaVideo = (item: YouTubeMediaItem) => {
-    setCustomVideo(item);
-    setVideoCar(null);
-    setVideoModalOpen(true);
-  };
-
   const handleSelectCar = (car: Car) => {
     setSelectedCarSlug(car.slug);
     navigate(`/cars/${car.slug}`);
@@ -454,7 +450,6 @@ export function App() {
               onToggleFavorite={toggleFavorite}
               onSelectCar={handleSelectCar}
               onPlayVideo={handlePlayCarVideo}
-              onPlayMedia={handlePlayMediaVideo}
               onInterested={(car) => handleOpenInquiry(car)}
               onOpenGeneralInquiry={() => handleOpenInquiry()}
               onSearch={handleHeroSearch}
@@ -546,10 +541,17 @@ export function App() {
         {routeState.isKnownRoute && currentRoute === '/reviews' && (
           <ReviewsPage
             cars={publicCars}
-            onPlayMedia={handlePlayMediaVideo}
             onSelectCar={handleSelectCar}
             navigate={navigate}
           />
+        )}
+
+        {routeState.isKnownRoute && currentRoute === '/video-blog' && (
+          <VideoBlogPage navigate={navigate} />
+        )}
+
+        {routeState.isKnownRoute && currentRoute === '/video-blog/:slug' && routeState.slug && (
+          <VideoBlogDetailPage slug={routeState.slug} navigate={navigate} />
         )}
 
         {routeState.isKnownRoute && currentRoute === '/sell-a-car' && (

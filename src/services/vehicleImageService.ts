@@ -8,9 +8,20 @@ import {
   extractVehicleImageStoragePath,
   VEHICLE_IMAGES_BUCKET,
 } from '../utils/vehicleImageUrl';
+import { MAX_VEHICLE_IMAGES } from '../utils/carMedia';
 
-export { VEHICLE_IMAGES_BUCKET };
-export type VehicleImageSlot = 'front-exterior' | 'cabin';
+export { MAX_VEHICLE_IMAGES, VEHICLE_IMAGES_BUCKET };
+export type VehicleImageSlot =
+  | 'front-exterior'
+  | 'cabin'
+  | 'photo-1'
+  | 'photo-2'
+  | 'photo-3'
+  | 'photo-4'
+  | 'photo-5'
+  | 'photo-6'
+  | 'photo-7'
+  | 'photo-8';
 
 const MAX_CLIENT_RAW_TRANSFER_BYTES = 4 * 1024 * 1024; // 4 MB server raw upload limit
 
@@ -47,10 +58,26 @@ function getExtensionFromMimeType(mimeType: string): string {
   return 'jpg';
 }
 
+export function normalizeVehicleImageSlot(slot?: string | null, position?: number): VehicleImageSlot {
+  const cleaned = (slot || '').trim().toLowerCase();
+  if (cleaned === 'front-exterior' || cleaned === 'cabin') {
+    return cleaned;
+  }
+  const match = cleaned.match(/^(?:photo|gallery)[-_]?([1-8])$/);
+  if (match?.[1]) {
+    return `photo-${match[1]}` as VehicleImageSlot;
+  }
+  if (typeof position === 'number' && Number.isFinite(position)) {
+    const clamped = Math.min(MAX_VEHICLE_IMAGES, Math.max(1, Math.round(position)));
+    return `photo-${clamped}` as VehicleImageSlot;
+  }
+  return 'front-exterior';
+}
+
 export function buildVehicleImageStoragePath(
   dealerId: string,
   vehicleId: string,
-  slot: VehicleImageSlot,
+  slot: VehicleImageSlot | string,
   mimeType: string
 ): string {
   const safeDealerId = sanitizePathSegment(dealerId);
@@ -61,7 +88,7 @@ export function buildVehicleImageStoragePath(
       'UPLOAD_FAILED'
     );
   }
-  const safeSlot: VehicleImageSlot = slot === 'cabin' ? 'cabin' : 'front-exterior';
+  const safeSlot = normalizeVehicleImageSlot(slot);
   const ext = getExtensionFromMimeType(mimeType);
   return `${safeDealerId}/${safeVehicleId}/${safeSlot}.${ext}`;
 }
@@ -142,6 +169,12 @@ function mapServerErrorToUploadError(
   ) {
     return new VehicleImageUploadError(msg, 'INVALID_IMAGE_TYPE');
   }
+  if (code === 'MAX_IMAGES_EXCEEDED') {
+    return new VehicleImageUploadError(
+      msg || `Maximum of ${MAX_VEHICLE_IMAGES} images allowed per vehicle listing.`,
+      'MAX_IMAGES_EXCEEDED'
+    );
+  }
   if (code === 'DECODE_FAILED' || code === 'EMPTY_FILE') {
     return new VehicleImageUploadError(msg, 'CORRUPT_IMAGE');
   }
@@ -150,7 +183,7 @@ function mapServerErrorToUploadError(
 
 export async function deleteVehicleImageByUrl(
   url?: string | null,
-  options?: { vehicleId?: string; slot?: VehicleImageSlot }
+  options?: { vehicleId?: string; slot?: VehicleImageSlot | string; position?: number }
 ): Promise<void> {
   if (!isSupabaseConfigured) return;
   const storagePath = extractStoragePathFromPublicUrl(url);
@@ -172,6 +205,7 @@ export async function deleteVehicleImageByUrl(
         url,
         vehicleId: options?.vehicleId,
         slot: options?.slot,
+        position: options?.position,
       }),
     });
 
@@ -196,19 +230,26 @@ export async function uploadVehicleImage(params: {
   file: File;
   dealerId: string;
   vehicleId: string;
-  slot: VehicleImageSlot;
+  slot?: VehicleImageSlot | string;
+  position?: number;
   mode?: 'create' | 'edit';
   previousUrl?: string | null;
 }): Promise<VehicleImageUploadResult> {
   const accessToken = await getAccessTokenOrThrow();
 
   let fileToUpload: File = params.file;
-  let originalSizeBytes = params.file.size;
+  const originalSizeBytes = params.file.size;
 
-  // Client-side optimization is strictly UX; the server re-validates, decodes, strips metadata,
-  // and enforces the 100 KB limit authoritatively.
+  // Client-side WebP conversion & compression runs first; the server strictly re-validates,
+  // decodes, strips metadata, encodes to WebP, and enforces the 100 KB limit authoritatively.
   try {
     const optimized = await optimizeVehicleImage(params.file);
+    if (optimized.mimeType !== 'image/webp') {
+      throw new VehicleImageUploadError(
+        'Browser WebP conversion failed. Only WebP vehicle images are allowed.',
+        'INVALID_IMAGE_TYPE'
+      );
+    }
     if (optimized.optimizedSizeBytes <= MAX_VEHICLE_IMAGE_BYTES) {
       fileToUpload = optimized.file;
     } else if (params.file.size > MAX_CLIENT_RAW_TRANSFER_BYTES) {
@@ -238,11 +279,15 @@ export async function uploadVehicleImage(params: {
     }
   }
 
+  const resolvedSlot = normalizeVehicleImageSlot(params.slot, params.position);
   const formData = new FormData();
   formData.append('file', fileToUpload);
   formData.append('dealerId', params.dealerId);
   formData.append('vehicleId', params.vehicleId);
-  formData.append('slot', params.slot);
+  formData.append('slot', resolvedSlot);
+  if (typeof params.position === 'number' && Number.isFinite(params.position)) {
+    formData.append('position', String(Math.round(params.position)));
+  }
   if (params.mode) {
     formData.append('mode', params.mode);
   }
@@ -286,11 +331,13 @@ export async function importVehicleImageFromUrl(params: {
   url: string;
   dealerId: string;
   vehicleId: string;
-  slot: VehicleImageSlot;
+  slot?: VehicleImageSlot | string;
+  position?: number;
   mode?: 'create' | 'edit';
   previousUrl?: string | null;
 }): Promise<VehicleImageUploadResult> {
   const accessToken = await getAccessTokenOrThrow();
+  const resolvedSlot = normalizeVehicleImageSlot(params.slot, params.position);
 
   const response = await fetch('/api/dealer/vehicles/images/import-url', {
     method: 'POST',
@@ -302,7 +349,8 @@ export async function importVehicleImageFromUrl(params: {
       url: params.url,
       dealerId: params.dealerId,
       vehicleId: params.vehicleId,
-      slot: params.slot,
+      slot: resolvedSlot,
+      position: params.position,
       mode: params.mode,
       previousUrl: params.previousUrl || undefined,
     }),

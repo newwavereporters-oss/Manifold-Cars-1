@@ -9,7 +9,6 @@ import { WhyManifold } from '../components/WhyManifold';
 import { HowItWorks } from '../components/HowItWorks';
 import { CarHuntBanner } from '../components/CarHuntBanner';
 import { Car } from '../types';
-import { YouTubeMediaItem } from '../data/brandsAndTypes';
 import { FORMAT_CURRENCY, FORMAT_NUMBER } from '../data/mockCars';
 import { getCarCardPrimaryImage } from '../utils/carMedia';
 import { carService, CarServiceLoadState } from '../services/carService';
@@ -27,7 +26,6 @@ interface HomePageProps {
   onToggleFavorite: (carId: string) => void;
   onSelectCar: (car: Car) => void;
   onPlayVideo: (car: Car) => void;
-  onPlayMedia: (item: YouTubeMediaItem) => void;
   onInterested: (car: Car) => void;
   onOpenGeneralInquiry?: () => void;
   onSearch: (filters: {
@@ -65,7 +63,6 @@ export const HomePage: React.FC<HomePageProps> = ({
   onToggleFavorite,
   onSelectCar,
   onPlayVideo,
-  onPlayMedia,
   onInterested,
   onOpenGeneralInquiry,
   onSearch,
@@ -470,10 +467,10 @@ export const HomePage: React.FC<HomePageProps> = ({
       {/* 6. How Buying Works (3 Steps) */}
       <HowItWorks onNavigate={navigate} onOpenInquiry={onOpenGeneralInquiry} />
 
-      {/* 7. Video Reviews / Buying Guides (Lower on Page) */}
+      {/* 7. Car Video Blog (Dynamic Published Admin Videos) */}
       <YouTubeSection
-        onPlayMedia={onPlayMedia}
-        onExploreReviews={() => navigate('/reviews')}
+        onSelectVideo={(slug) => navigate(`/video-blog/${encodeURIComponent(slug)}`)}
+        onViewAllVideos={() => navigate('/video-blog')}
       />
 
       {/* 8. Car Hunt / Sell Your Car Distinction */}

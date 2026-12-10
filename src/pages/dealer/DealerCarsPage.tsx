@@ -38,6 +38,7 @@ import {
 } from '../../services/subscriptionService';
 import { slugifyBusinessName } from '../../utils/dealerSlug';
 import { WatermarkedVehicleImage } from '../../components/WatermarkedVehicleImage';
+import { getOrderedVehicleImages, MAX_VEHICLE_IMAGES } from '../../utils/carMedia';
 
 interface DealerCarsPageProps {
   navigate: (route: string) => void;
@@ -551,7 +552,8 @@ export const DealerCarsPage: React.FC<DealerCarsPageProps> = ({ navigate }) => {
                               </div>
                               <span className="text-[11px] text-gray-500 font-normal">
                                 {car.year}{car.trim ? ` · ${car.trim}` : ''} · {car.body_type} ·{' '}
-                                {car.youtube_video_id ? 'Video ready' : 'Video loading...'}
+                                {car.youtube_video_id ? 'Video ready' : 'Video loading...'} ·{' '}
+                                {getOrderedVehicleImages(car).length}/{MAX_VEHICLE_IMAGES} photos
                               </span>
                             </div>
                           </div>

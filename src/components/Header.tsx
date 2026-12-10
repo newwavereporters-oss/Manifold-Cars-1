@@ -112,6 +112,7 @@ export const Header: React.FC<HeaderProps> = ({
   ];
 
   const secondaryMenuLinks = [
+    { label: 'Video Blog', route: '/video-blog' },
     { label: 'Car Hunt', route: '/car-hunt' },
     { label: 'Reviews', route: '/reviews' },
     { label: 'Sell a Car', route: '/sell-a-car' },
@@ -124,7 +125,8 @@ export const Header: React.FC<HeaderProps> = ({
     currentRoute === route ||
     (route === '/dealers' &&
       (currentRoute === '/dealers/:dealerSlug' || currentRoute === '/:dealerSlug')) ||
-    (route === '/cars' && currentRoute === '/cars/:slug');
+    (route === '/cars' && currentRoute === '/cars/:slug') ||
+    (route === '/video-blog' && currentRoute === '/video-blog/:slug');
 
   const handleNavClick = (route: string) => {
     setMenuOpen(false);

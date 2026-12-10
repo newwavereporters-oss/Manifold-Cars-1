@@ -22,6 +22,7 @@ import {
   dealerSubscriptionRouter,
   subscriptionPlansRouter,
 } from './routes/subscriptions.js';
+import { adminVideosRouter, publicVideosRouter } from './routes/videos.js';
 import {
   handleRobotsTxt,
   handleSitemapSectionXml,
@@ -60,6 +61,8 @@ export function createApp() {
   app.use('/api/admin/cars', adminCarsRouter);
   app.use('/api/admin/negotiations', adminNegotiationsRouter);
   app.use('/api/admin/subscriptions', adminSubscriptionsRouter);
+  app.use('/api/admin/videos', adminVideosRouter);
+  app.use('/api/videos', publicVideosRouter);
   app.use('/api/negotiations', negotiationsRouter);
   app.use('/api/sales', salesRouter);
   app.use('/api/inquiries', inquiriesRouter);

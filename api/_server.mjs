@@ -2165,6 +2165,81 @@ function isApprovedVehicleImageUrl(rawUrl, expectedSupabaseUrl) {
   }
 }
 
+// src/utils/youtube.ts
+function extractYouTubeVideoId(url) {
+  if (!url || typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) {
+    return trimmed;
+  }
+  try {
+    const shortMatch = trimmed.match(/(?:youtu\.be\/|youtube\.com\/(?:embed|shorts|v)\/)([a-zA-Z0-9_-]{11})/i);
+    if (shortMatch && shortMatch[1]) {
+      return shortMatch[1];
+    }
+    if (trimmed.includes("youtube.com/watch")) {
+      const urlObj = new URL(trimmed.startsWith("http") ? trimmed : `https://${trimmed}`);
+      const v = urlObj.searchParams.get("v");
+      if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) {
+        return v;
+      }
+    }
+    const vMatch = trimmed.match(/[?&]v=([a-zA-Z0-9_-]{11})/i);
+    if (vMatch && vMatch[1]) {
+      return vMatch[1];
+    }
+    const genericMatch = trimmed.match(/(?:shorts|embed)\/([a-zA-Z0-9_-]{11})/i);
+    if (genericMatch && genericMatch[1]) {
+      return genericMatch[1];
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+function getYouTubeFallbackThumbnailUrl(videoIdOrUrl) {
+  const videoId = extractYouTubeVideoId(videoIdOrUrl) || videoIdOrUrl;
+  return `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
+}
+
+// src/utils/carMedia.ts
+var MAX_VEHICLE_IMAGES = 8;
+function sortCarImageRecords(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  return [...rows].sort((a, b) => {
+    const posA = typeof a?.position === "number" && Number.isFinite(a.position) ? a.position : Number.MAX_SAFE_INTEGER;
+    const posB = typeof b?.position === "number" && Number.isFinite(b.position) ? b.position : Number.MAX_SAFE_INTEGER;
+    if (posA !== posB) return posA - posB;
+    const primA = a?.is_primary ? 0 : 1;
+    const primB = b?.is_primary ? 0 : 1;
+    return primA - primB;
+  });
+}
+function getOrderedVehicleImages(car, maxImages = MAX_VEHICLE_IMAGES) {
+  if (!car) return [];
+  const seen = /* @__PURE__ */ new Set();
+  const ordered = [];
+  const pushUrl = (raw) => {
+    const clean = typeof raw === "string" ? raw.trim() : "";
+    if (!clean || seen.has(clean)) return;
+    if (ordered.length >= maxImages) return;
+    seen.add(clean);
+    ordered.push(clean);
+  };
+  const sortedRecords = sortCarImageRecords(car.car_images);
+  sortedRecords.forEach((item) => pushUrl(item?.image_url));
+  if (Array.isArray(car.images)) {
+    car.images.forEach((url) => pushUrl(url));
+  }
+  pushUrl(car.gallery_image_1_url);
+  pushUrl(car.gallery_image_2_url);
+  if (Array.isArray(car.additional_images)) {
+    car.additional_images.forEach((url) => pushUrl(url));
+  }
+  return ordered;
+}
+
 // src/utils/publicCarColumns.ts
 var PUBLIC_CAR_COLUMN_LIST = [
   "id",
@@ -2448,14 +2523,22 @@ async function fetchPublicCarsFromSupabase(client) {
   const sanitized = resolvedRows.filter((row) => isPublicCarStatus(row?.status)).map((row) => {
     const safeImg1 = isApprovedVehicleImageUrl(row?.gallery_image_1_url, configuredSupabaseUrl) ? row.gallery_image_1_url : null;
     const safeImg2 = isApprovedVehicleImageUrl(row?.gallery_image_2_url, configuredSupabaseUrl) ? row.gallery_image_2_url : null;
-    const safeCarImages = Array.isArray(row?.car_images) ? row.car_images.filter(
-      (img) => isApprovedVehicleImageUrl(img?.image_url, configuredSupabaseUrl)
-    ) : [];
+    const safeCarImages = sortCarImageRecords(
+      Array.isArray(row?.car_images) ? row.car_images.filter(
+        (img) => isApprovedVehicleImageUrl(img?.image_url, configuredSupabaseUrl)
+      ) : []
+    ).slice(0, MAX_VEHICLE_IMAGES);
+    const orderedUrls = getOrderedVehicleImages({
+      gallery_image_1_url: safeImg1,
+      gallery_image_2_url: safeImg2,
+      car_images: safeCarImages
+    });
     const safeRow = sanitizePublicCarRow(row);
     return {
       ...safeRow,
-      gallery_image_1_url: safeImg1,
-      gallery_image_2_url: safeImg2,
+      gallery_image_1_url: orderedUrls[0] || safeImg1,
+      gallery_image_2_url: orderedUrls[1] || safeImg2,
+      additional_images: orderedUrls.slice(2),
       car_images: safeCarImages,
       dealers: sanitizePublicDealerPayload(row?.dealers)
     };
@@ -2547,15 +2630,23 @@ router3.get("/:slugOrId", standardApiLimiter, async (req, res) => {
   const safeImg1 = isApprovedVehicleImageUrl(row?.gallery_image_1_url, configuredSupabaseUrl) ? row.gallery_image_1_url : null;
   const safeImg2 = isApprovedVehicleImageUrl(row?.gallery_image_2_url, configuredSupabaseUrl) ? row.gallery_image_2_url : null;
   const rawImages = imagesRes.status === "fulfilled" && Array.isArray(imagesRes.value?.data) ? imagesRes.value.data : [];
-  const safeImages = rawImages.filter(
-    (img) => isApprovedVehicleImageUrl(img?.image_url, configuredSupabaseUrl)
-  );
+  const safeImages = sortCarImageRecords(
+    rawImages.filter(
+      (img) => isApprovedVehicleImageUrl(img?.image_url, configuredSupabaseUrl)
+    )
+  ).slice(0, MAX_VEHICLE_IMAGES);
+  const orderedUrls = getOrderedVehicleImages({
+    gallery_image_1_url: safeImg1,
+    gallery_image_2_url: safeImg2,
+    car_images: safeImages
+  });
   const rawMedia = mediaRes.status === "fulfilled" && Array.isArray(mediaRes.value?.data) ? mediaRes.value.data : [];
   const rawDealer = dealerRes.status === "fulfilled" ? dealerRes.value?.data || null : null;
   const safeCar = {
     ...sanitizePublicCarRow(row),
-    gallery_image_1_url: safeImg1,
-    gallery_image_2_url: safeImg2,
+    gallery_image_1_url: orderedUrls[0] || safeImg1,
+    gallery_image_2_url: orderedUrls[1] || safeImg2,
+    additional_images: orderedUrls.slice(2),
     car_media: rawMedia,
     car_images: safeImages,
     dealers: sanitizePublicDealerPayload(rawDealer)
@@ -8741,7 +8832,7 @@ function withProcessingTimeout(promise) {
     );
   });
 }
-async function encodeAndVerify(inputBuffer, maxWidth, maxHeight, format, quality) {
+async function encodeAndVerify(inputBuffer, maxWidth, maxHeight, quality) {
   const pipeline = sharp(inputBuffer, {
     failOn: "truncated",
     limitInputPixels: MAX_INPUT_PIXELS,
@@ -8752,7 +8843,7 @@ async function encodeAndVerify(inputBuffer, maxWidth, maxHeight, format, quality
     fit: "inside",
     withoutEnlargement: true
   });
-  const result = format === "webp" ? await pipeline.webp({ quality, effort: 4 }).toBuffer({ resolveWithObject: true }) : await pipeline.jpeg({ quality, mozjpeg: true }).toBuffer({ resolveWithObject: true });
+  const result = await pipeline.webp({ quality, effort: 4 }).toBuffer({ resolveWithObject: true });
   return {
     buffer: result.data,
     width: result.info.width,
@@ -8846,19 +8937,22 @@ async function validateAndReencodeVehicleImage(rawBuffer) {
         );
       }
       const attempts = [
-        { maxW: TARGET_MAX_WIDTH, maxH: TARGET_MAX_HEIGHT, format: "webp", quality: 82 },
-        { maxW: TARGET_MAX_WIDTH, maxH: TARGET_MAX_HEIGHT, format: "webp", quality: 72 },
-        { maxW: TARGET_MAX_WIDTH, maxH: TARGET_MAX_HEIGHT, format: "webp", quality: 60 },
-        { maxW: TARGET_MAX_WIDTH, maxH: TARGET_MAX_HEIGHT, format: "webp", quality: 48 },
-        { maxW: TARGET_MAX_WIDTH, maxH: TARGET_MAX_HEIGHT, format: "jpeg", quality: 74 },
-        { maxW: TARGET_MAX_WIDTH, maxH: TARGET_MAX_HEIGHT, format: "jpeg", quality: 58 },
-        { maxW: 960, maxH: 720, format: "webp", quality: 64 },
-        { maxW: 960, maxH: 720, format: "webp", quality: 46 },
-        { maxW: 800, maxH: 600, format: "webp", quality: 52 },
-        { maxW: 800, maxH: 600, format: "jpeg", quality: 52 },
-        { maxW: 640, maxH: 480, format: "webp", quality: 42 },
-        { maxW: 640, maxH: 480, format: "webp", quality: 30 },
-        { maxW: 480, maxH: 360, format: "webp", quality: 28 }
+        { maxW: TARGET_MAX_WIDTH, maxH: TARGET_MAX_HEIGHT, quality: 82 },
+        { maxW: TARGET_MAX_WIDTH, maxH: TARGET_MAX_HEIGHT, quality: 72 },
+        { maxW: TARGET_MAX_WIDTH, maxH: TARGET_MAX_HEIGHT, quality: 60 },
+        { maxW: TARGET_MAX_WIDTH, maxH: TARGET_MAX_HEIGHT, quality: 48 },
+        { maxW: 960, maxH: 720, quality: 68 },
+        { maxW: 960, maxH: 720, quality: 52 },
+        { maxW: 960, maxH: 720, quality: 40 },
+        { maxW: 800, maxH: 600, quality: 58 },
+        { maxW: 800, maxH: 600, quality: 44 },
+        { maxW: 800, maxH: 600, quality: 34 },
+        { maxW: 640, maxH: 480, quality: 48 },
+        { maxW: 640, maxH: 480, quality: 36 },
+        { maxW: 640, maxH: 480, quality: 28 },
+        { maxW: 480, maxH: 360, quality: 36 },
+        { maxW: 480, maxH: 360, quality: 26 },
+        { maxW: 360, maxH: 270, quality: 26 }
       ];
       let bestCandidate = null;
       for (const attempt of attempts) {
@@ -8868,7 +8962,6 @@ async function validateAndReencodeVehicleImage(rawBuffer) {
             rawBuffer,
             attempt.maxW,
             attempt.maxH,
-            attempt.format,
             attempt.quality
           );
         } catch (err) {
@@ -8887,10 +8980,7 @@ async function validateAndReencodeVehicleImage(rawBuffer) {
           );
         }
         if (encoded.buffer.length <= MAX_FINAL_IMAGE_BYTES) {
-          bestCandidate = {
-            ...encoded,
-            format: attempt.format
-          };
+          bestCandidate = encoded;
           break;
         }
       }
@@ -8906,19 +8996,17 @@ async function validateAndReencodeVehicleImage(rawBuffer) {
         limitInputPixels: MAX_INPUT_PIXELS
       }).metadata();
       const finalFormat = String(finalMeta.format || "").toLowerCase();
-      if (finalFormat !== "webp" && finalFormat !== "jpeg") {
+      if (finalFormat !== "webp") {
         throw new VehicleImageSecurityError(
-          "Re-encoded output failed final image verification.",
+          "Re-encoded output failed final WebP image verification.",
           "DECODE_FAILED",
           500
         );
       }
-      const ext = bestCandidate.format === "webp" ? "webp" : "jpg";
-      const mimeType = bestCandidate.format === "webp" ? "image/webp" : "image/jpeg";
       return {
         buffer: bestCandidate.buffer,
-        mimeType,
-        extension: ext,
+        mimeType: "image/webp",
+        extension: "webp",
         width: bestCandidate.width,
         height: bestCandidate.height,
         inputFormat: detectedFormat,
@@ -9349,8 +9437,52 @@ async function fetchSafeRemoteImageBuffer(rawUrl, options) {
 }
 
 // server/routes/vehicleImages.ts
+var MAX_VEHICLE_IMAGES2 = 8;
 var VALID_VEHICLE_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/;
-var VALID_SLOTS = /* @__PURE__ */ new Set(["front-exterior", "cabin"]);
+function resolveVehicleImageSlot(rawSlot, rawPosition) {
+  const slotStr = String(rawSlot ?? "").trim().toLowerCase();
+  if (slotStr === "front-exterior") {
+    return { ok: true, resolved: { slot: "front-exterior", position: 1, filePrefix: "front-exterior" } };
+  }
+  if (slotStr === "cabin") {
+    return { ok: true, resolved: { slot: "cabin", position: 2, filePrefix: "cabin" } };
+  }
+  let parsedPos = null;
+  if (rawPosition !== void 0 && rawPosition !== null && String(rawPosition).trim() !== "") {
+    const n = Number(rawPosition);
+    if (!Number.isInteger(n) || n < 1) {
+      return { ok: false, code: "INVALID_SLOT", error: "Invalid image position. Expected a slot between 1 and 8." };
+    }
+    parsedPos = n;
+  } else if (slotStr) {
+    const match = slotStr.match(/^(?:photo-|gallery-)?(\d+)$/);
+    if (match?.[1]) {
+      parsedPos = Number(match[1]);
+    }
+  }
+  if (parsedPos === null || !Number.isInteger(parsedPos) || parsedPos < 1) {
+    return {
+      ok: false,
+      code: "INVALID_SLOT",
+      error: `Invalid image slot. Expected front-exterior, cabin, or photo-1 through photo-${MAX_VEHICLE_IMAGES2}.`
+    };
+  }
+  if (parsedPos > MAX_VEHICLE_IMAGES2) {
+    return {
+      ok: false,
+      code: "MAX_IMAGES_EXCEEDED",
+      error: `Maximum of ${MAX_VEHICLE_IMAGES2} images allowed per vehicle listing.`
+    };
+  }
+  return {
+    ok: true,
+    resolved: {
+      slot: `photo-${parsedPos}`,
+      position: parsedPos,
+      filePrefix: parsedPos === 1 ? "front-exterior" : parsedPos === 2 ? "cabin" : `photo-${parsedPos}`
+    }
+  };
+}
 var uploadMiddleware = multer2({
   storage: multer2.memoryStorage(),
   limits: {
@@ -9491,40 +9623,118 @@ async function authorizeVehicleTarget(params) {
     existingCar: null
   };
 }
+async function loadExistingVehicleImages(client, vehicleId, existingCar) {
+  const byPosition = /* @__PURE__ */ new Map();
+  try {
+    const { data, error } = await client.from("car_images").select("id, image_url, storage_path, position").eq("car_id", vehicleId).order("position", { ascending: true });
+    if (!error && Array.isArray(data)) {
+      for (const row of data) {
+        const pos = Number(row.position);
+        const url = String(row.image_url || "").trim();
+        if (Number.isInteger(pos) && pos >= 1 && pos <= MAX_VEHICLE_IMAGES2 && url) {
+          byPosition.set(pos, {
+            id: row.id ? String(row.id) : void 0,
+            position: pos,
+            image_url: url,
+            storage_path: row.storage_path || null
+          });
+        }
+      }
+    } else if (error && String(error.message || "").toLowerCase().includes("storage_path")) {
+      const { data: fallbackRows } = await client.from("car_images").select("id, image_url, position").eq("car_id", vehicleId).order("position", { ascending: true });
+      if (Array.isArray(fallbackRows)) {
+        for (const row of fallbackRows) {
+          const pos = Number(row.position);
+          const url = String(row.image_url || "").trim();
+          if (Number.isInteger(pos) && pos >= 1 && pos <= MAX_VEHICLE_IMAGES2 && url) {
+            byPosition.set(pos, {
+              id: row.id ? String(row.id) : void 0,
+              position: pos,
+              image_url: url
+            });
+          }
+        }
+      }
+    }
+  } catch {
+  }
+  const img1 = String(existingCar?.gallery_image_1_url || "").trim();
+  const img2 = String(existingCar?.gallery_image_2_url || "").trim();
+  if (img1 && !byPosition.has(1)) {
+    byPosition.set(1, { position: 1, image_url: img1 });
+  }
+  if (img2 && !byPosition.has(2)) {
+    byPosition.set(2, { position: 2, image_url: img2 });
+  }
+  return Array.from(byPosition.values()).sort((a, b) => a.position - b.position);
+}
 async function persistVehicleSlotImage(params) {
-  const column = params.slot === "cabin" ? "gallery_image_2_url" : "gallery_image_1_url";
-  const position = params.slot === "cabin" ? 2 : 1;
-  const { error: carUpdateError } = await params.adminClient.from("cars").update({
-    [column]: params.publicUrl,
-    updated_at: (/* @__PURE__ */ new Date()).toISOString()
-  }).eq("id", params.vehicleId);
-  if (carUpdateError) {
-    return {
-      ok: false,
-      error: carUpdateError.message || "Failed to update vehicle image record."
-    };
+  const { adminClient, vehicleId, position, publicUrl, storagePath } = params;
+  if (position === 1 || position === 2) {
+    const column = position === 2 ? "gallery_image_2_url" : "gallery_image_1_url";
+    const { error: carUpdateError } = await adminClient.from("cars").update({
+      [column]: publicUrl,
+      updated_at: (/* @__PURE__ */ new Date()).toISOString()
+    }).eq("id", vehicleId);
+    if (carUpdateError) {
+      return {
+        ok: false,
+        error: carUpdateError.message || "Failed to update vehicle image record."
+      };
+    }
   }
   try {
-    await params.adminClient.from("car_images").delete().eq("car_id", params.vehicleId).eq("position", position);
-    if (params.publicUrl) {
-      await params.adminClient.from("car_images").insert({
-        car_id: params.vehicleId,
-        image_url: params.publicUrl,
-        position
-      });
+    const delRes = await adminClient.from("car_images").delete().eq("car_id", vehicleId).eq("position", position);
+    if (delRes?.error && position > 2) {
+      return {
+        ok: false,
+        error: delRes.error.message || "Failed to clear previous gallery photo slot."
+      };
+    }
+    if (publicUrl) {
+      const insertPayload = {
+        id: crypto7.randomUUID(),
+        car_id: vehicleId,
+        image_url: publicUrl,
+        storage_path: storagePath || null,
+        position,
+        is_primary: position === 1
+      };
+      let insRes = await adminClient.from("car_images").insert(insertPayload);
+      if (insRes?.error && String(insRes.error.message || "").toLowerCase().includes("storage_path")) {
+        delete insertPayload.storage_path;
+        insRes = await adminClient.from("car_images").insert(insertPayload);
+      }
+      if (insRes?.error) {
+        if (position > 2) {
+          return {
+            ok: false,
+            error: insRes.error.message || "Failed to attach gallery photo to vehicle."
+          };
+        }
+        console.warn("[vehicleImages] Non-fatal car_images sync notice:", insRes.error);
+      }
     }
   } catch (err) {
+    if (position > 2) {
+      return {
+        ok: false,
+        error: err?.message || "Failed to persist gallery photo."
+      };
+    }
     console.warn("[vehicleImages] Non-fatal car_images sync notice:", err);
   }
   return { ok: true };
 }
 async function processAndStoreVehicleImage(params) {
-  if (!VALID_SLOTS.has(params.slot)) {
+  const slotResolution = resolveVehicleImageSlot(params.slot, params.position);
+  if (slotResolution.ok === false) {
     return {
       status: 400,
-      body: { error: "Invalid image slot. Expected front-exterior or cabin.", code: "INVALID_SLOT" }
+      body: { error: slotResolution.error, code: slotResolution.code }
     };
   }
+  const { position, filePrefix } = slotResolution.resolved;
   const lookupClient = params.adminClient ?? params.actor.supabase;
   const authTarget = await authorizeVehicleTarget({
     actor: params.actor,
@@ -9538,6 +9748,20 @@ async function processAndStoreVehicleImage(params) {
       status: authTarget.status,
       body: { error: authTarget.error, code: authTarget.code }
     };
+  }
+  let existingImages = [];
+  if (authTarget.isExistingVehicle) {
+    existingImages = await loadExistingVehicleImages(lookupClient, params.vehicleId.trim(), authTarget.existingCar);
+    const alreadyOccupyingPosition = existingImages.some((img) => img.position === position);
+    if (!alreadyOccupyingPosition && existingImages.length >= MAX_VEHICLE_IMAGES2) {
+      return {
+        status: 400,
+        body: {
+          error: `Maximum of ${MAX_VEHICLE_IMAGES2} images allowed per vehicle listing.`,
+          code: "MAX_IMAGES_EXCEEDED"
+        }
+      };
+    }
   }
   let processed;
   try {
@@ -9567,7 +9791,7 @@ async function processAndStoreVehicleImage(params) {
     };
   }
   const cleanVehicleId = sanitizeSegment(params.vehicleId);
-  const generatedFileName = `${params.slot}-${crypto7.randomUUID()}.${processed.extension}`;
+  const generatedFileName = `${filePrefix}-${crypto7.randomUUID()}.${processed.extension}`;
   const storagePath = authTarget.isExistingVehicle ? `${authTarget.folderDealerId}/${cleanVehicleId}/${generatedFileName}` : `${authTarget.folderDealerId}/drafts/${cleanVehicleId}/${generatedFileName}`;
   const { error: uploadError } = await params.adminClient.storage.from(VEHICLE_IMAGES_BUCKET).upload(storagePath, processed.buffer, {
     contentType: processed.mimeType,
@@ -9596,13 +9820,15 @@ async function processAndStoreVehicleImage(params) {
       }
     };
   }
-  const existingPreviousUrl = authTarget.isExistingVehicle ? (params.slot === "cabin" ? authTarget.existingCar?.gallery_image_2_url : authTarget.existingCar?.gallery_image_1_url) || params.previousUrl : params.previousUrl;
+  const matchedExistingSlot = existingImages.find((img) => img.position === position);
+  const existingPreviousUrl = authTarget.isExistingVehicle ? matchedExistingSlot?.image_url || (position === 2 ? authTarget.existingCar?.gallery_image_2_url : position === 1 ? authTarget.existingCar?.gallery_image_1_url : null) || params.previousUrl : params.previousUrl;
   if (authTarget.isExistingVehicle) {
     const dbSync = await persistVehicleSlotImage({
       adminClient: params.adminClient,
       vehicleId: cleanVehicleId,
-      slot: params.slot,
-      publicUrl
+      position,
+      publicUrl,
+      storagePath
     });
     if (dbSync.ok === false) {
       await params.adminClient.storage.from(VEHICLE_IMAGES_BUCKET).remove([storagePath]).catch(() => {
@@ -9616,7 +9842,7 @@ async function processAndStoreVehicleImage(params) {
       };
     }
   }
-  const previousStoragePath = extractVehicleImageStoragePath(existingPreviousUrl);
+  const previousStoragePath = matchedExistingSlot?.storage_path || extractVehicleImageStoragePath(existingPreviousUrl);
   if (previousStoragePath && previousStoragePath !== storagePath && previousStoragePath.startsWith(`${authTarget.folderDealerId}/`)) {
     await params.adminClient.storage.from(VEHICLE_IMAGES_BUCKET).remove([previousStoragePath]).catch((err) => {
       console.warn("[vehicleImages] Non-fatal previous image cleanup notice:", err);
@@ -9627,6 +9853,7 @@ async function processAndStoreVehicleImage(params) {
     body: {
       publicUrl,
       storagePath,
+      position,
       originalSizeBytes: processed.originalBytes,
       optimizedSizeBytes: processed.outputBytes,
       width: processed.width,
@@ -9671,6 +9898,7 @@ router7.post(
       return;
     }
     const slot = String(req.body?.slot || "");
+    const position = req.body?.position;
     const vehicleId = String(req.body?.vehicleId || "");
     const mode = req.body?.mode ? String(req.body.mode) : void 0;
     const requestedDealerId = req.body?.dealerId ? String(req.body.dealerId) : void 0;
@@ -9685,6 +9913,7 @@ router7.post(
       },
       vehicleId,
       slot,
+      position,
       mode,
       requestedDealerId,
       previousUrl,
@@ -9705,14 +9934,16 @@ router7.post(
     }
     const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
     const slot = String(req.body?.slot || "");
+    const position = req.body?.position;
     const vehicleId = String(req.body?.vehicleId || "");
     const mode = req.body?.mode ? String(req.body.mode) : void 0;
     const requestedDealerId = req.body?.dealerId ? String(req.body.dealerId) : void 0;
     const previousUrl = req.body?.previousUrl ? String(req.body.previousUrl) : null;
-    if (!VALID_SLOTS.has(slot)) {
+    const slotCheck = resolveVehicleImageSlot(slot, position);
+    if (slotCheck.ok === false) {
       res.status(400).json({
-        error: "Invalid image slot. Expected front-exterior or cabin.",
-        code: "INVALID_SLOT"
+        error: slotCheck.error,
+        code: slotCheck.code
       });
       return;
     }
@@ -9732,6 +9963,21 @@ router7.post(
     if (authTarget.ok === false) {
       res.status(authTarget.status).json({ error: authTarget.error, code: authTarget.code });
       return;
+    }
+    if (authTarget.isExistingVehicle) {
+      const existingImages = await loadExistingVehicleImages(
+        adminClient ?? auth.supabase,
+        vehicleId.trim(),
+        authTarget.existingCar
+      );
+      const alreadyOccupying = existingImages.some((i) => i.position === slotCheck.resolved.position);
+      if (!alreadyOccupying && existingImages.length >= MAX_VEHICLE_IMAGES2) {
+        res.status(400).json({
+          error: `Maximum of ${MAX_VEHICLE_IMAGES2} images allowed per vehicle listing.`,
+          code: "MAX_IMAGES_EXCEEDED"
+        });
+        return;
+      }
     }
     let fetchedBuffer;
     try {
@@ -9758,6 +10004,7 @@ router7.post(
       },
       vehicleId,
       slot,
+      position,
       mode,
       requestedDealerId,
       previousUrl,
@@ -9787,7 +10034,8 @@ router7.delete(
     const rawUrl = typeof req.body?.url === "string" ? req.body.url : "";
     const rawPath = typeof req.body?.storagePath === "string" ? req.body.storagePath : "";
     const vehicleId = typeof req.body?.vehicleId === "string" ? req.body.vehicleId.trim() : "";
-    const slot = typeof req.body?.slot === "string" ? req.body.slot : void 0;
+    const rawSlot = typeof req.body?.slot === "string" ? req.body.slot : void 0;
+    const rawPosition = req.body?.position;
     const storagePath = rawPath.trim() || extractVehicleImageStoragePath(rawUrl) || "";
     if (!storagePath || storagePath.includes("..") || storagePath.includes("\\")) {
       res.status(400).json({ error: "Valid storage path is required.", code: "INVALID_STORAGE_PATH" });
@@ -9819,17 +10067,38 @@ router7.delete(
         res.status(403).json({ error: authTarget.error, code: authTarget.code });
         return;
       }
-      if (authTarget.ok && authTarget.isExistingVehicle && slot && VALID_SLOTS.has(slot)) {
-        const dbSync = await persistVehicleSlotImage({
-          adminClient,
-          vehicleId,
-          slot,
-          publicUrl: ""
+      if (authTarget.ok && authTarget.isExistingVehicle) {
+        const slotCheck = resolveVehicleImageSlot(rawSlot, rawPosition);
+        const existingImages = await loadExistingVehicleImages(adminClient, vehicleId, authTarget.existingCar);
+        const remaining = existingImages.filter((item) => {
+          if (rawUrl && item.image_url === rawUrl.trim()) return false;
+          if (item.storage_path && item.storage_path === storagePath) return false;
+          if (extractVehicleImageStoragePath(item.image_url) === storagePath) return false;
+          if (slotCheck.ok && item.position === slotCheck.resolved.position && !rawUrl) return false;
+          return true;
         });
-        if (dbSync.ok === false) {
-          res.status(500).json({ error: dbSync.error, code: "VEHICLE_RECORD_UPDATE_FAILED" });
-          return;
+        await adminClient.from("car_images").delete().eq("car_id", vehicleId);
+        for (let idx = 0; idx < remaining.length; idx += 1) {
+          const item = remaining[idx];
+          const insertRow = {
+            id: crypto7.randomUUID(),
+            car_id: vehicleId,
+            image_url: item.image_url,
+            storage_path: item.storage_path || extractVehicleImageStoragePath(item.image_url) || null,
+            position: idx + 1,
+            is_primary: idx === 0
+          };
+          const ins = await adminClient.from("car_images").insert(insertRow);
+          if (ins.error && String(ins.error.message || "").toLowerCase().includes("storage_path")) {
+            delete insertRow.storage_path;
+            await adminClient.from("car_images").insert(insertRow);
+          }
         }
+        await adminClient.from("cars").update({
+          gallery_image_1_url: remaining[0]?.image_url || "",
+          gallery_image_2_url: remaining[1]?.image_url || "",
+          updated_at: (/* @__PURE__ */ new Date()).toISOString()
+        }).eq("id", vehicleId);
       }
     }
     const { error: removeError } = await adminClient.storage.from(VEHICLE_IMAGES_BUCKET).remove([storagePath]);
@@ -11472,6 +11741,8 @@ var DealerCarPayloadSchema = z9.object({
   youtube_description: z9.string().trim().max(2e3).optional(),
   gallery_image_1_url: z9.string().trim().max(1e3).nullable().optional(),
   gallery_image_2_url: z9.string().trim().max(1e3).nullable().optional(),
+  images: z9.array(z9.string().trim().max(1e3)).max(MAX_VEHICLE_IMAGES, "Maximum of 8 vehicle images allowed.").optional(),
+  additional_images: z9.array(z9.string().trim().max(1e3)).max(MAX_VEHICLE_IMAGES).optional(),
   isDraft: z9.boolean().optional().default(false)
 });
 var DealerCarPatchPayloadSchema = z9.object({
@@ -11505,6 +11776,8 @@ var DealerCarPatchPayloadSchema = z9.object({
   youtube_description: z9.string().trim().max(2e3).optional(),
   gallery_image_1_url: z9.string().trim().max(1e3).nullable().optional(),
   gallery_image_2_url: z9.string().trim().max(1e3).nullable().optional(),
+  images: z9.array(z9.string().trim().max(1e3)).max(MAX_VEHICLE_IMAGES, "Maximum of 8 vehicle images allowed.").optional(),
+  additional_images: z9.array(z9.string().trim().max(1e3)).max(MAX_VEHICLE_IMAGES).optional(),
   isDraft: z9.boolean().optional()
 });
 var AdminCarPayloadSchema = z9.object({
@@ -11555,7 +11828,9 @@ var AdminCarPayloadSchema = z9.object({
   video_type: z9.enum(["full_review", "walkaround", "car_hunt"]).optional(),
   presenter_name: z9.string().trim().max(120).optional(),
   gallery_image_1_url: z9.string().trim().max(1e3).nullable().optional(),
-  gallery_image_2_url: z9.string().trim().max(1e3).nullable().optional()
+  gallery_image_2_url: z9.string().trim().max(1e3).nullable().optional(),
+  images: z9.array(z9.string().trim().max(1e3)).max(MAX_VEHICLE_IMAGES, "Maximum of 8 vehicle images allowed.").optional(),
+  additional_images: z9.array(z9.string().trim().max(1e3)).max(MAX_VEHICLE_IMAGES).optional()
 });
 function extractYouTubeId(rawUrl) {
   const url = String(rawUrl || "").trim();
@@ -11581,6 +11856,92 @@ function validateMinimumPriceAgainstAskingPrice(askingPrice, minimumPrice) {
     return "Private minimum selling price cannot exceed the vehicle asking price.";
   }
   return null;
+}
+function resolveSubmittedImages(input, options) {
+  const hasAnyImageField = input.images !== void 0 || input.gallery_image_1_url !== void 0 || input.gallery_image_2_url !== void 0 || input.additional_images !== void 0;
+  if (!hasAnyImageField) {
+    return { provided: false, ordered: [], image1: null, image2: null };
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const ordered = [];
+  const pushUrl = (raw) => {
+    const clean = typeof raw === "string" ? raw.trim() : "";
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    ordered.push(clean);
+  };
+  if (Array.isArray(input.images)) {
+    input.images.forEach((url) => pushUrl(url));
+  } else {
+    pushUrl(input.gallery_image_1_url);
+    pushUrl(input.gallery_image_2_url);
+    if (Array.isArray(input.additional_images)) {
+      input.additional_images.forEach((url) => pushUrl(url));
+    }
+  }
+  if (ordered.length > MAX_VEHICLE_IMAGES) {
+    return {
+      provided: true,
+      ordered: [],
+      image1: null,
+      image2: null,
+      error: `Maximum of ${MAX_VEHICLE_IMAGES} vehicle images allowed per listing.`,
+      code: "MAX_IMAGES_EXCEEDED"
+    };
+  }
+  if (options.requireVerifiedStorage) {
+    const invalid = ordered.find(
+      (url) => !isVerifiedManifoldStorageImageUrl(url, options.configuredSupabaseUrl)
+    );
+    if (invalid) {
+      return {
+        provided: true,
+        ordered: [],
+        image1: null,
+        image2: null,
+        error: "Vehicle photos must be uploaded or imported through the MANIFOLD image verifier.",
+        code: "UNVERIFIED_IMAGE_URL"
+      };
+    }
+  }
+  return {
+    provided: true,
+    ordered,
+    image1: ordered[0] || null,
+    image2: ordered[1] || null
+  };
+}
+async function syncCarImagesRows(db, carId, orderedUrls) {
+  const { error: deleteErr } = await db.from("car_images").delete().eq("car_id", carId);
+  if (deleteErr) {
+    return false;
+  }
+  if (orderedUrls.length === 0) {
+    return true;
+  }
+  const rowsWithStoragePath = orderedUrls.slice(0, MAX_VEHICLE_IMAGES).map((imageUrl, idx) => ({
+    id: crypto11.randomUUID(),
+    car_id: carId,
+    image_url: imageUrl,
+    storage_path: extractVehicleImageStoragePath(imageUrl),
+    position: idx + 1,
+    is_primary: idx === 0
+  }));
+  const { error: insertErr } = await db.from("car_images").insert(rowsWithStoragePath);
+  if (!insertErr) return true;
+  const missingCol = extractMissingColumnFromError(insertErr);
+  if (missingCol === "storage_path") {
+    const rowsFallback = orderedUrls.slice(0, MAX_VEHICLE_IMAGES).map((imageUrl, idx) => ({
+      id: crypto11.randomUUID(),
+      car_id: carId,
+      image_url: imageUrl,
+      position: idx + 1,
+      is_primary: idx === 0
+    }));
+    const { error: fallbackErr } = await db.from("car_images").insert(rowsFallback);
+    return !fallbackErr;
+  }
+  return false;
 }
 async function writeVehicleAuditLog(db, entry) {
   try {
@@ -11609,7 +11970,7 @@ dealerCarsRouter.get(
     const { data, error } = await db.from("cars").select(`
         *,
         car_media (id, youtube_url, youtube_video_id, youtube_thumbnail_url, title, is_primary),
-        car_images (id, image_url, position)
+        car_images (id, image_url, position, is_primary)
       `).eq("dealer_id", dealerId).order("created_at", { ascending: false });
     if (error) {
       res.status(502).json({ error: `Failed to fetch dealership vehicles: ${error.message}` });
@@ -11633,7 +11994,7 @@ dealerCarsRouter.get(
     const { data, error } = await db.from("cars").select(`
         *,
         car_media (id, youtube_url, youtube_video_id, youtube_thumbnail_url, title, description, is_primary),
-        car_images (id, image_url, position)
+        car_images (id, image_url, position, is_primary)
       `).eq("id", carId).maybeSingle();
     if (error) {
       res.status(502).json({ error: `Failed to load vehicle: ${error.message}` });
@@ -11709,14 +12070,19 @@ dealerCarsRouter.post(
       return;
     }
     const configuredUrl = getServerEnv().supabaseUrl || null;
-    const image1 = (input.gallery_image_1_url || "").trim() || null;
-    const image2 = (input.gallery_image_2_url || "").trim() || null;
-    if (image1 && !isVerifiedManifoldStorageImageUrl(image1, configuredUrl) || image2 && !isVerifiedManifoldStorageImageUrl(image2, configuredUrl)) {
+    const resolvedImages = resolveSubmittedImages(input, {
+      requireVerifiedStorage: true,
+      configuredSupabaseUrl: configuredUrl
+    });
+    if (resolvedImages.error) {
       res.status(400).json({
-        error: "Vehicle photos must be uploaded or imported through the MANIFOLD image verifier."
+        error: resolvedImages.error,
+        code: resolvedImages.code
       });
       return;
     }
+    const image1 = resolvedImages.image1;
+    const image2 = resolvedImages.image2;
     const rawYoutube = (input.youtube_url || "").trim();
     const vidId = rawYoutube ? extractYouTubeId(rawYoutube) : "";
     if (rawYoutube && !vidId) {
@@ -11813,25 +12179,11 @@ dealerCarsRouter.post(
       });
       if (mediaErr) mediaWarnings.push("Video details could not be attached");
     }
-    if (image1) {
-      const { error: img1Err } = await db.from("car_images").insert({
-        id: crypto11.randomUUID(),
-        car_id: carId,
-        image_url: image1,
-        position: 1,
-        is_primary: true
-      });
-      if (img1Err) mediaWarnings.push("Primary photo could not be attached");
-    }
-    if (image2) {
-      const { error: img2Err } = await db.from("car_images").insert({
-        id: crypto11.randomUUID(),
-        car_id: carId,
-        image_url: image2,
-        position: 2,
-        is_primary: false
-      });
-      if (img2Err) mediaWarnings.push("Secondary photo could not be attached");
+    if (resolvedImages.provided && resolvedImages.ordered.length > 0) {
+      const synced = await syncCarImagesRows(db, carId, resolvedImages.ordered);
+      if (!synced) {
+        mediaWarnings.push("Vehicle gallery photos could not be attached");
+      }
     }
     await writeVehicleAuditLog(db, {
       userId: req.auth.user.id,
@@ -11919,11 +12271,14 @@ dealerCarsRouter.patch(
       return;
     }
     const configuredUrl = getServerEnv().supabaseUrl || null;
-    const image1 = input.gallery_image_1_url !== void 0 ? (input.gallery_image_1_url || "").trim() || null : void 0;
-    const image2 = input.gallery_image_2_url !== void 0 ? (input.gallery_image_2_url || "").trim() || null : void 0;
-    if (image1 && !isVerifiedManifoldStorageImageUrl(image1, configuredUrl) || image2 && !isVerifiedManifoldStorageImageUrl(image2, configuredUrl)) {
+    const resolvedImages = resolveSubmittedImages(input, {
+      requireVerifiedStorage: true,
+      configuredSupabaseUrl: configuredUrl
+    });
+    if (resolvedImages.error) {
       res.status(400).json({
-        error: "Vehicle photos must be uploaded or imported through the MANIFOLD image verifier."
+        error: resolvedImages.error,
+        code: resolvedImages.code
       });
       return;
     }
@@ -11979,8 +12334,10 @@ dealerCarsRouter.patch(
       updates.youtube_video_id = vidId || null;
       updates.youtube_thumbnail_url = vidId ? `https://img.youtube.com/vi/${vidId}/hqdefault.jpg` : null;
     }
-    if (image1 !== void 0) updates.gallery_image_1_url = image1;
-    if (image2 !== void 0) updates.gallery_image_2_url = image2;
+    if (resolvedImages.provided) {
+      updates.gallery_image_1_url = resolvedImages.image1;
+      updates.gallery_image_2_url = resolvedImages.image2;
+    }
     const candidate = { ...updates };
     let updatedRow = null;
     let updateErr = null;
@@ -12026,29 +12383,8 @@ dealerCarsRouter.patch(
         });
       }
     }
-    if (image1 !== void 0) {
-      await db.from("car_images").delete().eq("car_id", carId).eq("position", 1);
-      if (image1) {
-        await db.from("car_images").insert({
-          id: crypto11.randomUUID(),
-          car_id: carId,
-          image_url: image1,
-          position: 1,
-          is_primary: true
-        });
-      }
-    }
-    if (image2 !== void 0) {
-      await db.from("car_images").delete().eq("car_id", carId).eq("position", 2);
-      if (image2) {
-        await db.from("car_images").insert({
-          id: crypto11.randomUUID(),
-          car_id: carId,
-          image_url: image2,
-          position: 2,
-          is_primary: false
-        });
-      }
+    if (resolvedImages.provided) {
+      await syncCarImagesRows(db, carId, resolvedImages.ordered);
     }
     await writeVehicleAuditLog(db, {
       userId: req.auth.user.id,
@@ -12098,6 +12434,17 @@ adminCarsRouter.post(
     const title = input.title?.trim() || `${make} ${model}`;
     const slugBase = (input.slug || `${input.year || 2024}-${title}`).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "vehicle";
     const slug = `${slugBase}-${id.slice(0, 8)}`;
+    const resolvedImages = resolveSubmittedImages(input, {
+      requireVerifiedStorage: false,
+      configuredSupabaseUrl: getServerEnv().supabaseUrl || null
+    });
+    if (resolvedImages.error) {
+      res.status(400).json({
+        error: resolvedImages.error,
+        code: resolvedImages.code
+      });
+      return;
+    }
     const vidId = input.youtube_video_id || extractYouTubeId(input.youtube_url);
     const insertRow = {
       id,
@@ -12143,8 +12490,8 @@ adminCarsRouter.post(
       youtube_video_id: vidId || "",
       youtube_url: input.youtube_url || "",
       youtube_thumbnail_url: input.youtube_thumbnail_url || (vidId ? `https://img.youtube.com/vi/${vidId}/hqdefault.jpg` : ""),
-      gallery_image_1_url: input.gallery_image_1_url || "",
-      gallery_image_2_url: input.gallery_image_2_url || ""
+      gallery_image_1_url: resolvedImages.image1 || "",
+      gallery_image_2_url: resolvedImages.image2 || ""
     };
     const candidate = { ...insertRow };
     let created = null;
@@ -12183,23 +12530,8 @@ adminCarsRouter.post(
         presenter: input.presenter_name || "MANIFOLD Presenter"
       });
     }
-    if (input.gallery_image_1_url) {
-      await db.from("car_images").insert({
-        id: crypto11.randomUUID(),
-        car_id: id,
-        image_url: input.gallery_image_1_url,
-        position: 1,
-        is_primary: false
-      });
-    }
-    if (input.gallery_image_2_url) {
-      await db.from("car_images").insert({
-        id: crypto11.randomUUID(),
-        car_id: id,
-        image_url: input.gallery_image_2_url,
-        position: 2,
-        is_primary: false
-      });
+    if (resolvedImages.provided && resolvedImages.ordered.length > 0) {
+      await syncCarImagesRows(db, id, resolvedImages.ordered);
     }
     await writeVehicleAuditLog(db, {
       userId: req.auth.user.id,
@@ -12252,6 +12584,17 @@ adminCarsRouter.patch(
       res.status(400).json({ error: minPriceError });
       return;
     }
+    const resolvedImages = resolveSubmittedImages(input, {
+      requireVerifiedStorage: false,
+      configuredSupabaseUrl: getServerEnv().supabaseUrl || null
+    });
+    if (resolvedImages.error) {
+      res.status(400).json({
+        error: resolvedImages.error,
+        code: resolvedImages.code
+      });
+      return;
+    }
     const updates = {
       updated_at: (/* @__PURE__ */ new Date()).toISOString()
     };
@@ -12284,14 +12627,16 @@ adminCarsRouter.patch(
       "is_verified",
       "inspection_score",
       "verified_date",
-      "verified_by",
-      "gallery_image_1_url",
-      "gallery_image_2_url"
+      "verified_by"
     ];
     for (const key of directFields) {
       if (input[key] !== void 0) {
         updates[key] = input[key];
       }
+    }
+    if (resolvedImages.provided) {
+      updates.gallery_image_1_url = resolvedImages.image1 || "";
+      updates.gallery_image_2_url = resolvedImages.image2 || "";
     }
     if (input.trim !== void 0) {
       updates.trim = input.trim;
@@ -12349,29 +12694,8 @@ adminCarsRouter.patch(
         });
       }
     }
-    if (input.gallery_image_1_url !== void 0) {
-      await db.from("car_images").delete().eq("car_id", carId).eq("position", 1);
-      if (input.gallery_image_1_url) {
-        await db.from("car_images").insert({
-          id: crypto11.randomUUID(),
-          car_id: carId,
-          image_url: input.gallery_image_1_url,
-          position: 1,
-          is_primary: false
-        });
-      }
-    }
-    if (input.gallery_image_2_url !== void 0) {
-      await db.from("car_images").delete().eq("car_id", carId).eq("position", 2);
-      if (input.gallery_image_2_url) {
-        await db.from("car_images").insert({
-          id: crypto11.randomUUID(),
-          car_id: carId,
-          image_url: input.gallery_image_2_url,
-          position: 2,
-          is_primary: false
-        });
-      }
+    if (resolvedImages.provided) {
+      await syncCarImagesRows(db, carId, resolvedImages.ordered);
     }
     await writeVehicleAuditLog(db, {
       userId: req.auth.user.id,
@@ -14779,10 +15103,754 @@ adminSubscriptionsRouter.post(
   }
 );
 
+// server/routes/videos.ts
+init_supabaseServer();
+import crypto13 from "node:crypto";
+import { Router as Router14 } from "express";
+import { z as z12 } from "zod";
+
+// src/utils/videoBlog.ts
+var VIDEO_BLOG_CATEGORIES = [
+  "Car Review",
+  "Walkaround",
+  "Buying Guide",
+  "Comparison",
+  "Maintenance",
+  "Market Insights"
+];
+var YOUTUBE_HOSTS = /* @__PURE__ */ new Set([
+  "youtube.com",
+  "www.youtube.com",
+  "m.youtube.com",
+  "music.youtube.com",
+  "youtube-nocookie.com",
+  "www.youtube-nocookie.com",
+  "youtu.be",
+  "www.youtu.be"
+]);
+var VIMEO_HOSTS = /* @__PURE__ */ new Set([
+  "vimeo.com",
+  "www.vimeo.com",
+  "player.vimeo.com"
+]);
+function containsUnsafeMarkup(value) {
+  const lower = value.toLowerCase();
+  return value.includes("<") || value.includes(">") || lower.includes("javascript:") || lower.includes("vbscript:") || lower.includes("data:") || lower.includes("onerror=") || lower.includes("onload=");
+}
+function extractVimeoVideoId(rawUrl) {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed || containsUnsafeMarkup(trimmed)) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed.startsWith("http") ? trimmed : `https://${trimmed}`);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!VIMEO_HOSTS.has(host)) return null;
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  if (segments.length === 0) return null;
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const seg = segments[i];
+    if (/^[0-9]{5,14}$/.test(seg)) {
+      return seg;
+    }
+  }
+  return null;
+}
+function parseVideoBlogUrl(rawInput) {
+  const trimmed = (rawInput || "").trim();
+  if (!trimmed || trimmed.length > 500 || containsUnsafeMarkup(trimmed)) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed.startsWith("http") ? trimmed : `https://${trimmed}`);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (YOUTUBE_HOSTS.has(host)) {
+    const ytId = extractYouTubeVideoId(trimmed);
+    if (!ytId) return null;
+    return {
+      provider: "youtube",
+      videoId: ytId,
+      canonicalUrl: `https://www.youtube.com/watch?v=${ytId}`,
+      embedUrl: `https://www.youtube-nocookie.com/embed/${ytId}?rel=0`,
+      defaultThumbnailUrl: getYouTubeFallbackThumbnailUrl(ytId)
+    };
+  }
+  if (VIMEO_HOSTS.has(host)) {
+    const vimeoId = extractVimeoVideoId(trimmed);
+    if (!vimeoId) return null;
+    return {
+      provider: "vimeo",
+      videoId: vimeoId,
+      canonicalUrl: `https://vimeo.com/${vimeoId}`,
+      embedUrl: `https://player.vimeo.com/video/${vimeoId}?dnt=1`,
+      defaultThumbnailUrl: `https://vumbnail.com/${vimeoId}.jpg`
+    };
+  }
+  return null;
+}
+function validateVideoThumbnailUrl(rawUrl) {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 1e3 || containsUnsafeMarkup(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "localhost" || host.endsWith(".local") || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":")) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+function slugifyVideoTitle(title) {
+  const base = (title || "").toLowerCase().trim().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 90);
+  return base || "video-blog-post";
+}
+function mapCategoryToLegacyVideoType(category) {
+  const lower = (category || "").trim().toLowerCase();
+  if (lower.includes("walkaround")) return "walkaround";
+  if (lower.includes("guide") || lower.includes("maintenance") || lower.includes("insight")) {
+    return "buying_guide";
+  }
+  if (lower.includes("hunt")) return "car_hunt";
+  return "full_review";
+}
+function mapLegacyVideoTypeToCategory(videoType) {
+  const lower = (videoType || "").trim().toLowerCase();
+  if (lower === "walkaround") return "Walkaround";
+  if (lower === "buying_guide") return "Buying Guide";
+  if (lower === "car_hunt") return "Car Review";
+  return "Car Review";
+}
+function normalizeVideoStatus(status) {
+  const lower = (status || "").trim().toLowerCase();
+  if (lower === "draft") return "draft";
+  if (lower === "archived") return "archived";
+  return "published";
+}
+
+// server/routes/videos.ts
+var UUID_REGEX3 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var CreateVideoSchema = z12.object({
+  title: z12.string().trim().min(3, "Title must be at least 3 characters.").max(180, "Title cannot exceed 180 characters."),
+  video_url: z12.string().trim().min(8, "Please enter a valid YouTube or Vimeo link.").max(500, "Video link is too long."),
+  description: z12.string().trim().min(10, "Short description must be at least 10 characters.").max(2500, "Description cannot exceed 2500 characters."),
+  category: z12.string().trim().min(2).max(60).optional().default("Car Review"),
+  thumbnail_url: z12.string().trim().max(1e3).optional().nullable(),
+  status: z12.enum(["draft", "published", "archived", "Draft", "Published", "Archived"]).optional().default("draft"),
+  published_at: z12.string().trim().max(80).optional().nullable(),
+  is_featured: z12.boolean().optional().default(false),
+  is_primary: z12.boolean().optional().default(false),
+  duration: z12.string().trim().max(24).optional().nullable(),
+  presenter: z12.string().trim().max(100).optional().nullable(),
+  car_id: z12.string().trim().optional().nullable()
+});
+var UpdateVideoSchema = CreateVideoSchema.partial();
+function getMissingColumnName(error) {
+  const msg = String(error?.message || error?.details || "");
+  const pgMatch = msg.match(/column\s+(?:[a-z_]+\.)?["']?([a-z0-9_]+)["']?\s+does not exist/i);
+  if (pgMatch?.[1]) return pgMatch[1];
+  const pgrstMatch = msg.match(/Could not find the '([a-z0-9_]+)' column/i);
+  if (pgrstMatch?.[1]) return pgrstMatch[1];
+  return null;
+}
+function mapRowToVideoBlogDto(row) {
+  const rawUrl = String(row?.video_url || row?.youtube_url || "").trim();
+  const parsed = parseVideoBlogUrl(rawUrl);
+  const fallbackYtId = typeof row?.youtube_video_id === "string" && /^[a-zA-Z0-9_-]{11}$/.test(row.youtube_video_id.trim()) ? row.youtube_video_id.trim() : "";
+  const provider = row?.video_provider === "vimeo" || parsed?.provider === "vimeo" ? "vimeo" : "youtube";
+  const videoId = parsed?.videoId || fallbackYtId || "";
+  const canonicalUrl = parsed?.canonicalUrl || (provider === "youtube" && videoId ? `https://www.youtube.com/watch?v=${videoId}` : rawUrl);
+  const embedUrl = parsed?.embedUrl || (typeof row?.embed_url === "string" && (row.embed_url.startsWith("https://www.youtube-nocookie.com/embed/") || row.embed_url.startsWith("https://player.vimeo.com/video/")) ? row.embed_url : provider === "youtube" && videoId ? `https://www.youtube-nocookie.com/embed/${videoId}?rel=0` : "");
+  const safeCustomThumb = validateVideoThumbnailUrl(row?.thumbnail_url || row?.youtube_thumbnail_url);
+  const thumbnailUrl = safeCustomThumb || parsed?.defaultThumbnailUrl || (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : "");
+  const rawCategory = String(row?.category || "").trim();
+  const category = rawCategory || mapLegacyVideoTypeToCategory(row?.video_type);
+  const normalizedStatus = normalizeVideoStatus(row?.status);
+  const slug = typeof row?.slug === "string" && row.slug.trim() ? row.slug.trim() : `${slugifyVideoTitle(String(row?.title || "video"))}-${String(row?.id || "").slice(0, 6)}`;
+  return {
+    id: String(row.id),
+    slug,
+    title: String(row.title || "Vehicle Video"),
+    description: String(row.description || ""),
+    video_url: canonicalUrl,
+    embed_url: embedUrl,
+    video_provider: provider,
+    video_id: videoId,
+    thumbnail_url: thumbnailUrl,
+    category,
+    status: normalizedStatus,
+    published_at: row?.published_at || (normalizedStatus === "published" ? row?.created_at || null : null),
+    is_featured: Boolean(row?.is_featured),
+    is_primary: Boolean(row?.is_primary),
+    duration: row?.duration ? String(row.duration) : null,
+    presenter: row?.presenter ? String(row.presenter) : null,
+    views_count: row?.views_count ? String(row.views_count) : null,
+    car_id: row?.car_id ? String(row.car_id) : null,
+    car_title: row?.cars?.title ? String(row.cars.title) : null,
+    created_at: String(row?.created_at || (/* @__PURE__ */ new Date()).toISOString()),
+    updated_at: String(row?.updated_at || row?.created_at || (/* @__PURE__ */ new Date()).toISOString())
+  };
+}
+function normalizeIsoTimestamp(raw) {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return null;
+  const parsed = Date.parse(trimmed);
+  if (Number.isNaN(parsed)) return null;
+  return new Date(parsed).toISOString();
+}
+async function generateUniqueVideoSlug(client, title, excludeId) {
+  const base = slugifyVideoTitle(title);
+  const { data, error } = await client.from("car_media").select("id, slug").ilike("slug", `${base}%`);
+  if (error) {
+    return `${base}-${crypto13.randomUUID().slice(0, 6)}`;
+  }
+  const taken = new Set(
+    (data || []).filter((row) => !excludeId || String(row.id) !== excludeId).map((row) => String(row.slug || "").trim().toLowerCase()).filter(Boolean)
+  );
+  if (!taken.has(base.toLowerCase())) {
+    return base;
+  }
+  let suffix = 2;
+  while (taken.has(`${base}-${suffix}`.toLowerCase())) {
+    suffix += 1;
+  }
+  return `${base}-${suffix}`;
+}
+async function selectCarMediaRows(client, configure) {
+  const selectOptions = [
+    "*, cars(id, title)",
+    "*"
+  ];
+  for (const selectExpr of selectOptions) {
+    for (const usePublishedSort of [true, false]) {
+      const baseQuery = client.from("car_media").select(selectExpr);
+      const res = await configure(baseQuery, usePublishedSort);
+      if (!res.error) {
+        return { data: Array.isArray(res.data) ? res.data : [], error: null };
+      }
+      const missingCol = getMissingColumnName(res.error);
+      if (missingCol === "published_at" && usePublishedSort) {
+        continue;
+      }
+      if (res.error?.code === "PGRST200" && selectExpr !== "*") {
+        break;
+      }
+      return { data: [], error: res.error };
+    }
+  }
+  return { data: [], error: { message: "Unable to load videos." } };
+}
+async function persistCarMediaWrite(client, mode, payload, id) {
+  const working = { ...payload };
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const query = mode === "insert" ? client.from("car_media").insert(working).select("*").single() : client.from("car_media").update(working).eq("id", id).select("*").single();
+    const { data, error } = await query;
+    if (!error) {
+      return { data, error: null };
+    }
+    const missingCol = getMissingColumnName(error);
+    if (missingCol && missingCol in working) {
+      delete working[missingCol];
+      continue;
+    }
+    return { data: null, error };
+  }
+  return { data: null, error: { message: "Failed to save video record." } };
+}
+async function listPublicVideoBlogPosts(client, params = {}) {
+  const limit = Math.min(Math.max(Number(params.limit) || 12, 1), 50);
+  const offset = Math.max(Number(params.offset) || 0, 0);
+  const categoryFilter = (params.category || "").trim();
+  const searchQuery = (params.q || "").trim().toLowerCase();
+  const res = await selectCarMediaRows(client, (query, usePublishedSort) => {
+    let q = query.is("car_id", null).ilike("status", "published");
+    if (usePublishedSort) {
+      q = q.order("published_at", { ascending: false, nullsFirst: false });
+    }
+    return q.order("created_at", { ascending: false });
+  });
+  if (res.error) {
+    return {
+      ok: false,
+      videos: [],
+      total: 0,
+      hasMore: false,
+      categories: [...VIDEO_BLOG_CATEGORIES],
+      error: res.error.message || "Failed to load published videos."
+    };
+  }
+  const allPublished = res.data.map(mapRowToVideoBlogDto).filter((item) => item.status === "published" && !item.car_id && Boolean(item.embed_url));
+  allPublished.sort((a, b) => {
+    const aTime = Date.parse(a.published_at || a.created_at) || 0;
+    const bTime = Date.parse(b.published_at || b.created_at) || 0;
+    return bTime - aTime;
+  });
+  const dynamicCategories = Array.from(
+    /* @__PURE__ */ new Set([
+      ...VIDEO_BLOG_CATEGORIES,
+      ...allPublished.map((v) => v.category).filter(Boolean)
+    ])
+  );
+  let filtered = allPublished;
+  if (categoryFilter && categoryFilter.toLowerCase() !== "all") {
+    const targetCat = categoryFilter.toLowerCase();
+    filtered = filtered.filter((item) => item.category.toLowerCase() === targetCat);
+  }
+  if (searchQuery) {
+    filtered = filtered.filter((item) => {
+      const haystack = `${item.title} ${item.description} ${item.category} ${item.presenter || ""}`.toLowerCase();
+      return haystack.includes(searchQuery);
+    });
+  }
+  const total = filtered.length;
+  const sliced = filtered.slice(offset, offset + limit);
+  return {
+    ok: true,
+    videos: sliced,
+    total,
+    hasMore: offset + sliced.length < total,
+    categories: dynamicCategories
+  };
+}
+async function getPublicVideoBlogPostBySlug(client, rawSlugOrId) {
+  const target = (rawSlugOrId || "").trim();
+  if (!target) {
+    return { ok: false, video: null, relatedVideos: [], notFound: true };
+  }
+  const listResult = await listPublicVideoBlogPosts(client, { limit: 50, offset: 0 });
+  if (!listResult.ok) {
+    return {
+      ok: false,
+      video: null,
+      relatedVideos: [],
+      error: listResult.error || "Failed to load video post."
+    };
+  }
+  const lowerTarget = target.toLowerCase();
+  const matched = listResult.videos.find(
+    (v) => v.slug.toLowerCase() === lowerTarget || v.id.toLowerCase() === lowerTarget
+  ) || null;
+  if (!matched) {
+    return { ok: true, video: null, relatedVideos: [], notFound: true };
+  }
+  const relatedVideos = listResult.videos.filter((v) => v.id !== matched.id).sort((a, b) => {
+    const aSameCat = a.category.toLowerCase() === matched.category.toLowerCase() ? 1 : 0;
+    const bSameCat = b.category.toLowerCase() === matched.category.toLowerCase() ? 1 : 0;
+    return bSameCat - aSameCat;
+  }).slice(0, 3);
+  return {
+    ok: true,
+    video: matched,
+    relatedVideos
+  };
+}
+async function listAdminVideoBlogPosts(client, params = {}) {
+  const statusFilter = (params.status || "all").trim().toLowerCase();
+  const scopeFilter = (params.scope || "all").trim().toLowerCase();
+  const qFilter = (params.q || "").trim().toLowerCase();
+  const sortOrder = params.sort === "oldest" ? "oldest" : "newest";
+  const res = await selectCarMediaRows(
+    client,
+    (query) => query.order("created_at", { ascending: sortOrder === "oldest" })
+  );
+  if (res.error) {
+    return {
+      ok: false,
+      videos: [],
+      error: res.error.message || "Failed to fetch videos."
+    };
+  }
+  let items = res.data.map(mapRowToVideoBlogDto);
+  if (scopeFilter === "editorial" || scopeFilter === "blog") {
+    items = items.filter((item) => !item.car_id);
+  } else if (scopeFilter === "vehicle" || scopeFilter === "walkaround") {
+    items = items.filter((item) => Boolean(item.car_id));
+  }
+  if (statusFilter !== "all") {
+    items = items.filter((item) => item.status === statusFilter);
+  }
+  if (qFilter) {
+    items = items.filter((item) => {
+      const hay = `${item.title} ${item.description} ${item.category} ${item.car_title || ""} ${item.slug}`.toLowerCase();
+      return hay.includes(qFilter);
+    });
+  }
+  items.sort((a, b) => {
+    const aTime = Date.parse(a.published_at || a.created_at) || 0;
+    const bTime = Date.parse(b.published_at || b.created_at) || 0;
+    return sortOrder === "oldest" ? aTime - bTime : bTime - aTime;
+  });
+  return { ok: true, videos: items };
+}
+async function createAdminVideoBlogPost(client, rawBody, adminUserId) {
+  const parsedBody = CreateVideoSchema.safeParse(rawBody);
+  if (!parsedBody.success) {
+    return {
+      statusCode: 400,
+      error: parsedBody.error.issues[0]?.message || "Invalid video payload."
+    };
+  }
+  const input = parsedBody.data;
+  if (containsUnsafeMarkup(input.title) || containsUnsafeMarkup(input.description) || containsUnsafeMarkup(input.category)) {
+    return { statusCode: 400, error: "HTML tags or unsafe script markup are not allowed." };
+  }
+  const parsedLink = parseVideoBlogUrl(input.video_url);
+  if (!parsedLink) {
+    return {
+      statusCode: 400,
+      error: "Video link must be a valid YouTube or Vimeo URL (raw iframe or script markup is not allowed)."
+    };
+  }
+  const rawThumb = (input.thumbnail_url || "").trim();
+  let customThumb = null;
+  if (rawThumb) {
+    customThumb = validateVideoThumbnailUrl(rawThumb);
+    if (!customThumb) {
+      return { statusCode: 400, error: "Custom thumbnail URL must be a valid public HTTPS image URL." };
+    }
+  }
+  const carId = input.car_id && input.car_id.trim() ? input.car_id.trim() : null;
+  if (carId && !UUID_REGEX3.test(carId)) {
+    return { statusCode: 400, error: "Invalid associated vehicle ID format." };
+  }
+  const normalizedStatus = normalizeVideoStatus(input.status);
+  let publishedAt = normalizeIsoTimestamp(input.published_at);
+  if (normalizedStatus === "published" && !publishedAt) {
+    publishedAt = (/* @__PURE__ */ new Date()).toISOString();
+  }
+  if (input.published_at && !publishedAt) {
+    return { statusCode: 400, error: "Publication date is invalid." };
+  }
+  const id = crypto13.randomUUID();
+  const slug = await generateUniqueVideoSlug(client, input.title);
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const finalThumb = customThumb || parsedLink.defaultThumbnailUrl;
+  if (carId && input.is_primary) {
+    await client.from("car_media").update({ is_primary: false }).eq("car_id", carId);
+  }
+  const insertPayload = {
+    id,
+    slug,
+    car_id: carId,
+    media_type: parsedLink.provider === "vimeo" ? "vimeo_video" : "youtube_video",
+    video_type: mapCategoryToLegacyVideoType(input.category),
+    category: input.category,
+    title: input.title,
+    description: input.description,
+    video_url: parsedLink.canonicalUrl,
+    video_provider: parsedLink.provider,
+    embed_url: parsedLink.embedUrl,
+    thumbnail_url: finalThumb,
+    youtube_url: parsedLink.canonicalUrl,
+    youtube_video_id: parsedLink.provider === "youtube" ? parsedLink.videoId : `vimeo:${parsedLink.videoId}`,
+    youtube_thumbnail_url: finalThumb,
+    status: normalizedStatus,
+    published_at: publishedAt,
+    is_featured: Boolean(input.is_featured),
+    is_primary: Boolean(carId ? input.is_primary : false),
+    sort_order: 1,
+    duration: input.duration || null,
+    presenter: input.presenter || "MANIFOLD Editorial",
+    created_by: adminUserId || null,
+    updated_by: adminUserId || null,
+    created_at: nowIso,
+    updated_at: nowIso
+  };
+  const { data, error } = await persistCarMediaWrite(client, "insert", insertPayload);
+  if (error || !data) {
+    return {
+      statusCode: 500,
+      error: error?.message || "Failed to save video post."
+    };
+  }
+  return {
+    statusCode: 201,
+    video: mapRowToVideoBlogDto(data)
+  };
+}
+async function updateAdminVideoBlogPost(client, id, rawBody, adminUserId) {
+  const trimmedId = (id || "").trim();
+  if (!trimmedId) {
+    return { statusCode: 400, error: "Video ID is required." };
+  }
+  const parsedBody = UpdateVideoSchema.safeParse(rawBody);
+  if (!parsedBody.success) {
+    return {
+      statusCode: 400,
+      error: parsedBody.error.issues[0]?.message || "Invalid video update payload."
+    };
+  }
+  const { data: existing, error: fetchErr } = await client.from("car_media").select("*").eq("id", trimmedId).maybeSingle();
+  if (fetchErr) {
+    return { statusCode: 500, error: fetchErr.message || "Failed to look up video record." };
+  }
+  if (!existing) {
+    return { statusCode: 404, error: "Video post not found." };
+  }
+  const input = parsedBody.data;
+  if (input.title && containsUnsafeMarkup(input.title) || input.description && containsUnsafeMarkup(input.description) || input.category && containsUnsafeMarkup(input.category)) {
+    return { statusCode: 400, error: "HTML tags or unsafe script markup are not allowed." };
+  }
+  const updatePayload = {
+    updated_at: (/* @__PURE__ */ new Date()).toISOString(),
+    updated_by: adminUserId || null
+  };
+  if (input.title !== void 0) {
+    updatePayload.title = input.title;
+    if (!existing.slug) {
+      updatePayload.slug = await generateUniqueVideoSlug(client, input.title, trimmedId);
+    }
+  }
+  if (input.description !== void 0) {
+    updatePayload.description = input.description;
+  }
+  if (input.category !== void 0) {
+    updatePayload.category = input.category;
+    updatePayload.video_type = mapCategoryToLegacyVideoType(input.category);
+  }
+  let parsedLink = null;
+  if (input.video_url !== void 0) {
+    parsedLink = parseVideoBlogUrl(input.video_url);
+    if (!parsedLink) {
+      return {
+        statusCode: 400,
+        error: "Video link must be a valid YouTube or Vimeo URL (raw iframe or script markup is not allowed)."
+      };
+    }
+    updatePayload.video_url = parsedLink.canonicalUrl;
+    updatePayload.video_provider = parsedLink.provider;
+    updatePayload.embed_url = parsedLink.embedUrl;
+    updatePayload.media_type = parsedLink.provider === "vimeo" ? "vimeo_video" : "youtube_video";
+    updatePayload.youtube_url = parsedLink.canonicalUrl;
+    updatePayload.youtube_video_id = parsedLink.provider === "youtube" ? parsedLink.videoId : `vimeo:${parsedLink.videoId}`;
+  }
+  if (input.thumbnail_url !== void 0) {
+    const rawThumb = (input.thumbnail_url || "").trim();
+    if (rawThumb) {
+      const validThumb = validateVideoThumbnailUrl(rawThumb);
+      if (!validThumb) {
+        return {
+          statusCode: 400,
+          error: "Custom thumbnail URL must be a valid public HTTPS image URL."
+        };
+      }
+      updatePayload.thumbnail_url = validThumb;
+      updatePayload.youtube_thumbnail_url = validThumb;
+    } else if (parsedLink) {
+      updatePayload.thumbnail_url = parsedLink.defaultThumbnailUrl;
+      updatePayload.youtube_thumbnail_url = parsedLink.defaultThumbnailUrl;
+    } else {
+      const existingParsed = parseVideoBlogUrl(existing.video_url || existing.youtube_url);
+      if (existingParsed) {
+        updatePayload.thumbnail_url = existingParsed.defaultThumbnailUrl;
+        updatePayload.youtube_thumbnail_url = existingParsed.defaultThumbnailUrl;
+      }
+    }
+  } else if (parsedLink && !existing.thumbnail_url) {
+    updatePayload.thumbnail_url = parsedLink.defaultThumbnailUrl;
+    updatePayload.youtube_thumbnail_url = parsedLink.defaultThumbnailUrl;
+  }
+  if (input.car_id !== void 0) {
+    const carId = input.car_id && input.car_id.trim() ? input.car_id.trim() : null;
+    if (carId && !UUID_REGEX3.test(carId)) {
+      return { statusCode: 400, error: "Invalid associated vehicle ID format." };
+    }
+    updatePayload.car_id = carId;
+  }
+  const nextCarId = updatePayload.car_id !== void 0 ? updatePayload.car_id : existing.car_id;
+  if (nextCarId && input.is_primary) {
+    await client.from("car_media").update({ is_primary: false }).eq("car_id", nextCarId).neq("id", trimmedId);
+  }
+  if (input.is_primary !== void 0) {
+    updatePayload.is_primary = Boolean(nextCarId ? input.is_primary : false);
+  }
+  if (input.is_featured !== void 0) {
+    updatePayload.is_featured = Boolean(input.is_featured);
+  }
+  if (input.duration !== void 0) {
+    updatePayload.duration = input.duration || null;
+  }
+  if (input.presenter !== void 0) {
+    updatePayload.presenter = input.presenter || null;
+  }
+  if (input.published_at !== void 0) {
+    if (input.published_at === null || input.published_at.trim() === "") {
+      updatePayload.published_at = null;
+    } else {
+      const iso = normalizeIsoTimestamp(input.published_at);
+      if (!iso) {
+        return { statusCode: 400, error: "Publication date is invalid." };
+      }
+      updatePayload.published_at = iso;
+    }
+  }
+  if (input.status !== void 0) {
+    const nextStatus = normalizeVideoStatus(input.status);
+    updatePayload.status = nextStatus;
+    if (nextStatus === "published" && updatePayload.published_at === void 0 && !existing.published_at) {
+      updatePayload.published_at = (/* @__PURE__ */ new Date()).toISOString();
+    }
+  }
+  const { data, error } = await persistCarMediaWrite(client, "update", updatePayload, trimmedId);
+  if (error || !data) {
+    return {
+      statusCode: 500,
+      error: error?.message || "Failed to update video post."
+    };
+  }
+  return {
+    statusCode: 200,
+    video: mapRowToVideoBlogDto(data)
+  };
+}
+async function deleteAdminVideoBlogPost(client, id) {
+  const trimmedId = (id || "").trim();
+  if (!trimmedId) {
+    return { statusCode: 400, error: "Video ID is required." };
+  }
+  const { data: existing, error: lookupError } = await client.from("car_media").select("id").eq("id", trimmedId).maybeSingle();
+  if (lookupError) {
+    return { statusCode: 500, error: lookupError.message || "Failed to look up video post." };
+  }
+  if (!existing) {
+    return { statusCode: 404, error: "Video post not found." };
+  }
+  const { error } = await client.from("car_media").delete().eq("id", trimmedId);
+  if (error) {
+    return { statusCode: 500, error: error.message || "Failed to delete video post." };
+  }
+  return { statusCode: 200 };
+}
+var publicRouter = Router14();
+publicRouter.get("/", standardApiLimiter, async (req, res) => {
+  const client = getSupabaseAdminClient() ?? getSupabaseClient();
+  if (!client) {
+    res.status(503).json({ error: "Database connection unavailable." });
+    return;
+  }
+  const result = await listPublicVideoBlogPosts(client, {
+    limit: typeof req.query.limit === "string" ? Number(req.query.limit) : 12,
+    offset: typeof req.query.offset === "string" ? Number(req.query.offset) : 0,
+    category: typeof req.query.category === "string" ? req.query.category : void 0,
+    q: typeof req.query.q === "string" ? req.query.q : void 0
+  });
+  if (!result.ok) {
+    res.status(500).json({ error: result.error || "Failed to fetch published videos." });
+    return;
+  }
+  res.status(200).json({
+    videos: result.videos,
+    total: result.total,
+    hasMore: result.hasMore,
+    categories: result.categories
+  });
+});
+publicRouter.get("/:slug", standardApiLimiter, async (req, res) => {
+  const client = getSupabaseAdminClient() ?? getSupabaseClient();
+  if (!client) {
+    res.status(503).json({ error: "Database connection unavailable." });
+    return;
+  }
+  const result = await getPublicVideoBlogPostBySlug(client, String(req.params.slug || ""));
+  if (!result.ok) {
+    res.status(500).json({ error: result.error || "Failed to load video post." });
+    return;
+  }
+  if (result.notFound || !result.video) {
+    res.status(404).json({ error: "Video not found or unavailable." });
+    return;
+  }
+  res.status(200).json({
+    video: result.video,
+    relatedVideos: result.relatedVideos
+  });
+});
+var adminRouter = Router14();
+adminRouter.use(requireAdmin);
+adminRouter.get("/", standardApiLimiter, async (req, res) => {
+  const client = getSupabaseAdminClient() ?? req.auth?.supabase;
+  if (!client) {
+    res.status(503).json({ error: "Database connection unavailable." });
+    return;
+  }
+  const result = await listAdminVideoBlogPosts(client, {
+    status: typeof req.query.status === "string" ? req.query.status : "all",
+    scope: typeof req.query.scope === "string" ? req.query.scope : "all",
+    q: typeof req.query.q === "string" ? req.query.q : void 0,
+    sort: req.query.sort === "oldest" ? "oldest" : "newest"
+  });
+  if (!result.ok) {
+    res.status(500).json({ error: result.error || "Failed to load admin videos." });
+    return;
+  }
+  res.status(200).json({ videos: result.videos });
+});
+adminRouter.post("/", standardApiLimiter, async (req, res) => {
+  const client = getSupabaseAdminClient() ?? req.auth?.supabase;
+  if (!client) {
+    res.status(503).json({ error: "Database connection unavailable." });
+    return;
+  }
+  const result = await createAdminVideoBlogPost(client, req.body, req.auth?.user?.id);
+  if (result.statusCode !== 201 || !result.video) {
+    res.status(result.statusCode).json({ error: result.error || "Failed to create video." });
+    return;
+  }
+  res.status(201).json({ video: result.video });
+});
+adminRouter.patch("/:id", standardApiLimiter, async (req, res) => {
+  const client = getSupabaseAdminClient() ?? req.auth?.supabase;
+  if (!client) {
+    res.status(503).json({ error: "Database connection unavailable." });
+    return;
+  }
+  const result = await updateAdminVideoBlogPost(
+    client,
+    String(req.params.id || ""),
+    req.body,
+    req.auth?.user?.id
+  );
+  if (result.statusCode !== 200 || !result.video) {
+    res.status(result.statusCode).json({ error: result.error || "Failed to update video." });
+    return;
+  }
+  res.status(200).json({ video: result.video });
+});
+adminRouter.delete("/:id", standardApiLimiter, async (req, res) => {
+  const client = getSupabaseAdminClient() ?? req.auth?.supabase;
+  if (!client) {
+    res.status(503).json({ error: "Database connection unavailable." });
+    return;
+  }
+  const result = await deleteAdminVideoBlogPost(client, String(req.params.id || ""));
+  if (result.statusCode !== 200) {
+    res.status(result.statusCode).json({ error: result.error || "Failed to delete video." });
+    return;
+  }
+  res.status(200).json({ success: true });
+});
+var publicVideosRouter = publicRouter;
+var adminVideosRouter = adminRouter;
+
 // server/routes/seo.ts
 init_env();
 init_supabaseServer();
-import { Router as Router14 } from "express";
+import { Router as Router15 } from "express";
 import fs2 from "node:fs";
 import path2 from "node:path";
 
@@ -15438,6 +16506,7 @@ var KNOWN_PUBLIC_EXACT = /* @__PURE__ */ new Set([
   "/dealers",
   "/car-hunt",
   "/reviews",
+  "/video-blog",
   "/sell-a-car",
   "/services",
   "/about",
@@ -15457,6 +16526,7 @@ var RESERVED_ROOT_SEGMENTS = /* @__PURE__ */ new Set([
   "world",
   "car-hunt",
   "reviews",
+  "video-blog",
   "sell-a-car",
   "services",
   "about",
@@ -15653,6 +16723,33 @@ function parseManifoldRoute(rawInput) {
       dealerEditingCarId: null
     };
   }
+  if (pathname.startsWith("/video-blog/")) {
+    const videoSlug = pathname.slice("/video-blog/".length).trim();
+    if (videoSlug && !videoSlug.includes("/")) {
+      return {
+        normalizedRoute: "/video-blog/:slug",
+        pathname,
+        queryString,
+        scope: "public",
+        isKnownRoute: true,
+        slug: decodeURIComponent(videoSlug),
+        dealerSlug: null,
+        editingCarId: null,
+        dealerEditingCarId: null
+      };
+    }
+    return {
+      normalizedRoute: pathname,
+      pathname,
+      queryString,
+      scope: "public",
+      isKnownRoute: false,
+      slug: null,
+      dealerSlug: null,
+      editingCarId: null,
+      dealerEditingCarId: null
+    };
+  }
   if (KNOWN_PUBLIC_EXACT.has(pathname)) {
     const canonical = pathname === "/" || pathname === "/marketplace" ? "/car-marketplace" : pathname === "/world" ? "/3d-world" : pathname;
     return {
@@ -15780,7 +16877,11 @@ function buildVehicleDetailSeo(car, supabaseUrl) {
     0,
     160
   );
-  const rawImages = [car.gallery_image_1_url, car.gallery_image_2_url].map((u) => (u || "").trim()).filter((u) => u && isApprovedVehicleImageUrl(u, supabaseUrl || null));
+  const rawImages = Array.from(
+    new Set(
+      [car.gallery_image_1_url, car.gallery_image_2_url, ...car.additional_images || []].map((u) => (u || "").trim()).filter((u) => u && isApprovedVehicleImageUrl(u, supabaseUrl || null))
+    )
+  ).slice(0, 8);
   const ogImage = rawImages[0] || DEFAULT_OG_IMAGE_URL;
   const upperStatus = String(car.status || "").trim().toUpperCase();
   const isSold = upperStatus === "SOLD";
@@ -16067,6 +17168,26 @@ function getStaticRouteSeo(normalizedRoute, queryString = "") {
       ]
     };
   }
+  if (normalizedRoute === "/video-blog") {
+    const url = buildCanonicalUrl("/video-blog");
+    const title = "Manifold Cars | Car Video Blog";
+    const description = "Watch car reviews, vehicle walkarounds, buying guides and automotive videos on MANIFOLD. Explore cars and learn more before making your next vehicle purchase.";
+    return {
+      title,
+      description,
+      canonicalUrl: url,
+      robots: "index, follow",
+      ogType: "website",
+      ogImage: DEFAULT_OG_IMAGE_URL,
+      jsonLd: [
+        buildWebPageSchema({ name: title, description, url }),
+        buildBreadcrumbListSchema([
+          { name: "Home", url: buildCanonicalUrl("/car-marketplace") },
+          { name: "Car Video Blog", url }
+        ])
+      ]
+    };
+  }
   if (normalizedRoute === "/car-hunt") {
     const url = buildCanonicalUrl("/car-hunt");
     const title = "MANIFOLD Car Hunt | Source Verified Cars in Nigeria";
@@ -16200,6 +17321,74 @@ function getStaticRouteSeo(normalizedRoute, queryString = "") {
     jsonLd: []
   };
 }
+function buildVideoBlogDetailSeo(video) {
+  const canonicalUrl = buildCanonicalUrl(`/video-blog/${encodeURIComponent(video.slug)}`);
+  const title = `${video.title} | Car Video Blog | MANIFOLD`;
+  const description = (video.description || "").trim().slice(0, 160) || "Watch this automotive video review and buying guide on the MANIFOLD Car Video Blog.";
+  const ogImage = (video.thumbnail_url || "").trim() || DEFAULT_OG_IMAGE_URL;
+  const uploadDate = video.published_at || video.updated_at || (/* @__PURE__ */ new Date()).toISOString();
+  const videoObjectSchema = {
+    "@context": "https://schema.org",
+    "@type": "VideoObject",
+    name: video.title,
+    description,
+    thumbnailUrl: [ogImage],
+    uploadDate,
+    embedUrl: video.embed_url,
+    url: canonicalUrl,
+    publisher: {
+      "@type": "Organization",
+      name: "MANIFOLD",
+      logo: {
+        "@type": "ImageObject",
+        url: ORGANIZATION_LOGO_URL
+      }
+    }
+  };
+  const blogPostingSchema = {
+    "@context": "https://schema.org",
+    "@type": "BlogPosting",
+    headline: video.title,
+    description,
+    image: ogImage,
+    url: canonicalUrl,
+    mainEntityOfPage: canonicalUrl,
+    datePublished: uploadDate,
+    dateModified: video.updated_at || uploadDate,
+    articleSection: video.category || "Car Review",
+    author: {
+      "@type": "Organization",
+      name: "MANIFOLD"
+    },
+    publisher: {
+      "@type": "Organization",
+      name: "MANIFOLD",
+      logo: {
+        "@type": "ImageObject",
+        url: ORGANIZATION_LOGO_URL
+      }
+    }
+  };
+  const breadcrumbs = buildBreadcrumbListSchema([
+    { name: "Home", url: buildCanonicalUrl("/car-marketplace") },
+    { name: "Car Video Blog", url: buildCanonicalUrl("/video-blog") },
+    { name: video.title, url: canonicalUrl }
+  ]);
+  return {
+    title,
+    description,
+    canonicalUrl,
+    robots: "index, follow",
+    ogType: "article",
+    ogImage,
+    jsonLd: [
+      videoObjectSchema,
+      blogPostingSchema,
+      breadcrumbs,
+      buildWebPageSchema({ name: title, description, url: canonicalUrl })
+    ]
+  };
+}
 
 // server/routes/seo.ts
 var SITEMAP_SPLIT_THRESHOLD = 4e4;
@@ -16207,6 +17396,7 @@ var STATIC_SITEMAP_ROUTES = [
   { path: "/car-marketplace", changefreq: "daily", priority: "1.0" },
   { path: "/cars", changefreq: "daily", priority: "0.9" },
   { path: "/dealers", changefreq: "daily", priority: "0.8" },
+  { path: "/video-blog", changefreq: "daily", priority: "0.8" },
   { path: "/reviews", changefreq: "weekly", priority: "0.7" },
   { path: "/car-hunt", changefreq: "weekly", priority: "0.7" },
   { path: "/sell-a-car", changefreq: "weekly", priority: "0.7" },
@@ -16316,12 +17506,30 @@ function generateSitemapXml(params) {
       priority: "0.7"
     });
   }
+  const seenVideoPaths = /* @__PURE__ */ new Set();
+  const videoItems = [];
+  for (const video of params.videos || []) {
+    const rawSlug = String(video?.slug || "").trim();
+    if (!rawSlug) continue;
+    const pathUrl = `/video-blog/${encodeURIComponent(rawSlug)}`;
+    if (seenVideoPaths.has(pathUrl)) continue;
+    seenVideoPaths.add(pathUrl);
+    videoItems.push({
+      loc: `${base}${pathUrl}`,
+      lastmod: formatValidLastMod(video.updated_at || video.published_at),
+      changefreq: "weekly",
+      priority: "0.7"
+    });
+  }
   const section = (params.section || "").trim().toLowerCase();
   if (section === "static") {
     return { xml: renderUrlSetXml(staticItems), found: true, urlCount: staticItems.length };
   }
   if (section === "dealers") {
     return { xml: renderUrlSetXml(dealerItems), found: true, urlCount: dealerItems.length };
+  }
+  if (section === "videos") {
+    return { xml: renderUrlSetXml(videoItems), found: true, urlCount: videoItems.length };
   }
   if (section.startsWith("cars-")) {
     const pageNum = Number(section.slice("cars-".length));
@@ -16338,11 +17546,12 @@ function generateSitemapXml(params) {
   if (section) {
     return { xml: "", found: false, urlCount: 0 };
   }
-  const allItems = [...staticItems, ...carItems, ...dealerItems];
+  const allItems = [...staticItems, ...carItems, ...dealerItems, ...videoItems];
   if (allItems.length > splitThreshold) {
     const childSitemaps = [
       `${base}/sitemap-static.xml`,
-      ...dealerItems.length > 0 ? [`${base}/sitemap-dealers.xml`] : []
+      ...dealerItems.length > 0 ? [`${base}/sitemap-dealers.xml`] : [],
+      ...videoItems.length > 0 ? [`${base}/sitemap-videos.xml`] : []
     ];
     const totalCarChunks = Math.max(1, Math.ceil(carItems.length / splitThreshold));
     for (let i = 1; i <= totalCarChunks; i += 1) {
@@ -16403,11 +17612,18 @@ function mapServerRowToVehicleSeoInput(row) {
   const dealer = row?.dealers || null;
   let gallery1 = row?.gallery_image_1_url || null;
   let gallery2 = row?.gallery_image_2_url || null;
+  let additionalImages = [];
   if (Array.isArray(row?.car_images) && row.car_images.length > 0) {
-    const img1 = row.car_images.find((img) => img.position === 1);
-    const img2 = row.car_images.find((img) => img.position === 2);
-    if (img1?.image_url) gallery1 = img1.image_url;
-    if (img2?.image_url) gallery2 = img2.image_url;
+    const sorted = [...row.car_images].sort((a, b) => {
+      if (Boolean(a?.is_primary) !== Boolean(b?.is_primary)) {
+        return a?.is_primary ? -1 : 1;
+      }
+      return (Number(a?.position) || 999) - (Number(b?.position) || 999);
+    });
+    const urls = sorted.map((img) => String(img?.image_url || "").trim()).filter(Boolean);
+    if (urls[0]) gallery1 = urls[0];
+    if (urls[1]) gallery2 = urls[1];
+    additionalImages = urls.slice(2, 8);
   }
   return {
     id: String(row.id),
@@ -16430,6 +17646,7 @@ function mapServerRowToVehicleSeoInput(row) {
     description: row.description || void 0,
     gallery_image_1_url: gallery1,
     gallery_image_2_url: gallery2,
+    additional_images: additionalImages,
     dealer: dealer ? {
       name: String(dealer.business_name || dealer.name || ""),
       city: dealer.city || void 0,
@@ -16495,6 +17712,7 @@ function buildSemanticNavLinksHtml() {
     '<a href="/car-marketplace">Home</a>',
     '<a href="/cars">Marketplace</a>',
     '<a href="/dealers">Verified Dealers</a>',
+    '<a href="/video-blog">Car Video Blog</a>',
     '<a href="/reviews">Reviews &amp; Guides</a>',
     '<a href="/car-hunt">Car Hunt</a>',
     '<a href="/sell-a-car">Sell a Car</a>',
@@ -16761,6 +17979,40 @@ async function resolveSeoAndHtmlForRequest(rawUrl, baseHtml) {
       seo: fallbackDealerSeo
     };
   }
+  if (parsed.normalizedRoute === "/video-blog/:slug" && parsed.slug) {
+    if (client) {
+      const videoRes = await getPublicVideoBlogPostBySlug(client, parsed.slug);
+      if (videoRes.notFound || !videoRes.video) {
+        const notFoundSeo = getStaticRouteSeo("/404");
+        const html3 = injectSeoIntoHtml(
+          baseHtml,
+          notFoundSeo,
+          buildSemanticPageSummaryHtml({
+            heading: "Video Not Found",
+            description: "The requested video blog episode could not be found on MANIFOLD."
+          })
+        );
+        return { status: 404, html: html3, seo: notFoundSeo };
+      }
+      const videoSeo = buildVideoBlogDetailSeo(videoRes.video);
+      const html2 = injectSeoIntoHtml(
+        baseHtml,
+        videoSeo,
+        buildSemanticPageSummaryHtml({
+          heading: videoRes.video.title,
+          description: videoRes.video.description,
+          extraHtml: `<p>Category: ${escapeHtml(videoRes.video.category)} \xB7 <a href="/video-blog">All Car Video Blog Episodes</a> \xB7 <a href="/cars">Browse Verified Cars</a></p>`
+        })
+      );
+      return { status: 200, html: html2, seo: videoSeo };
+    }
+    const fallbackVideoSeo = getStaticRouteSeo("/video-blog");
+    return {
+      status: 200,
+      html: injectSeoIntoHtml(baseHtml, fallbackVideoSeo),
+      seo: fallbackVideoSeo
+    };
+  }
   const seo = getStaticRouteSeo(parsed.normalizedRoute, parsed.queryString);
   const matchedGuide = getSeoGuideMetaBySlug(parsed.normalizedRoute);
   if (matchedGuide) {
@@ -16789,6 +18041,7 @@ async function resolveSeoAndHtmlForRequest(rawUrl, baseHtml) {
     "/car-marketplace": "Find the right car. With confidence.",
     "/cars": "Verified Cars for Sale in Nigeria",
     "/dealers": "Verified Car Dealers in Nigeria",
+    "/video-blog": "Car Video Blog | MANIFOLD",
     "/reviews": "Real Car Reviews & Nigerian Buying Guides",
     "/car-hunt": "MANIFOLD Car Hunt Sourcing Concierge",
     "/sell-a-car": "Sell Your Car in Nigeria with MANIFOLD",
@@ -16831,11 +18084,12 @@ async function handleRobotsTxt(_req, res) {
 async function fetchSitemapEntities() {
   const client = getSupabaseAdminClient() ?? getSupabaseClient();
   if (!client) {
-    return { cars: [], dealers: [] };
+    return { cars: [], dealers: [], videos: [] };
   }
-  const [carsSettled, dealersSettled] = await Promise.allSettled([
+  const [carsSettled, dealersSettled, videosSettled] = await Promise.allSettled([
     fetchPublicCarsFromSupabase(client),
-    fetchPublicDealersForSeo(client)
+    fetchPublicDealersForSeo(client),
+    listPublicVideoBlogPosts(client, { limit: 50, offset: 0 })
   ]);
   const cars = carsSettled.status === "fulfilled" && carsSettled.value.ok ? carsSettled.value.cars.map((c) => ({
     id: String(c.id),
@@ -16854,21 +18108,28 @@ async function fetchSitemapEntities() {
     dealer_status: d.dealer_status,
     joined_year: d.joined_year
   })) : [];
-  return { cars, dealers };
+  const videos = videosSettled.status === "fulfilled" && videosSettled.value.ok ? videosSettled.value.videos.map((v) => ({
+    id: v.id,
+    slug: v.slug,
+    published_at: v.published_at,
+    updated_at: v.updated_at
+  })) : [];
+  return { cars, dealers, videos };
 }
 async function handleSitemapXml(_req, res) {
-  const { cars, dealers } = await fetchSitemapEntities();
-  const result = generateSitemapXml({ cars, dealers, siteUrl: CANONICAL_SITE_URL });
+  const { cars, dealers, videos } = await fetchSitemapEntities();
+  const result = generateSitemapXml({ cars, dealers, videos, siteUrl: CANONICAL_SITE_URL });
   res.setHeader("Content-Type", "application/xml; charset=utf-8");
   res.setHeader("Cache-Control", "public, max-age=300, s-maxage=900");
   res.status(200).send(result.xml);
 }
 async function handleSitemapSectionXml(req, res) {
   const section = String(req.params.section || "").trim();
-  const { cars, dealers } = await fetchSitemapEntities();
+  const { cars, dealers, videos } = await fetchSitemapEntities();
   const result = generateSitemapXml({
     cars,
     dealers,
+    videos,
     siteUrl: CANONICAL_SITE_URL,
     section
   });
@@ -16880,7 +18141,7 @@ async function handleSitemapSectionXml(req, res) {
   res.setHeader("Cache-Control", "public, max-age=300, s-maxage=900");
   res.status(200).send(result.xml);
 }
-var router9 = Router14();
+var router9 = Router15();
 router9.get("/robots.txt", standardApiLimiter, handleRobotsTxt);
 router9.get("/sitemap.xml", standardApiLimiter, handleSitemapXml);
 router9.get("/sitemap-:section.xml", standardApiLimiter, handleSitemapSectionXml);
@@ -16934,6 +18195,8 @@ function createApp() {
   app2.use("/api/admin/cars", adminCarsRouter);
   app2.use("/api/admin/negotiations", adminNegotiationsRouter);
   app2.use("/api/admin/subscriptions", adminSubscriptionsRouter);
+  app2.use("/api/admin/videos", adminVideosRouter);
+  app2.use("/api/videos", publicVideosRouter);
   app2.use("/api/negotiations", negotiationsRouter);
   app2.use("/api/sales", salesRouter);
   app2.use("/api/inquiries", inquiriesRouter);

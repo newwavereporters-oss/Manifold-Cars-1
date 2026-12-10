@@ -1,4 +1,4 @@
-import { extractYouTubeVideoId, getYouTubeFallbackThumbnailUrl } from './youtube';
+import { extractYouTubeVideoId, getYouTubeFallbackThumbnailUrl } from './youtube.js';
 
 export const DEALER_MARKETING_WHATSAPP_NUMBER = '+2348169664607';
 export const DEALER_MARKETING_WHATSAPP_URL =
@@ -65,6 +65,16 @@ export function buildVehicleModelTitle(make?: string | null, model?: string | nu
 
 export type CarVideoAvailability = 'available' | 'missing';
 
+export const MAX_VEHICLE_IMAGES = 8;
+
+export interface CarImageRecordLike {
+  id?: string | null;
+  image_url?: string | null;
+  storage_path?: string | null;
+  position?: number | null;
+  is_primary?: boolean | null;
+}
+
 export interface CarMediaLike {
   video?: {
     youtube_video_id?: string | null;
@@ -77,6 +87,57 @@ export interface CarMediaLike {
   youtube_thumbnail_url?: string | null;
   gallery_image_1_url?: string | null;
   gallery_image_2_url?: string | null;
+  additional_images?: Array<string | null | undefined> | null;
+  images?: Array<string | null | undefined> | null;
+  car_images?: CarImageRecordLike[] | null;
+}
+
+export function sortCarImageRecords<T extends CarImageRecordLike>(rows?: T[] | null): T[] {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  return [...rows].sort((a, b) => {
+    const posA = typeof a?.position === 'number' && Number.isFinite(a.position) ? a.position : Number.MAX_SAFE_INTEGER;
+    const posB = typeof b?.position === 'number' && Number.isFinite(b.position) ? b.position : Number.MAX_SAFE_INTEGER;
+    if (posA !== posB) return posA - posB;
+    const primA = a?.is_primary ? 0 : 1;
+    const primB = b?.is_primary ? 0 : 1;
+    return primA - primB;
+  });
+}
+
+export function getOrderedVehicleImages(
+  car?: Pick<
+    CarMediaLike,
+    'images' | 'gallery_image_1_url' | 'gallery_image_2_url' | 'additional_images' | 'car_images'
+  > | null,
+  maxImages = MAX_VEHICLE_IMAGES
+): string[] {
+  if (!car) return [];
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+
+  const pushUrl = (raw?: string | null) => {
+    const clean = typeof raw === 'string' ? raw.trim() : '';
+    if (!clean || seen.has(clean)) return;
+    if (ordered.length >= maxImages) return;
+    seen.add(clean);
+    ordered.push(clean);
+  };
+
+  const sortedRecords = sortCarImageRecords(car.car_images);
+  sortedRecords.forEach((item) => pushUrl(item?.image_url));
+
+  if (Array.isArray(car.images)) {
+    car.images.forEach((url) => pushUrl(url));
+  }
+
+  pushUrl(car.gallery_image_1_url);
+  pushUrl(car.gallery_image_2_url);
+
+  if (Array.isArray(car.additional_images)) {
+    car.additional_images.forEach((url) => pushUrl(url));
+  }
+
+  return ordered;
 }
 
 export function resolveCarYouTubeVideoId(car?: CarMediaLike | null): string {
@@ -103,5 +164,5 @@ export function getCarCardPrimaryImage(car?: CarMediaLike | null): string {
       getYouTubeFallbackThumbnailUrl(videoId)
     );
   }
-  return (car.gallery_image_1_url || car.gallery_image_2_url || '').trim();
+  return getOrderedVehicleImages(car)[0] || '';
 }

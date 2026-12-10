@@ -83,6 +83,7 @@ export interface Car {
   gallery_image_1_url: string;
   gallery_image_2_url: string;
   additional_images?: string[];
+  images?: string[];
 
   // Verification & Dealer (MANIFOLD manages the enquiry - dealer phone NOT exposed)
   verification: VehicleVerification;

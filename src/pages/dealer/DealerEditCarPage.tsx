@@ -24,7 +24,7 @@ import { modelService } from '../../services/modelService';
 import { categoryService } from '../../services/categoryService';
 import { carService } from '../../services/carService';
 import { extractYouTubeVideoId } from '../../utils/youtube';
-import { buildVehicleModelTitle, generateUuid, normalizeVehicleCondition } from '../../utils/carMedia';
+import { buildVehicleModelTitle, generateUuid, getOrderedVehicleImages, normalizeVehicleCondition } from '../../utils/carMedia';
 import { DealerVideoMarketingNotice } from '../../components/dealer/DealerVideoMarketingNotice';
 import { DealerPhotoGallery } from '../../components/dealer/DealerPhotoGallery';
 import {
@@ -124,9 +124,8 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
   const [youtubeTitle, setYoutubeTitle] = useState('');
   const [derivedVideoId, setDerivedVideoId] = useState('');
 
-  // Two Image Gallery
-  const [image1Url, setImage1Url] = useState('');
-  const [image2Url, setImage2Url] = useState('');
+  // Vehicle Photo Gallery (up to 8 photos)
+  const [images, setImages] = useState<string[]>([]);
 
   // Submission & Autosave State
   const [currentStep, setCurrentStep] = useState<number>(1);
@@ -188,8 +187,9 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
       description,
       youtubeUrl,
       youtubeTitle,
-      image1Url,
-      image2Url,
+      image1Url: images[0] || '',
+      image2Url: images[1] || '',
+      images,
     }),
     [
       brandId,
@@ -218,8 +218,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
       description,
       youtubeUrl,
       youtubeTitle,
-      image1Url,
-      image2Url,
+      images,
     ]
   );
 
@@ -411,6 +410,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
           youtubeTitle: '',
           image1Url: car.gallery_image_1_url || '',
           image2Url: car.gallery_image_2_url || '',
+          images: getOrderedVehicleImages(car),
         };
 
         const authUserId = latestSnapshotRef.current.userId || user?.id;
@@ -459,8 +459,13 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
         setDescription(effectivePayload.description);
         setYoutubeUrl(effectivePayload.youtubeUrl || '');
         setYoutubeTitle(effectivePayload.youtubeTitle || '');
-        setImage1Url(effectivePayload.image1Url || '');
-        setImage2Url(effectivePayload.image2Url || '');
+        const restoredImages =
+          Array.isArray(effectivePayload.images) && effectivePayload.images.length > 0
+            ? effectivePayload.images
+            : [effectivePayload.image1Url, effectivePayload.image2Url].filter(
+                (u): u is string => Boolean(u && u.trim())
+              );
+        setImages(restoredImages);
         setCurrentStep(effectiveStep);
 
         let resolvedBrandId = effectivePayload.brandId || '';
@@ -575,25 +580,22 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
   }, [user?.id, dealerAccount?.dealerId, carId, currentStep, buildDraftPayload]);
 
   // Immediate flush when uploaded gallery URLs change after initial hydration
-  const prevMediaUrlsRef = useRef<{ hydrated: boolean; image1Url: string; image2Url: string }>({
+  const prevMediaUrlsRef = useRef<{ hydrated: boolean; serialized: string }>({
     hydrated: false,
-    image1Url: '',
-    image2Url: '',
+    serialized: '',
   });
   useEffect(() => {
+    const serialized = images.join('|');
     if (!hasHydratedDraftRef.current || !user?.id || isPublishingRef.current) {
-      prevMediaUrlsRef.current = { hydrated: false, image1Url, image2Url };
+      prevMediaUrlsRef.current = { hydrated: false, serialized };
       return;
     }
     if (!prevMediaUrlsRef.current.hydrated) {
-      prevMediaUrlsRef.current = { hydrated: true, image1Url, image2Url };
+      prevMediaUrlsRef.current = { hydrated: true, serialized };
       return;
     }
-    if (
-      prevMediaUrlsRef.current.image1Url !== image1Url ||
-      prevMediaUrlsRef.current.image2Url !== image2Url
-    ) {
-      prevMediaUrlsRef.current = { hydrated: true, image1Url, image2Url };
+    if (prevMediaUrlsRef.current.serialized !== serialized) {
+      prevMediaUrlsRef.current = { hydrated: true, serialized };
       void autosaveControllerRef.current.flushNow({
         draftId: draftIdRef.current,
         userId: user.id,
@@ -603,7 +605,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
         payload: buildDraftPayload(),
       });
     }
-  }, [image1Url, image2Url, user?.id, dealerAccount?.dealerId, carId, currentStep, buildDraftPayload]);
+  }, [images, user?.id, dealerAccount?.dealerId, carId, currentStep, buildDraftPayload]);
 
   // Immediate save on tab switch (visibilitychange hidden), pagehide, and reconnect retry
   useEffect(() => {
@@ -730,6 +732,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
       youtubeTitle: '',
       image1Url: originalCar.gallery_image_1_url || '',
       image2Url: originalCar.gallery_image_2_url || '',
+      images: getOrderedVehicleImages(originalCar),
     };
 
     autosaveControllerRef.current.reset();
@@ -761,8 +764,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
     setDescription(baselinePayload.description);
     setYoutubeUrl(baselinePayload.youtubeUrl);
     setYoutubeTitle('');
-    setImage1Url(baselinePayload.image1Url);
-    setImage2Url(baselinePayload.image2Url);
+    setImages(baselinePayload.images || []);
     setCurrentStep(1);
     setRestoredNotice(null);
   }, [carId, originalCar, user?.id]);
@@ -876,8 +878,9 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
       description: description.trim(),
       youtube_url: youtubeUrl.trim() || undefined,
       youtube_title: youtubeTitle.trim() || undefined,
-      gallery_image_1_url: image1Url.trim() || undefined,
-      gallery_image_2_url: image2Url.trim() || undefined,
+      gallery_image_1_url: images[0]?.trim() || undefined,
+      gallery_image_2_url: images[1]?.trim() || undefined,
+      images,
     };
   };
 
@@ -913,7 +916,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
         setSubmitError('The YouTube URL entered is invalid. Clear the field or provide a valid YouTube link.');
         return;
       }
-      if (!image1Url.trim() && !image2Url.trim()) {
+      if (images.length === 0) {
         setSubmitError('Please provide at least one vehicle photo before publishing.');
         return;
       }
@@ -1709,7 +1712,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
             )}
           </div>
 
-          {/* SECTION 6: TWO IMAGE GALLERY */}
+          {/* SECTION 6: VEHICLE PHOTO GALLERY (UP TO 8 PHOTOS) */}
           <div
             ref={(el) => {
               sectionRefs.current[6] = el;
@@ -1723,19 +1726,20 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
               <div className="flex items-center gap-2">
                 <ImageIcon className="w-5 h-5 text-[#EF233C]" />
                 <h2 className="text-sm font-bold uppercase tracking-wider text-gray-900">
-                  6. Two Image Gallery (2 Max)
+                  6. Vehicle Photo Gallery (Up to 8 Photos)
                 </h2>
               </div>
+              <span className="text-[11px] font-extrabold uppercase px-2.5 py-0.5 rounded-full bg-red-100 text-[#EF233C]">
+                {images.length} / 8 Photos
+              </span>
             </div>
 
             <DealerPhotoGallery
               dealerId={dealerAccount?.dealerId || originalCar?.dealer_id || 'dealer'}
               vehicleId={carId}
               mode="edit"
-              image1Url={image1Url}
-              image2Url={image2Url}
-              onChangeImage1={setImage1Url}
-              onChangeImage2={setImage2Url}
+              images={images}
+              onChangeImages={setImages}
               disabled={submitting}
             />
           </div>

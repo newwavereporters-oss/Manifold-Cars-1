@@ -27,9 +27,11 @@ import {
   buildCanonicalUrl,
   buildDealerStorefrontSeo,
   buildVehicleDetailSeo,
+  buildVideoBlogDetailSeo,
   getStaticRouteSeo,
 } from '../../src/utils/seoSchema.js';
 import { SEO_HUB_GUIDES, getSeoGuideMetaBySlug } from '../../src/data/seoHubMeta.js';
+import { getPublicVideoBlogPostBySlug, listPublicVideoBlogPosts } from './videos.js';
 
 export const SITEMAP_SPLIT_THRESHOLD = 40000;
 
@@ -43,6 +45,7 @@ export const STATIC_SITEMAP_ROUTES: StaticSitemapRoute[] = [
   { path: '/car-marketplace', changefreq: 'daily', priority: '1.0' },
   { path: '/cars', changefreq: 'daily', priority: '0.9' },
   { path: '/dealers', changefreq: 'daily', priority: '0.8' },
+  { path: '/video-blog', changefreq: 'daily', priority: '0.8' },
   { path: '/reviews', changefreq: 'weekly', priority: '0.7' },
   { path: '/car-hunt', changefreq: 'weekly', priority: '0.7' },
   { path: '/sell-a-car', changefreq: 'weekly', priority: '0.7' },
@@ -120,6 +123,13 @@ export interface SitemapDealerEntry {
   updated_at?: string | null;
 }
 
+export interface SitemapVideoEntry {
+  id: string;
+  slug: string;
+  published_at?: string | null;
+  updated_at?: string | null;
+}
+
 interface SitemapUrlItem {
   loc: string;
   lastmod?: string | null;
@@ -150,6 +160,7 @@ function renderUrlSetXml(items: SitemapUrlItem[]): string {
 export function generateSitemapXml(params: {
   cars: SitemapCarEntry[];
   dealers: SitemapDealerEntry[];
+  videos?: SitemapVideoEntry[];
   siteUrl?: string;
   section?: string;
   splitThreshold?: number;
@@ -207,12 +218,31 @@ export function generateSitemapXml(params: {
     });
   }
 
+  const seenVideoPaths = new Set<string>();
+  const videoItems: SitemapUrlItem[] = [];
+  for (const video of params.videos || []) {
+    const rawSlug = String(video?.slug || '').trim();
+    if (!rawSlug) continue;
+    const pathUrl = `/video-blog/${encodeURIComponent(rawSlug)}`;
+    if (seenVideoPaths.has(pathUrl)) continue;
+    seenVideoPaths.add(pathUrl);
+    videoItems.push({
+      loc: `${base}${pathUrl}`,
+      lastmod: formatValidLastMod(video.updated_at || video.published_at),
+      changefreq: 'weekly',
+      priority: '0.7',
+    });
+  }
+
   const section = (params.section || '').trim().toLowerCase();
   if (section === 'static') {
     return { xml: renderUrlSetXml(staticItems), found: true, urlCount: staticItems.length };
   }
   if (section === 'dealers') {
     return { xml: renderUrlSetXml(dealerItems), found: true, urlCount: dealerItems.length };
+  }
+  if (section === 'videos') {
+    return { xml: renderUrlSetXml(videoItems), found: true, urlCount: videoItems.length };
   }
   if (section.startsWith('cars-')) {
     const pageNum = Number(section.slice('cars-'.length));
@@ -230,11 +260,12 @@ export function generateSitemapXml(params: {
     return { xml: '', found: false, urlCount: 0 };
   }
 
-  const allItems = [...staticItems, ...carItems, ...dealerItems];
+  const allItems = [...staticItems, ...carItems, ...dealerItems, ...videoItems];
   if (allItems.length > splitThreshold) {
     const childSitemaps: string[] = [
       `${base}/sitemap-static.xml`,
       ...(dealerItems.length > 0 ? [`${base}/sitemap-dealers.xml`] : []),
+      ...(videoItems.length > 0 ? [`${base}/sitemap-videos.xml`] : []),
     ];
     const totalCarChunks = Math.max(1, Math.ceil(carItems.length / splitThreshold));
     for (let i = 1; i <= totalCarChunks; i += 1) {
@@ -323,12 +354,19 @@ function mapServerRowToVehicleSeoInput(row: any): VehicleSeoInput {
   const dealer = row?.dealers || null;
   let gallery1 = row?.gallery_image_1_url || null;
   let gallery2 = row?.gallery_image_2_url || null;
+  let additionalImages: string[] = [];
 
   if (Array.isArray(row?.car_images) && row.car_images.length > 0) {
-    const img1 = row.car_images.find((img: any) => img.position === 1);
-    const img2 = row.car_images.find((img: any) => img.position === 2);
-    if (img1?.image_url) gallery1 = img1.image_url;
-    if (img2?.image_url) gallery2 = img2.image_url;
+    const sorted = [...row.car_images].sort((a: any, b: any) => {
+      if (Boolean(a?.is_primary) !== Boolean(b?.is_primary)) {
+        return a?.is_primary ? -1 : 1;
+      }
+      return (Number(a?.position) || 999) - (Number(b?.position) || 999);
+    });
+    const urls = sorted.map((img: any) => String(img?.image_url || '').trim()).filter(Boolean);
+    if (urls[0]) gallery1 = urls[0];
+    if (urls[1]) gallery2 = urls[1];
+    additionalImages = urls.slice(2, 8);
   }
 
   return {
@@ -352,6 +390,7 @@ function mapServerRowToVehicleSeoInput(row: any): VehicleSeoInput {
     description: row.description || undefined,
     gallery_image_1_url: gallery1,
     gallery_image_2_url: gallery2,
+    additional_images: additionalImages,
     dealer: dealer
       ? {
           name: String(dealer.business_name || dealer.name || ''),
@@ -448,6 +487,7 @@ function buildSemanticNavLinksHtml(): string {
     '<a href="/car-marketplace">Home</a>',
     '<a href="/cars">Marketplace</a>',
     '<a href="/dealers">Verified Dealers</a>',
+    '<a href="/video-blog">Car Video Blog</a>',
     '<a href="/reviews">Reviews &amp; Guides</a>',
     '<a href="/car-hunt">Car Hunt</a>',
     '<a href="/sell-a-car">Sell a Car</a>',
@@ -766,6 +806,44 @@ export async function resolveSeoAndHtmlForRequest(
     };
   }
 
+  // 4B. Dynamic Car Video Blog Detail (/video-blog/:slug)
+  if (parsed.normalizedRoute === '/video-blog/:slug' && parsed.slug) {
+    if (client) {
+      const videoRes = await getPublicVideoBlogPostBySlug(client, parsed.slug);
+      if (videoRes.notFound || !videoRes.video) {
+        const notFoundSeo = getStaticRouteSeo('/404');
+        const html = injectSeoIntoHtml(
+          baseHtml,
+          notFoundSeo,
+          buildSemanticPageSummaryHtml({
+            heading: 'Video Not Found',
+            description: 'The requested video blog episode could not be found on MANIFOLD.',
+          })
+        );
+        return { status: 404, html, seo: notFoundSeo };
+      }
+
+      const videoSeo = buildVideoBlogDetailSeo(videoRes.video);
+      const html = injectSeoIntoHtml(
+        baseHtml,
+        videoSeo,
+        buildSemanticPageSummaryHtml({
+          heading: videoRes.video.title,
+          description: videoRes.video.description,
+          extraHtml: `<p>Category: ${escapeHtml(videoRes.video.category)} · <a href="/video-blog">All Car Video Blog Episodes</a> · <a href="/cars">Browse Verified Cars</a></p>`,
+        })
+      );
+      return { status: 200, html, seo: videoSeo };
+    }
+
+    const fallbackVideoSeo = getStaticRouteSeo('/video-blog');
+    return {
+      status: 200,
+      html: injectSeoIntoHtml(baseHtml, fallbackVideoSeo),
+      seo: fallbackVideoSeo,
+    };
+  }
+
   // 5. Public Static, SEO Hub Guides & Marketplace Routes
   const seo = getStaticRouteSeo(parsed.normalizedRoute, parsed.queryString);
   const matchedGuide = getSeoGuideMetaBySlug(parsed.normalizedRoute);
@@ -808,6 +886,7 @@ export async function resolveSeoAndHtmlForRequest(
     '/car-marketplace': 'Find the right car. With confidence.',
     '/cars': 'Verified Cars for Sale in Nigeria',
     '/dealers': 'Verified Car Dealers in Nigeria',
+    '/video-blog': 'Car Video Blog | MANIFOLD',
     '/reviews': 'Real Car Reviews & Nigerian Buying Guides',
     '/car-hunt': 'MANIFOLD Car Hunt Sourcing Concierge',
     '/sell-a-car': 'Sell Your Car in Nigeria with MANIFOLD',
@@ -857,15 +936,17 @@ export async function handleRobotsTxt(_req: Request, res: Response): Promise<voi
 async function fetchSitemapEntities(): Promise<{
   cars: SitemapCarEntry[];
   dealers: SitemapDealerEntry[];
+  videos: SitemapVideoEntry[];
 }> {
   const client = getSupabaseAdminClient() ?? getSupabaseClient();
   if (!client) {
-    return { cars: [], dealers: [] };
+    return { cars: [], dealers: [], videos: [] };
   }
 
-  const [carsSettled, dealersSettled] = await Promise.allSettled([
+  const [carsSettled, dealersSettled, videosSettled] = await Promise.allSettled([
     fetchPublicCarsFromSupabase(client),
     fetchPublicDealersForSeo(client),
+    listPublicVideoBlogPosts(client, { limit: 50, offset: 0 }),
   ]);
 
   const cars: SitemapCarEntry[] =
@@ -893,12 +974,22 @@ async function fetchSitemapEntities(): Promise<{
         }))
       : [];
 
-  return { cars, dealers };
+  const videos: SitemapVideoEntry[] =
+    videosSettled.status === 'fulfilled' && videosSettled.value.ok
+      ? videosSettled.value.videos.map((v) => ({
+          id: v.id,
+          slug: v.slug,
+          published_at: v.published_at,
+          updated_at: v.updated_at,
+        }))
+      : [];
+
+  return { cars, dealers, videos };
 }
 
 export async function handleSitemapXml(_req: Request, res: Response): Promise<void> {
-  const { cars, dealers } = await fetchSitemapEntities();
-  const result = generateSitemapXml({ cars, dealers, siteUrl: CANONICAL_SITE_URL });
+  const { cars, dealers, videos } = await fetchSitemapEntities();
+  const result = generateSitemapXml({ cars, dealers, videos, siteUrl: CANONICAL_SITE_URL });
   res.setHeader('Content-Type', 'application/xml; charset=utf-8');
   res.setHeader('Cache-Control', 'public, max-age=300, s-maxage=900');
   res.status(200).send(result.xml);
@@ -906,10 +997,11 @@ export async function handleSitemapXml(_req: Request, res: Response): Promise<vo
 
 export async function handleSitemapSectionXml(req: Request, res: Response): Promise<void> {
   const section = String(req.params.section || '').trim();
-  const { cars, dealers } = await fetchSitemapEntities();
+  const { cars, dealers, videos } = await fetchSitemapEntities();
   const result = generateSitemapXml({
     cars,
     dealers,
+    videos,
     siteUrl: CANONICAL_SITE_URL,
     section,
   });

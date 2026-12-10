@@ -3,9 +3,15 @@ import { extractYouTubeVideoId, getYouTubeThumbnailUrl } from '../utils/youtube'
 import {
   buildVehicleModelTitle,
   generateUuid,
+  getOrderedVehicleImages,
+  MAX_VEHICLE_IMAGES,
   normalizeVehicleCondition,
+  sortCarImageRecords,
 } from '../utils/carMedia';
-import { isVerifiedManifoldStorageImageUrl } from '../utils/vehicleImageUrl';
+import {
+  extractVehicleImageStoragePath,
+  isVerifiedManifoldStorageImageUrl,
+} from '../utils/vehicleImageUrl';
 import { resolveDealerApprovalState } from './dealerOnboardingService';
 import { categoryService } from './categoryService';
 import { brandService } from './brandService';
@@ -78,6 +84,7 @@ export interface DealerCarFormInput {
   youtube_description?: string;
   gallery_image_1_url?: string;
   gallery_image_2_url?: string;
+  images?: string[];
 }
 
 export interface DealerCarRecord {
@@ -120,6 +127,7 @@ export interface DealerCarRecord {
   youtube_thumbnail_url?: string;
   gallery_image_1_url?: string;
   gallery_image_2_url?: string;
+  images?: string[];
 }
 
 export interface DealerVehicleWriteErrorDetails {
@@ -246,6 +254,50 @@ export function formatDealerSupabaseWriteError(
 }
 
 class DealerVehicleService {
+  private collectOrderedInputImages(input: DealerCarFormInput): {
+    provided: boolean;
+    ordered: string[];
+    image1: string | null;
+    image2: string | null;
+    exceededLimit: boolean;
+  } {
+    const provided =
+      input.images !== undefined ||
+      input.gallery_image_1_url !== undefined ||
+      input.gallery_image_2_url !== undefined;
+    if (!provided) {
+      return { provided: false, ordered: [], image1: null, image2: null, exceededLimit: false };
+    }
+
+    const seen = new Set<string>();
+    const ordered: string[] = [];
+    const pushUrl = (raw?: string | null) => {
+      const clean = typeof raw === 'string' ? raw.trim() : '';
+      if (!clean || seen.has(clean)) return;
+      seen.add(clean);
+      ordered.push(clean);
+    };
+
+    if (Array.isArray(input.images)) {
+      input.images.forEach((u) => pushUrl(u));
+    } else {
+      pushUrl(input.gallery_image_1_url);
+      pushUrl(input.gallery_image_2_url);
+    }
+
+    if (ordered.length > MAX_VEHICLE_IMAGES) {
+      return { provided: true, ordered: [], image1: null, image2: null, exceededLimit: true };
+    }
+
+    return {
+      provided: true,
+      ordered,
+      image1: ordered[0] || null,
+      image2: ordered[1] || null,
+      exceededLimit: false,
+    };
+  }
+
   private async resolveBrandUuid(brandIdOrName?: string | null, makeName?: string | null): Promise<string | null> {
     const raw = (brandIdOrName || '').trim();
     if (raw && UUID_REGEX.test(raw)) return raw;
@@ -293,7 +345,7 @@ class DealerVehicleService {
         .select(`
           *,
           car_media (id, youtube_url, youtube_video_id, youtube_thumbnail_url, title),
-          car_images (id, image_url, position)
+          car_images (id, image_url, position, is_primary)
         `)
         .eq('dealer_id', dealerId)
         .order('created_at', { ascending: false });
@@ -344,7 +396,7 @@ class DealerVehicleService {
         .select(`
           *,
           car_media (id, youtube_url, youtube_video_id, youtube_thumbnail_url, title, description),
-          car_images (id, image_url, position)
+          car_images (id, image_url, position, is_primary)
         `)
         .eq('id', carId)
         .eq('dealer_id', dealerId)
@@ -572,12 +624,21 @@ class DealerVehicleService {
       ]);
 
       const normalizedCondition = normalizeVehicleCondition(input.condition);
-      const image1 = (input.gallery_image_1_url || '').trim() || null;
-      const image2 = (input.gallery_image_2_url || '').trim() || null;
+      const collectedImages = this.collectOrderedInputImages(input);
+      if (collectedImages.exceededLimit) {
+        return {
+          car: null,
+          error: `Maximum of ${MAX_VEHICLE_IMAGES} vehicle images allowed per listing.`,
+          errorCode: 'MAX_IMAGES_EXCEEDED',
+        };
+      }
+      const image1 = collectedImages.image1;
+      const image2 = collectedImages.image2;
       const configuredUrl = getSupabaseConfig().url || null;
       if (
-        (image1 && !isVerifiedManifoldStorageImageUrl(image1, configuredUrl)) ||
-        (image2 && !isVerifiedManifoldStorageImageUrl(image2, configuredUrl))
+        collectedImages.ordered.some(
+          (url) => !isVerifiedManifoldStorageImageUrl(url, configuredUrl)
+        )
       ) {
         return {
           car: null,
@@ -728,41 +789,29 @@ class DealerVehicleService {
         }
       }
 
-      if (image1) {
-        const { error: img1Err } = await supabase.from('car_images').insert({
+      if (collectedImages.ordered.length > 0) {
+        const rows = collectedImages.ordered.map((url, idx) => ({
           id: generateUuid(),
           car_id: id,
-          image_url: image1,
-          position: 1,
-          is_primary: true,
-        });
-        if (img1Err) {
-          console.error('[dealerVehicleService.createDealerCar] car_images #1 insert failed:', {
-            carId: id,
-            code: img1Err.code,
-            message: img1Err.message,
-            details: img1Err.details,
-          });
-          mediaWarnings.push('Primary photo could not be attached');
-        }
-      }
-
-      if (image2) {
-        const { error: img2Err } = await supabase.from('car_images').insert({
-          id: generateUuid(),
-          car_id: id,
-          image_url: image2,
-          position: 2,
-          is_primary: false,
-        });
-        if (img2Err) {
-          console.error('[dealerVehicleService.createDealerCar] car_images #2 insert failed:', {
-            carId: id,
-            code: img2Err.code,
-            message: img2Err.message,
-            details: img2Err.details,
-          });
-          mediaWarnings.push('Secondary photo could not be attached');
+          image_url: url,
+          storage_path: extractVehicleImageStoragePath(url),
+          position: idx + 1,
+          is_primary: idx === 0,
+        }));
+        const { error: imgsErr } = await supabase.from('car_images').insert(rows);
+        if (imgsErr) {
+          const fallbackRows = collectedImages.ordered.map((url, idx) => ({
+            id: generateUuid(),
+            car_id: id,
+            image_url: url,
+            position: idx + 1,
+            is_primary: idx === 0,
+          }));
+          const { error: retryErr } = await supabase.from('car_images').insert(fallbackRows);
+          if (retryErr) {
+            console.error('[dealerVehicleService.createDealerCar] car_images insert failed:', retryErr);
+            mediaWarnings.push('Vehicle gallery photos could not be attached');
+          }
         }
       }
 
@@ -961,12 +1010,21 @@ class DealerVehicleService {
         categoryService.resolveTypeId(input.type_id, input.body_type),
       ]);
 
-      const image1 = input.gallery_image_1_url !== undefined ? (input.gallery_image_1_url || '').trim() || null : undefined;
-      const image2 = input.gallery_image_2_url !== undefined ? (input.gallery_image_2_url || '').trim() || null : undefined;
+      const collectedImages = this.collectOrderedInputImages(input);
+      if (collectedImages.exceededLimit) {
+        return {
+          car: null,
+          error: `Maximum of ${MAX_VEHICLE_IMAGES} vehicle images allowed per listing.`,
+          errorCode: 'MAX_IMAGES_EXCEEDED',
+        };
+      }
+      const image1 = collectedImages.provided ? collectedImages.image1 : undefined;
+      const image2 = collectedImages.provided ? collectedImages.image2 : undefined;
       const configuredUrl = getSupabaseConfig().url || null;
       if (
-        (image1 && !isVerifiedManifoldStorageImageUrl(image1, configuredUrl)) ||
-        (image2 && !isVerifiedManifoldStorageImageUrl(image2, configuredUrl))
+        collectedImages.ordered.some(
+          (url) => !isVerifiedManifoldStorageImageUrl(url, configuredUrl)
+        )
       ) {
         return {
           car: null,
@@ -1108,37 +1166,32 @@ class DealerVehicleService {
         }
       }
 
-      // Update car_images (Position 1 & 2)
-      if (image1 !== undefined) {
-        await supabase.from('car_images').delete().eq('car_id', carId).eq('position', 1);
-        if (image1) {
-          const { error: img1Err } = await supabase.from('car_images').insert({
+      // Update car_images (ordered positions 1..8)
+      if (collectedImages.provided) {
+        await supabase.from('car_images').delete().eq('car_id', carId);
+        if (collectedImages.ordered.length > 0) {
+          const rows = collectedImages.ordered.map((url, idx) => ({
             id: generateUuid(),
             car_id: carId,
-            image_url: image1,
-            position: 1,
-            is_primary: true,
-          });
-          if (img1Err) {
-            console.error('[dealerVehicleService.updateDealerCar] car_images #1 insert failed:', img1Err);
-            mediaWarnings.push('Primary photo could not be attached');
-          }
-        }
-      }
-
-      if (image2 !== undefined) {
-        await supabase.from('car_images').delete().eq('car_id', carId).eq('position', 2);
-        if (image2) {
-          const { error: img2Err } = await supabase.from('car_images').insert({
-            id: generateUuid(),
-            car_id: carId,
-            image_url: image2,
-            position: 2,
-            is_primary: false,
-          });
-          if (img2Err) {
-            console.error('[dealerVehicleService.updateDealerCar] car_images #2 insert failed:', img2Err);
-            mediaWarnings.push('Secondary photo could not be attached');
+            image_url: url,
+            storage_path: extractVehicleImageStoragePath(url),
+            position: idx + 1,
+            is_primary: idx === 0,
+          }));
+          const { error: imgsErr } = await supabase.from('car_images').insert(rows);
+          if (imgsErr) {
+            const fallbackRows = collectedImages.ordered.map((url, idx) => ({
+              id: generateUuid(),
+              car_id: carId,
+              image_url: url,
+              position: idx + 1,
+              is_primary: idx === 0,
+            }));
+            const { error: retryErr } = await supabase.from('car_images').insert(fallbackRows);
+            if (retryErr) {
+              console.error('[dealerVehicleService.updateDealerCar] car_images sync failed:', retryErr);
+              mediaWarnings.push('Vehicle gallery photos could not be updated');
+            }
           }
         }
       }
@@ -1182,14 +1235,14 @@ class DealerVehicleService {
       }
     }
 
-    let img1 = row.gallery_image_1_url;
-    let img2 = row.gallery_image_2_url;
-    if (Array.isArray(row.car_images) && row.car_images.length > 0) {
-      const found1 = row.car_images.find((i: any) => i.position === 1);
-      const found2 = row.car_images.find((i: any) => i.position === 2);
-      if (found1?.image_url) img1 = found1.image_url;
-      if (found2?.image_url) img2 = found2.image_url;
-    }
+    const orderedImages = getOrderedVehicleImages({
+      gallery_image_1_url: row.gallery_image_1_url,
+      gallery_image_2_url: row.gallery_image_2_url,
+      additional_images: Array.isArray(row.additional_images) ? row.additional_images : undefined,
+      car_images: sortCarImageRecords(Array.isArray(row.car_images) ? row.car_images : []),
+    });
+    const img1 = orderedImages[0] || undefined;
+    const img2 = orderedImages[1] || undefined;
 
     return {
       id: row.id,
@@ -1231,6 +1284,7 @@ class DealerVehicleService {
       youtube_thumbnail_url: thumb,
       gallery_image_1_url: img1,
       gallery_image_2_url: img2,
+      images: orderedImages,
     };
   }
 }

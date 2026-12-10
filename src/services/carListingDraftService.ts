@@ -1,5 +1,5 @@
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
-import { generateUuid } from '../utils/carMedia';
+import { generateUuid, MAX_VEHICLE_IMAGES } from '../utils/carMedia';
 
 export const CAR_LISTING_STEPS = [
   { step: 1, key: 'details', label: 'Vehicle Details' },
@@ -46,6 +46,7 @@ export interface CarListingDraftPayload {
   youtubeTitle: string;
   image1Url: string;
   image2Url: string;
+  images?: string[];
 }
 
 export interface CarListingDraftSnapshot {
@@ -142,6 +143,25 @@ export function sanitizeCarListingDraftPayload(
   const parsedSeats = Number(src.seats);
   const parsedDoors = Number(src.doors);
 
+  const hasExplicitImagesArray = Array.isArray(src.images);
+  const rawImage1 = sanitizePersistedMediaUrl(src.image1Url);
+  const rawImage2 = sanitizePersistedMediaUrl(src.image2Url);
+  const seenImages = new Set<string>();
+  const sanitizedImages: string[] = [];
+  const pushDraftImage = (candidate: unknown) => {
+    const clean = sanitizePersistedMediaUrl(candidate);
+    if (!clean || seenImages.has(clean) || sanitizedImages.length >= MAX_VEHICLE_IMAGES) return;
+    seenImages.add(clean);
+    sanitizedImages.push(clean);
+  };
+
+  if (hasExplicitImagesArray) {
+    (src.images as unknown[]).forEach((item) => pushDraftImage(item));
+  } else {
+    pushDraftImage(rawImage1);
+    pushDraftImage(rawImage2);
+  }
+
   return {
     ...(rawSubmissionId && UUID_REGEX.test(rawSubmissionId) ? { submissionId: rawSubmissionId } : {}),
     brandId: sanitizePlainString(src.brandId, 128).trim(),
@@ -170,8 +190,9 @@ export function sanitizeCarListingDraftPayload(
     description: sanitizePlainString(src.description, 15000),
     youtubeUrl: sanitizePersistedMediaUrl(src.youtubeUrl),
     youtubeTitle: sanitizePlainString(src.youtubeTitle, 256),
-    image1Url: sanitizePersistedMediaUrl(src.image1Url),
-    image2Url: sanitizePersistedMediaUrl(src.image2Url),
+    image1Url: hasExplicitImagesArray ? sanitizedImages[0] || '' : rawImage1,
+    image2Url: hasExplicitImagesArray ? sanitizedImages[1] || '' : rawImage2,
+    images: sanitizedImages,
   };
 }
 

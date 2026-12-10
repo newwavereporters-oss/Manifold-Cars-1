@@ -11,6 +11,7 @@ export const ALLOWED_VEHICLE_IMAGE_MIME_TYPES = [
 ] as const;
 
 export type AllowedVehicleImageMimeType = (typeof ALLOWED_VEHICLE_IMAGE_MIME_TYPES)[number];
+export type OutputVehicleImageMimeType = 'image/webp';
 
 export const TINYPNG_URL = 'https://tinypng.com/';
 export const TINYPNG_HINT_MESSAGE =
@@ -20,6 +21,7 @@ export type VehicleImageErrorCode =
   | 'INVALID_IMAGE_TYPE'
   | 'CORRUPT_IMAGE'
   | 'IMAGE_TOO_LARGE_AFTER_COMPRESSION'
+  | 'MAX_IMAGES_EXCEEDED'
   | 'UPLOAD_FAILED';
 
 export class InvalidImageTypeError extends Error {
@@ -110,7 +112,7 @@ export function formatFileSizeKb(bytes: number): string {
 export interface OptimizedVehicleImageResult {
   file: File;
   blob: Blob;
-  mimeType: AllowedVehicleImageMimeType;
+  mimeType: OutputVehicleImageMimeType;
   originalSizeBytes: number;
   optimizedSizeBytes: number;
   width: number;
@@ -179,20 +181,23 @@ async function decodeImageFile(file: File): Promise<DecodedImageSource> {
   }
 }
 
-async function encodeCanvasBlob(
+async function encodeCanvasWebpBlob(
   canvas: HTMLCanvasElement,
-  mimeType: 'image/webp' | 'image/jpeg',
   quality: number
 ): Promise<Blob | null> {
   return new Promise((resolve) => {
-    canvas.toBlob((blob) => resolve(blob), mimeType, quality);
+    canvas.toBlob((blob) => resolve(blob), 'image/webp', quality);
   });
 }
 
-function mimeToExt(mime: AllowedVehicleImageMimeType): string {
-  if (mime === 'image/webp') return 'webp';
-  if (mime === 'image/png') return 'png';
-  return 'jpg';
+function normalizeWebpFilename(originalName?: string): string {
+  const stem = (originalName || 'vehicle')
+    .replace(/\.[^/.]+$/, '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return `${stem || 'vehicle'}.webp`;
 }
 
 export async function optimizeVehicleImage(file: File): Promise<OptimizedVehicleImageResult> {
@@ -201,23 +206,6 @@ export async function optimizeVehicleImage(file: File): Promise<OptimizedVehicle
 
   try {
     const baseDims = calculateFitDimensions(decoded.width, decoded.height);
-
-    // Preserve already-optimal WebP/JPEG/PNG files when both dimensions and file size are within bounds
-    if (
-      file.size <= MAX_VEHICLE_IMAGE_BYTES &&
-      decoded.width <= MAX_VEHICLE_IMAGE_WIDTH &&
-      decoded.height <= MAX_VEHICLE_IMAGE_HEIGHT
-    ) {
-      return {
-        file,
-        blob: file,
-        mimeType: inputMime,
-        originalSizeBytes: file.size,
-        optimizedSizeBytes: file.size,
-        width: decoded.width,
-        height: decoded.height,
-      };
-    }
 
     if (typeof document === 'undefined') {
       throw new CorruptImageError('Image canvas processing is unavailable in this environment.');
@@ -229,21 +217,21 @@ export async function optimizeVehicleImage(file: File): Promise<OptimizedVehicle
       throw new CorruptImageError('Unable to initialize image processor.');
     }
 
-    let smallestBlob: {
+    let smallestWebp: {
       blob: Blob;
-      mimeType: AllowedVehicleImageMimeType;
       width: number;
       height: number;
     } | null = null;
+    let sawNonWebpBrowserOutput = false;
 
-    const scalePasses = [1, 0.85, 0.72, 0.6];
-    const webpQualities = [0.86, 0.78, 0.7, 0.62, 0.54];
-    const jpegQualities = [0.82, 0.72, 0.62, 0.54];
+    const scalePasses = [1, 0.85, 0.72, 0.6, 0.5];
+    const webpQualities = [0.86, 0.78, 0.7, 0.62, 0.52, 0.42, 0.34];
+    const outFileName = normalizeWebpFilename(file.name);
 
     for (const scale of scalePasses) {
       const targetW = Math.max(1, Math.round(baseDims.width * scale));
       const targetH = Math.max(1, Math.round(baseDims.height * scale));
-      if (scale < 1 && Math.max(targetW, targetH) < 560 && Math.max(baseDims.width, baseDims.height) >= 560) {
+      if (scale < 1 && Math.max(targetW, targetH) < 420 && Math.max(baseDims.width, baseDims.height) >= 420) {
         continue;
       }
 
@@ -257,57 +245,26 @@ export async function optimizeVehicleImage(file: File): Promise<OptimizedVehicle
       decoded.draw(ctx, targetW, targetH);
 
       for (const quality of webpQualities) {
-        const blob = await encodeCanvasBlob(canvas, 'image/webp', quality);
+        const blob = await encodeCanvasWebpBlob(canvas, quality);
         if (!blob || blob.size <= 0) continue;
-        // Verify browser actually encoded WebP (Safari fallback encodes image/png)
-        const actualMime = (blob.type || 'image/webp').toLowerCase();
-        if (actualMime === 'image/webp') {
-          if (!smallestBlob || blob.size < smallestBlob.blob.size) {
-            smallestBlob = { blob, mimeType: 'image/webp', width: targetW, height: targetH };
-          }
-          if (blob.size <= TARGET_MAX_VEHICLE_IMAGE_BYTES) {
-            const outFile = new File([blob], `vehicle.${mimeToExt('image/webp')}`, {
-              type: 'image/webp',
-            });
-            return {
-              file: outFile,
-              blob,
-              mimeType: 'image/webp',
-              originalSizeBytes: file.size,
-              optimizedSizeBytes: blob.size,
-              width: targetW,
-              height: targetH,
-            };
-          }
-          if (blob.size <= MAX_VEHICLE_IMAGE_BYTES) {
-            const outFile = new File([blob], `vehicle.${mimeToExt('image/webp')}`, {
-              type: 'image/webp',
-            });
-            return {
-              file: outFile,
-              blob,
-              mimeType: 'image/webp',
-              originalSizeBytes: file.size,
-              optimizedSizeBytes: blob.size,
-              width: targetW,
-              height: targetH,
-            };
-          }
-        }
-      }
 
-      for (const quality of jpegQualities) {
-        const blob = await encodeCanvasBlob(canvas, 'image/jpeg', quality);
-        if (!blob || blob.size <= 0) continue;
-        if (!smallestBlob || blob.size < smallestBlob.blob.size) {
-          smallestBlob = { blob, mimeType: 'image/jpeg', width: targetW, height: targetH };
+        // Verify browser actually encoded WebP (legacy browsers fall back to image/png)
+        const actualMime = (blob.type || '').toLowerCase();
+        if (actualMime !== 'image/webp') {
+          sawNonWebpBrowserOutput = true;
+          continue;
         }
-        if (blob.size <= MAX_VEHICLE_IMAGE_BYTES) {
-          const outFile = new File([blob], 'vehicle.jpg', { type: 'image/jpeg' });
+
+        if (!smallestWebp || blob.size < smallestWebp.blob.size) {
+          smallestWebp = { blob, width: targetW, height: targetH };
+        }
+
+        if (blob.size <= TARGET_MAX_VEHICLE_IMAGE_BYTES || blob.size <= MAX_VEHICLE_IMAGE_BYTES) {
+          const outFile = new File([blob], outFileName, { type: 'image/webp' });
           return {
             file: outFile,
             blob,
-            mimeType: 'image/jpeg',
+            mimeType: 'image/webp',
             originalSizeBytes: file.size,
             optimizedSizeBytes: blob.size,
             width: targetW,
@@ -317,20 +274,35 @@ export async function optimizeVehicleImage(file: File): Promise<OptimizedVehicle
       }
     }
 
-    // If original file itself is <= 100 KB and canvas outputs grew slightly, keep original
-    if (file.size <= MAX_VEHICLE_IMAGE_BYTES) {
+    // Only keep original file un-reencoded if it is ALREADY a valid WebP within bounds
+    if (
+      inputMime === 'image/webp' &&
+      file.size <= MAX_VEHICLE_IMAGE_BYTES &&
+      decoded.width <= MAX_VEHICLE_IMAGE_WIDTH &&
+      decoded.height <= MAX_VEHICLE_IMAGE_HEIGHT
+    ) {
+      const normalizedFile =
+        file.name.toLowerCase().endsWith('.webp') && file.type === 'image/webp'
+          ? file
+          : new File([file], outFileName, { type: 'image/webp' });
       return {
-        file,
-        blob: file,
-        mimeType: inputMime,
+        file: normalizedFile,
+        blob: normalizedFile,
+        mimeType: 'image/webp',
         originalSizeBytes: file.size,
-        optimizedSizeBytes: file.size,
+        optimizedSizeBytes: normalizedFile.size,
         width: decoded.width,
         height: decoded.height,
       };
     }
 
-    throw new ImageTooLargeAfterCompressionError(smallestBlob?.blob.size);
+    if (sawNonWebpBrowserOutput && !smallestWebp) {
+      throw new InvalidImageTypeError(
+        'This browser cannot convert images to WebP. Please upload a .webp photo or switch to Chrome, Firefox, Edge, or modern Safari.'
+      );
+    }
+
+    throw new ImageTooLargeAfterCompressionError(smallestWebp?.blob.size);
   } finally {
     decoded.cleanup();
   }

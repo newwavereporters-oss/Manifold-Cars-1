@@ -20,6 +20,7 @@ import {
 import {
   processAndStoreVehicleImage,
   requireVehicleImageUploader,
+  resolveVehicleImageSlot,
   vehicleImagesRouter,
 } from '../server/routes/vehicleImages';
 import { isApprovedVehicleImageUrl } from '../src/utils/vehicleImageUrl';
@@ -183,25 +184,29 @@ async function runImageValidationTests() {
   const jpegInput = await createSampleRaster('jpeg', 400, 300, true);
   const jpegRes = await validateAndReencodeVehicleImage(jpegInput);
   assert.equal(jpegRes.inputFormat, 'jpeg');
-  assert.ok(jpegRes.mimeType === 'image/webp' || jpegRes.mimeType === 'image/jpeg');
+  assert.equal(jpegRes.mimeType, 'image/webp');
+  assert.equal(jpegRes.extension, 'webp');
   assert.ok(jpegRes.outputBytes > 0 && jpegRes.outputBytes <= MAX_FINAL_IMAGE_BYTES);
   const jpegOutMeta = await sharp(jpegRes.buffer).metadata();
+  assert.equal(jpegOutMeta.format, 'webp');
   assert.equal(jpegOutMeta.exif, undefined, 'EXIF metadata stripped on re-encode');
   assert.equal(jpegInput.includes('SECRET_CAMERA_EXIF_TAG'), true);
   assert.equal(jpegRes.buffer.includes('SECRET_CAMERA_EXIF_TAG'), false);
 
-  // 2. Genuine PNG -> accepted & re-encoded
+  // 2. Genuine PNG -> accepted & strictly re-encoded to WebP
   const pngInput = await createSampleRaster('png', 400, 300);
   const pngRes = await validateAndReencodeVehicleImage(pngInput);
   assert.equal(pngRes.inputFormat, 'png');
-  assert.ok(pngRes.mimeType === 'image/webp' || pngRes.mimeType === 'image/jpeg');
+  assert.equal(pngRes.mimeType, 'image/webp');
+  assert.equal(pngRes.extension, 'webp');
   assert.ok(pngRes.outputBytes <= MAX_FINAL_IMAGE_BYTES);
 
-  // 3. Genuine WebP -> accepted & re-encoded
+  // 3. Genuine WebP -> accepted & strictly re-encoded to WebP
   const webpInput = await createSampleRaster('webp', 400, 300);
   const webpRes = await validateAndReencodeVehicleImage(webpInput);
   assert.equal(webpRes.inputFormat, 'webp');
-  assert.ok(webpRes.mimeType === 'image/webp' || webpRes.mimeType === 'image/jpeg');
+  assert.equal(webpRes.mimeType, 'image/webp');
+  assert.equal(webpRes.extension, 'webp');
   assert.ok(webpRes.outputBytes <= MAX_FINAL_IMAGE_BYTES);
 
   // 4. Executable renamed to .jpg -> rejected
@@ -878,12 +883,167 @@ async function runGamePlayerAndAuthMiddlewareTests() {
   console.log('✓ Live Express middleware tests (Game Player, unapproved Dealer, inactive Admin, spoofed multipart MIME) passed');
 }
 
+async function runEightImageCapacityTests() {
+  // Verify slot resolution for 1..8 and rejection of 9+
+  assert.equal(resolveVehicleImageSlot('front-exterior').ok, true);
+  assert.equal(resolveVehicleImageSlot('cabin').ok, true);
+  for (let pos = 1; pos <= 8; pos += 1) {
+    const slotRes = resolveVehicleImageSlot(`photo-${pos}`);
+    assert.equal(slotRes.ok, true);
+    if (slotRes.ok) {
+      assert.equal(slotRes.resolved.position, pos);
+    }
+  }
+  const slot9 = resolveVehicleImageSlot('photo-9');
+  assert.equal(slot9.ok, false);
+  if (!slot9.ok) {
+    assert.equal(slot9.code, 'MAX_IMAGES_EXCEEDED');
+  }
+
+  // Verify processAndStoreVehicleImage succeeds for slots photo-3..photo-8 as .webp,
+  // and rejects uploading a 9th slot or adding to a full 8-image vehicle
+  const carId = 'car-8-images-1111';
+  const dealerId = 'dealer-8img-1111';
+  const validPng = await createSampleRaster('png', 320, 240);
+
+  const carImagesRows: Array<{ id: string; car_id: string; image_url: string; storage_path: string; position: number; is_primary: boolean }> = [];
+  const carsMap: Record<string, any> = {
+    [carId]: {
+      id: carId,
+      dealer_id: dealerId,
+      gallery_image_1_url: 'https://jxjxojdinpspufsorovc.supabase.co/storage/v1/object/public/vehicle-images/dealer-8img-1111/car-8-images-1111/front-exterior-1.webp',
+      gallery_image_2_url: 'https://jxjxojdinpspufsorovc.supabase.co/storage/v1/object/public/vehicle-images/dealer-8img-1111/car-8-images-1111/cabin-2.webp',
+    },
+  };
+  carImagesRows.push(
+    {
+      id: 'img-1',
+      car_id: carId,
+      image_url: carsMap[carId].gallery_image_1_url,
+      storage_path: `${dealerId}/${carId}/front-exterior-1.webp`,
+      position: 1,
+      is_primary: true,
+    },
+    {
+      id: 'img-2',
+      car_id: carId,
+      image_url: carsMap[carId].gallery_image_2_url,
+      storage_path: `${dealerId}/${carId}/cabin-2.webp`,
+      position: 2,
+      is_primary: false,
+    }
+  );
+
+  const mockAdmin: any = {
+    storage: {
+      from(bucket: string) {
+        return {
+          async upload() {
+            return { error: null };
+          },
+          getPublicUrl(storagePath: string) {
+            return {
+              data: {
+                publicUrl: `https://jxjxojdinpspufsorovc.supabase.co/storage/v1/object/public/${bucket}/${storagePath}`,
+              },
+            };
+          },
+          async remove() {
+            return { error: null };
+          },
+        };
+      },
+    },
+    from(table: string) {
+      let mode: 'select' | 'insert' | 'update' | 'delete' = 'select';
+      let eqFilters: Record<string, any> = {};
+      const builder: any = {
+        select() {
+          mode = 'select';
+          return builder;
+        },
+        update() {
+          mode = 'update';
+          return builder;
+        },
+        delete() {
+          mode = 'delete';
+          return builder;
+        },
+        async insert(payload: any) {
+          if (table === 'car_images') {
+            carImagesRows.push(payload);
+          }
+          return { error: null };
+        },
+        eq(col: string, val: any) {
+          eqFilters[col] = val;
+          if (mode === 'update' && table === 'cars' && col === 'id') {
+            return Promise.resolve({ error: null });
+          }
+          if (mode === 'delete' && table === 'car_images' && 'position' in eqFilters) {
+            return Promise.resolve({ error: null });
+          }
+          return builder;
+        },
+        async order() {
+          if (table === 'car_images') {
+            return {
+              data: carImagesRows.filter((r) => r.car_id === eqFilters.car_id),
+              error: null,
+            };
+          }
+          return { data: [], error: null };
+        },
+        async maybeSingle() {
+          if (table === 'cars') {
+            return { data: carsMap[String(eqFilters.id)] || null, error: null };
+          }
+          return { data: null, error: null };
+        },
+      };
+      return builder;
+    },
+  };
+
+  for (let pos = 3; pos <= 8; pos += 1) {
+    const res = await processAndStoreVehicleImage({
+      rawBuffer: validPng,
+      actor: { userId: 'u-dealer', role: 'dealer', dealerId, supabase: mockAdmin },
+      vehicleId: carId,
+      slot: `photo-${pos}`,
+      position: pos,
+      mode: 'edit',
+      adminClient: mockAdmin,
+    });
+    assert.equal(res.status, 200, `Slot photo-${pos} upload should succeed`);
+    assert.equal(res.body.mimeType, 'image/webp');
+    assert.ok(String(res.body.storagePath).endsWith('.webp'));
+  }
+
+  // Attempting to add photo-9 on a full 8-image vehicle fails with 400 MAX_IMAGES_EXCEEDED
+  const ninthSlotRes = await processAndStoreVehicleImage({
+    rawBuffer: validPng,
+    actor: { userId: 'u-dealer', role: 'dealer', dealerId, supabase: mockAdmin },
+    vehicleId: carId,
+    slot: 'photo-9',
+    position: 9,
+    mode: 'edit',
+    adminClient: mockAdmin,
+  });
+  assert.equal(ninthSlotRes.status, 400);
+  assert.equal(ninthSlotRes.body.code, 'MAX_IMAGES_EXCEEDED');
+
+  console.log('✓ Strict WebP output & 8-image vehicle capacity tests passed');
+}
+
 async function main() {
   await runImageValidationTests();
   await runOwnershipRoleAndReplacementTests();
   await runSsrfUrlImportTests();
   await runGamePlayerAndAuthMiddlewareTests();
-  console.log('\nALL 18+ VEHICLE IMAGE SECURITY TESTS PASSED.');
+  await runEightImageCapacityTests();
+  console.log('\nALL VEHICLE IMAGE SECURITY & 8-IMAGE WEBP TESTS PASSED.');
 }
 
 main().catch((err) => {
