@@ -1,5 +1,8 @@
-import { FORMAT_CURRENCY } from '../data/mockCars';
-import { isApprovedVehicleImageUrl } from './vehicleImageUrl';
+import { isApprovedVehicleImageUrl } from './vehicleImageUrl.js';
+
+function formatNgnCurrency(amount: number): string {
+  return `₦${Math.round(amount).toLocaleString('en-NG')}`;
+}
 
 export const CANONICAL_SITE_URL = 'https://manifold.com.ng';
 export const DEFAULT_OG_IMAGE_URL = `${CANONICAL_SITE_URL}/icons/splash-1280x720.png`;
@@ -136,7 +139,7 @@ export function buildVehicleDetailSeo(
   const title = `${titleCore} for Sale in ${primaryLocation} | MANIFOLD`;
 
   const priceText =
-    typeof car.price === 'number' && car.price > 0 ? ` Listed at ${FORMAT_CURRENCY(car.price)}.` : '';
+    typeof car.price === 'number' && car.price > 0 ? ` Listed at ${formatNgnCurrency(car.price)}.` : '';
   const description = `Explore this ${titleCore} listed on MANIFOLD in ${primaryLocation}.${priceText} View specifications, photos, and dealer details to buy with confidence.`.slice(
     0,
     160

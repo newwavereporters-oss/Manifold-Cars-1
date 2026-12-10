@@ -4,7 +4,7 @@
   "outputDirectory": "dist",
   "functions": {
     "api/index.ts": {
-      "includeFiles": "{api/_server.mjs,src/db/*.sql}",
+      "includeFiles": "{api/_server.mjs,dist/index.html,src/db/*.sql}",
       "maxDuration": 30
     }
   },
@@ -24,8 +24,20 @@
       "destination": "/api/index.ts?__route=$1"
     },
     {
-      "source": "/((?!api(?:/|$)).*)",
-      "destination": "/index.html"
+      "source": "/robots.txt",
+      "destination": "/api/index.ts?__route=seo/robots.txt"
+    },
+    {
+      "source": "/sitemap.xml",
+      "destination": "/api/index.ts?__route=seo/sitemap.xml"
+    },
+    {
+      "source": "/sitemap-(.*).xml",
+      "destination": "/api/index.ts?__route=seo/sitemap-$1.xml"
+    },
+    {
+      "source": "/((?!api(?:/|$)|assets(?:/|$)|icons(?:/|$)|robots\\.txt$|sitemap(?:-[a-z0-9-]+)?\\.xml$|.*\\.(?:js|css|mjs|png|jpe?g|webp|svg|ico|woff2?|ttf|json|txt|xml|webmanifest|map|html)$).*)",
+      "destination": "/api/index.ts?__route=seo/render&__path=/$1"
     }
   ],
   "headers": [

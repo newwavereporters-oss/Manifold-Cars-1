@@ -76,10 +76,14 @@ export const ListingsPage: React.FC<ListingsPageProps> = ({
   const [loadState, setLoadState] = useState<CarServiceLoadState>(() => carService.getLoadState());
 
   const listingSeo = useMemo(() => {
-    const url = buildCarsSearchUrl(filters, sortBy, featuredOnly);
+    const url = buildCarsSearchUrl(filters, {
+      sort: sortBy,
+      featured: featuredOnly,
+      ai: initialAiQuery,
+    });
     const queryPart = url.includes('?') ? url.split('?')[1] : '';
     return buildMarketplaceListingSeo(queryPart);
-  }, [filters, sortBy, featuredOnly]);
+  }, [filters, sortBy, featuredOnly, initialAiQuery]);
   usePageSeo(listingSeo);
 
   useEffect(() => {

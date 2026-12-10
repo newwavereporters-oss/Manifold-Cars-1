@@ -14779,6 +14779,1453 @@ adminSubscriptionsRouter.post(
   }
 );
 
+// server/routes/seo.ts
+init_env();
+init_supabaseServer();
+import { Router as Router14 } from "express";
+import fs2 from "node:fs";
+import path2 from "node:path";
+
+// src/utils/dealerSlug.ts
+function getCandidateName(dealer) {
+  return String(dealer?.name || dealer?.businessName || "").trim();
+}
+function slugifyBusinessName(name) {
+  const cleaned = (name || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return cleaned || "dealership";
+}
+function isCleanReusableSlug(rawSlug) {
+  const trimmed = String(rawSlug || "").trim().toLowerCase();
+  if (!trimmed) return false;
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(trimmed)) return false;
+  if (/-[0-9a-f]{6}$/.test(trimmed)) return false;
+  return true;
+}
+function assignDealerPermalinkSlugs(dealers) {
+  const sortedByStableKey = [...dealers].sort(
+    (a, b) => String(a.id).localeCompare(String(b.id))
+  );
+  const usedSlugs = /* @__PURE__ */ new Set();
+  const slugById = /* @__PURE__ */ new Map();
+  for (const dealer of sortedByStableKey) {
+    const preferred = isCleanReusableSlug(dealer.slug) ? String(dealer.slug).trim().toLowerCase() : slugifyBusinessName(getCandidateName(dealer));
+    let candidate = preferred;
+    let counter = 2;
+    while (usedSlugs.has(candidate)) {
+      candidate = `${preferred}-${counter}`;
+      counter += 1;
+    }
+    usedSlugs.add(candidate);
+    slugById.set(String(dealer.id), candidate);
+  }
+  return dealers.map((dealer) => ({
+    ...dealer,
+    permalinkSlug: slugById.get(String(dealer.id)) || slugifyBusinessName(getCandidateName(dealer))
+  }));
+}
+function resolveDealerByPermalinkSlug(requestedSlug, dealers) {
+  let raw = (requestedSlug || "").trim().toLowerCase();
+  try {
+    raw = decodeURIComponent(raw);
+  } catch {
+  }
+  if (!raw || dealers.length === 0) return null;
+  const normalized = slugifyBusinessName(raw);
+  const withPermalinks = assignDealerPermalinkSlugs(dealers);
+  const exactPermalink = withPermalinks.find(
+    (d) => d.permalinkSlug.toLowerCase() === raw || d.permalinkSlug.toLowerCase() === normalized
+  );
+  if (exactPermalink) return exactPermalink;
+  const storedSlugMatch = withPermalinks.find(
+    (d) => d.slug && (d.slug.toLowerCase() === raw || d.slug.toLowerCase() === normalized)
+  );
+  if (storedSlugMatch) return storedSlugMatch;
+  const nameSlugMatch = withPermalinks.find((d) => {
+    const candidateName = getCandidateName(d);
+    return slugifyBusinessName(candidateName) === normalized || candidateName.toLowerCase() === raw;
+  });
+  if (nameSlugMatch) return nameSlugMatch;
+  const strippedLegacyHex = raw.replace(/-[0-9a-f]{6}$/i, "");
+  if (strippedLegacyHex && strippedLegacyHex !== raw) {
+    const legacyFallback = withPermalinks.find(
+      (d) => d.permalinkSlug.toLowerCase() === strippedLegacyHex || slugifyBusinessName(getCandidateName(d)) === strippedLegacyHex
+    );
+    if (legacyFallback) return legacyFallback;
+  }
+  return null;
+}
+
+// src/utils/routing.ts
+var KNOWN_PUBLIC_EXACT = /* @__PURE__ */ new Set([
+  "/",
+  "/car-marketplace",
+  "/marketplace",
+  "/3d-world",
+  "/world",
+  "/cars",
+  "/dealers",
+  "/car-hunt",
+  "/reviews",
+  "/sell-a-car",
+  "/services",
+  "/about",
+  "/partners"
+]);
+var RESERVED_ROOT_SEGMENTS = /* @__PURE__ */ new Set([
+  "api",
+  "assets",
+  "admin",
+  "dealer",
+  "dealers",
+  "cars",
+  "car-marketplace",
+  "marketplace",
+  "3d-world",
+  "world",
+  "car-hunt",
+  "reviews",
+  "sell-a-car",
+  "services",
+  "about",
+  "partners",
+  "favicon.ico",
+  "robots.txt",
+  "sitemap.xml"
+]);
+var KNOWN_ADMIN_PREFIXES = [
+  "/admin/cars",
+  "/admin/enquiries",
+  "/admin/inspections",
+  "/admin/media",
+  "/admin/brands",
+  "/admin/models",
+  "/admin/types",
+  "/admin/dealers",
+  "/admin/dealer-management",
+  "/admin/sales",
+  "/admin/commissions",
+  "/admin/commission-rules",
+  "/admin/market-intelligence",
+  "/admin/intelligence",
+  "/admin/ai-control",
+  "/admin/ai",
+  "/admin/players",
+  "/admin/game-players",
+  "/admin/moderation",
+  "/admin/billboards",
+  "/admin/missions",
+  "/admin/subscriptions",
+  "/admin/settings",
+  "/admin/dashboard",
+  "/admin/login"
+];
+var KNOWN_DEALER_EXACT = /* @__PURE__ */ new Set([
+  "/dealer",
+  "/dealer/dashboard",
+  "/dealer/sign-in",
+  "/dealer/register",
+  "/dealer/offer",
+  "/dealer/business-information",
+  "/dealer/enquiries",
+  "/dealer/business-profile",
+  "/dealer/profile",
+  "/dealer/onboarding-success",
+  "/dealer/cars",
+  "/dealer/cars/new",
+  "/dealer/subscription",
+  "/dealer/subscription-plans"
+]);
+function normalizePathname(rawPathname) {
+  const pathOnly = (rawPathname || "/").split("?")[0].split("#")[0] || "/";
+  const collapsed = pathOnly.replace(/\/{2,}/g, "/");
+  if (collapsed.length > 1 && collapsed.endsWith("/")) {
+    return collapsed.slice(0, -1);
+  }
+  return collapsed || "/";
+}
+function parseManifoldRoute(rawInput) {
+  const safeRaw = (rawInput || "/").trim() || "/";
+  const qIndex = safeRaw.indexOf("?");
+  const rawPath = qIndex >= 0 ? safeRaw.slice(0, qIndex) : safeRaw;
+  const queryString = qIndex >= 0 ? safeRaw.slice(qIndex) : "";
+  const pathname = normalizePathname(rawPath);
+  if (pathname === "/admin") {
+    return {
+      normalizedRoute: "/admin",
+      pathname,
+      queryString,
+      scope: "admin",
+      isKnownRoute: true,
+      slug: null,
+      dealerSlug: null,
+      editingCarId: null,
+      dealerEditingCarId: null
+    };
+  }
+  if (pathname.startsWith("/admin/")) {
+    if (pathname.startsWith("/admin/cars/") && pathname.endsWith("/edit")) {
+      const id = pathname.slice("/admin/cars/".length, -"/edit".length).trim();
+      if (id && !id.includes("/")) {
+        return {
+          normalizedRoute: "/admin/cars/:id/edit",
+          pathname,
+          queryString,
+          scope: "admin",
+          isKnownRoute: true,
+          slug: null,
+          dealerSlug: null,
+          editingCarId: id,
+          dealerEditingCarId: null
+        };
+      }
+    }
+    const matchesKnownAdmin = KNOWN_ADMIN_PREFIXES.some(
+      (prefix) => pathname === prefix || prefix === "/admin/cars" && pathname === "/admin/cars/new"
+    );
+    return {
+      normalizedRoute: pathname,
+      pathname,
+      queryString,
+      scope: "admin",
+      isKnownRoute: matchesKnownAdmin,
+      slug: null,
+      dealerSlug: null,
+      editingCarId: null,
+      dealerEditingCarId: null
+    };
+  }
+  if (pathname === "/dealer" || pathname.startsWith("/dealer/")) {
+    if (pathname.startsWith("/dealer/cars/") && pathname.endsWith("/edit")) {
+      const id = pathname.slice("/dealer/cars/".length, -"/edit".length).trim();
+      if (id && !id.includes("/")) {
+        return {
+          normalizedRoute: "/dealer/cars/:id/edit",
+          pathname,
+          queryString,
+          scope: "dealer",
+          isKnownRoute: true,
+          slug: null,
+          dealerSlug: null,
+          editingCarId: null,
+          dealerEditingCarId: id
+        };
+      }
+    }
+    const isKnownDealer = KNOWN_DEALER_EXACT.has(pathname);
+    const normalizedDealerRoute = pathname === "/dealer" ? "/dealer/dashboard" : pathname;
+    return {
+      normalizedRoute: normalizedDealerRoute,
+      pathname,
+      queryString,
+      scope: "dealer",
+      isKnownRoute: isKnownDealer,
+      slug: null,
+      dealerSlug: null,
+      editingCarId: null,
+      dealerEditingCarId: null
+    };
+  }
+  if (pathname.startsWith("/cars/")) {
+    const slug = pathname.slice("/cars/".length).trim();
+    if (slug && !slug.includes("/")) {
+      return {
+        normalizedRoute: "/cars/:slug",
+        pathname,
+        queryString,
+        scope: "public",
+        isKnownRoute: true,
+        slug: decodeURIComponent(slug),
+        dealerSlug: null,
+        editingCarId: null,
+        dealerEditingCarId: null
+      };
+    }
+    return {
+      normalizedRoute: pathname,
+      pathname,
+      queryString,
+      scope: "public",
+      isKnownRoute: false,
+      slug: null,
+      dealerSlug: null,
+      editingCarId: null,
+      dealerEditingCarId: null
+    };
+  }
+  if (pathname.startsWith("/dealers/")) {
+    const dealerSlug = pathname.slice("/dealers/".length).trim();
+    if (dealerSlug && !dealerSlug.includes("/")) {
+      return {
+        normalizedRoute: "/dealers/:dealerSlug",
+        pathname,
+        queryString,
+        scope: "public",
+        isKnownRoute: true,
+        slug: null,
+        dealerSlug: decodeURIComponent(dealerSlug),
+        editingCarId: null,
+        dealerEditingCarId: null
+      };
+    }
+    return {
+      normalizedRoute: pathname,
+      pathname,
+      queryString,
+      scope: "public",
+      isKnownRoute: false,
+      slug: null,
+      dealerSlug: null,
+      editingCarId: null,
+      dealerEditingCarId: null
+    };
+  }
+  if (KNOWN_PUBLIC_EXACT.has(pathname)) {
+    const canonical = pathname === "/" || pathname === "/marketplace" ? "/car-marketplace" : pathname === "/world" ? "/3d-world" : pathname;
+    return {
+      normalizedRoute: canonical,
+      pathname: canonical,
+      queryString,
+      scope: "public",
+      isKnownRoute: true,
+      slug: null,
+      dealerSlug: null,
+      editingCarId: null,
+      dealerEditingCarId: null
+    };
+  }
+  const singleSegment = pathname.startsWith("/") ? pathname.slice(1) : pathname;
+  if (singleSegment && !singleSegment.includes("/") && !singleSegment.includes(".") && !RESERVED_ROOT_SEGMENTS.has(singleSegment.toLowerCase())) {
+    return {
+      normalizedRoute: "/:dealerSlug",
+      pathname,
+      queryString,
+      scope: "public",
+      isKnownRoute: true,
+      slug: null,
+      dealerSlug: decodeURIComponent(singleSegment),
+      editingCarId: null,
+      dealerEditingCarId: null
+    };
+  }
+  return {
+    normalizedRoute: pathname,
+    pathname,
+    queryString,
+    scope: "public",
+    isKnownRoute: false,
+    slug: null,
+    dealerSlug: null,
+    editingCarId: null,
+    dealerEditingCarId: null
+  };
+}
+
+// src/utils/seoSchema.ts
+function formatNgnCurrency(amount) {
+  return `\u20A6${Math.round(amount).toLocaleString("en-NG")}`;
+}
+var CANONICAL_SITE_URL = "https://manifold.com.ng";
+var DEFAULT_OG_IMAGE_URL = `${CANONICAL_SITE_URL}/icons/splash-1280x720.png`;
+var ORGANIZATION_LOGO_URL = `${CANONICAL_SITE_URL}/icons/icon-512.png`;
+function buildCanonicalUrl(pathname, query) {
+  let cleanPath = (pathname || "/car-marketplace").trim();
+  if (!cleanPath.startsWith("/")) cleanPath = `/${cleanPath}`;
+  if (cleanPath === "/" || cleanPath === "/marketplace") {
+    cleanPath = "/car-marketplace";
+  } else if (cleanPath === "/world") {
+    cleanPath = "/3d-world";
+  }
+  const cleanQuery = (query || "").replace(/^\?/, "").trim();
+  return cleanQuery ? `${CANONICAL_SITE_URL}${cleanPath}?${cleanQuery}` : `${CANONICAL_SITE_URL}${cleanPath}`;
+}
+function buildOrganizationSchema() {
+  return {
+    "@context": "https://schema.org",
+    "@type": "Organization",
+    name: "MANIFOLD",
+    url: `${CANONICAL_SITE_URL}/car-marketplace`,
+    logo: ORGANIZATION_LOGO_URL,
+    description: "Verified automotive marketplace in Nigeria connecting buyers with approved dealerships, vehicle details, and inspection support.",
+    email: "concierge@manifold.ng",
+    areaServed: {
+      "@type": "Country",
+      name: "Nigeria"
+    }
+  };
+}
+function buildWebSiteSchema() {
+  return {
+    "@context": "https://schema.org",
+    "@type": "WebSite",
+    name: "MANIFOLD",
+    url: `${CANONICAL_SITE_URL}/car-marketplace`,
+    potentialAction: {
+      "@type": "SearchAction",
+      target: {
+        "@type": "EntryPoint",
+        urlTemplate: `${CANONICAL_SITE_URL}/cars?q={search_term_string}`
+      },
+      "query-input": "required name=search_term_string"
+    }
+  };
+}
+function buildWebPageSchema(params) {
+  return {
+    "@context": "https://schema.org",
+    "@type": "WebPage",
+    name: params.name,
+    description: params.description,
+    url: params.url,
+    isPartOf: {
+      "@type": "WebSite",
+      name: "MANIFOLD",
+      url: `${CANONICAL_SITE_URL}/car-marketplace`
+    }
+  };
+}
+function buildBreadcrumbListSchema(items) {
+  return {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    itemListElement: items.map((item, idx) => ({
+      "@type": "ListItem",
+      position: idx + 1,
+      name: item.name,
+      item: item.url
+    }))
+  };
+}
+function buildVehicleDetailSeo(car, supabaseUrl) {
+  const pathSlug = encodeURIComponent(car.slug || car.id);
+  const canonicalUrl = buildCanonicalUrl(`/cars/${pathSlug}`);
+  const primaryLocation = (car.location || car.state || "Nigeria").split(",")[0].trim();
+  const titleCore = `${car.make} ${car.model} ${car.year}`.trim();
+  const title = `${titleCore} for Sale in ${primaryLocation} | MANIFOLD`;
+  const priceText = typeof car.price === "number" && car.price > 0 ? ` Listed at ${formatNgnCurrency(car.price)}.` : "";
+  const description = `Explore this ${titleCore} listed on MANIFOLD in ${primaryLocation}.${priceText} View specifications, photos, and dealer details to buy with confidence.`.slice(
+    0,
+    160
+  );
+  const rawImages = [car.gallery_image_1_url, car.gallery_image_2_url].map((u) => (u || "").trim()).filter((u) => u && isApprovedVehicleImageUrl(u, supabaseUrl || null));
+  const ogImage = rawImages[0] || DEFAULT_OG_IMAGE_URL;
+  const upperStatus = String(car.status || "").trim().toUpperCase();
+  const isSold = upperStatus === "SOLD";
+  const isPublished = upperStatus === "PUBLISHED";
+  const conditionLower = String(car.condition || "").trim().toLowerCase();
+  const itemCondition = conditionLower === "brand new" || conditionLower === "new" ? "https://schema.org/NewCondition" : "https://schema.org/UsedCondition";
+  const vehicleProductSchema = {
+    "@context": "https://schema.org",
+    "@type": ["Product", "Car"],
+    name: car.title || titleCore,
+    description: (car.description || "").trim() || `${titleCore} ${car.body_type || ""} for sale in ${primaryLocation}, Nigeria.`,
+    url: canonicalUrl,
+    brand: {
+      "@type": "Brand",
+      name: car.make
+    },
+    model: car.model,
+    vehicleModelDate: String(car.year),
+    ...car.body_type ? { bodyType: car.body_type } : {},
+    ...car.transmission ? { vehicleTransmission: car.transmission } : {},
+    ...car.fuel_type ? { fuelType: car.fuel_type } : {},
+    ...car.exterior_color ? { color: car.exterior_color } : {},
+    ...typeof car.mileage === "number" && car.mileage > 0 ? {
+      mileageFromOdo: {
+        "@type": "QuantitativeValue",
+        value: car.mileage,
+        unitCode: "KMT"
+      }
+    } : {},
+    itemCondition,
+    ...rawImages.length > 0 ? { image: rawImages } : {},
+    ...typeof car.price === "number" && car.price > 0 ? {
+      offers: {
+        "@type": "Offer",
+        url: canonicalUrl,
+        priceCurrency: "NGN",
+        price: car.price,
+        availability: isSold ? "https://schema.org/SoldOut" : "https://schema.org/InStock",
+        itemCondition,
+        ...car.dealer?.name ? {
+          seller: {
+            "@type": "AutoDealer",
+            name: car.dealer.name
+          }
+        } : {}
+      }
+    } : {}
+  };
+  const breadcrumbs = buildBreadcrumbListSchema([
+    { name: "Home", url: buildCanonicalUrl("/car-marketplace") },
+    { name: "Marketplace", url: buildCanonicalUrl("/cars") },
+    ...car.make ? [{ name: car.make, url: buildCanonicalUrl("/cars", `make=${encodeURIComponent(car.make)}`) }] : [],
+    { name: car.title || titleCore, url: canonicalUrl }
+  ]);
+  return {
+    title,
+    description,
+    canonicalUrl,
+    robots: isPublished ? "index, follow" : "noindex, follow",
+    ogType: "product",
+    ogImage,
+    jsonLd: [
+      vehicleProductSchema,
+      breadcrumbs,
+      buildWebPageSchema({ name: title, description, url: canonicalUrl })
+    ]
+  };
+}
+function buildDealerStorefrontSeo(dealer) {
+  const canonicalUrl = buildCanonicalUrl(`/dealers/${encodeURIComponent(dealer.permalinkSlug)}`);
+  const locationParts = [dealer.city, dealer.state].filter(Boolean).join(", ") || "Nigeria";
+  const title = `${dealer.name} Showroom in ${locationParts} | MANIFOLD`;
+  const countText = typeof dealer.vehicleCount === "number" && dealer.vehicleCount > 0 ? ` Browse ${dealer.vehicleCount} published vehicle${dealer.vehicleCount === 1 ? "" : "s"}.` : "";
+  const description = `Explore verified listings from ${dealer.name} in ${locationParts} on MANIFOLD.${countText} Compare vehicle specifications and connect directly.`.slice(
+    0,
+    160
+  );
+  const dealerSchema = {
+    "@context": "https://schema.org",
+    "@type": "AutoDealer",
+    name: dealer.name,
+    url: canonicalUrl,
+    address: {
+      "@type": "PostalAddress",
+      ...dealer.city ? { addressLocality: dealer.city } : {},
+      ...dealer.state ? { addressRegion: dealer.state } : {},
+      addressCountry: "NG"
+    }
+  };
+  const breadcrumbs = buildBreadcrumbListSchema([
+    { name: "Home", url: buildCanonicalUrl("/car-marketplace") },
+    { name: "Dealers", url: buildCanonicalUrl("/dealers") },
+    { name: dealer.name, url: canonicalUrl }
+  ]);
+  return {
+    title,
+    description,
+    canonicalUrl,
+    robots: "index, follow",
+    ogType: "website",
+    ogImage: DEFAULT_OG_IMAGE_URL,
+    jsonLd: [
+      dealerSchema,
+      breadcrumbs,
+      buildWebPageSchema({ name: title, description, url: canonicalUrl })
+    ]
+  };
+}
+function buildMarketplaceListingSeo(queryString) {
+  const params = new URLSearchParams((queryString || "").replace(/^\?/, ""));
+  const make = (params.get("make") || "").trim();
+  const bodyType = (params.get("type") || params.get("bodyType") || "").trim();
+  const condition = (params.get("condition") || "").trim();
+  const hasComplexFacet = Boolean(
+    params.get("q") || params.get("ai") || params.get("minPrice") || params.get("maxPrice") || params.get("yearFrom") || params.get("yearTo") || params.get("maxMileage") || params.get("transmission") || params.get("fuelType") || params.get("driveType") || params.get("location") || params.get("sort") || params.get("featured")
+  );
+  const singleMakeOnly = Boolean(make && !bodyType && !condition && !hasComplexFacet);
+  const singleTypeOnly = Boolean(bodyType && !make && !condition && !hasComplexFacet);
+  let title = "Verified Cars for Sale in Nigeria | MANIFOLD Marketplace";
+  let description = "Browse verified cars for sale from approved Nigerian dealerships. Filter by make, model, body type, budget, and location on MANIFOLD.";
+  let canonicalUrl = buildCanonicalUrl("/cars");
+  let robots = "index, follow";
+  if (singleMakeOnly) {
+    title = `${make} Cars for Sale in Nigeria | MANIFOLD Marketplace`;
+    description = `Compare ${make} vehicles for sale from trusted dealerships across Nigeria on MANIFOLD. View prices, specifications, and dealer locations.`;
+    canonicalUrl = buildCanonicalUrl("/cars", `make=${encodeURIComponent(make)}`);
+  } else if (singleTypeOnly) {
+    title = `${bodyType} Cars for Sale in Nigeria | MANIFOLD Marketplace`;
+    description = `Explore ${bodyType} vehicles listed by verified Nigerian dealers on MANIFOLD. Filter by budget, mileage, and location.`;
+    canonicalUrl = buildCanonicalUrl("/cars", `type=${encodeURIComponent(bodyType)}`);
+  } else if (hasComplexFacet || make && bodyType || condition) {
+    robots = "noindex, follow";
+    canonicalUrl = buildCanonicalUrl("/cars");
+  }
+  return {
+    title,
+    description,
+    canonicalUrl,
+    robots,
+    ogType: "website",
+    ogImage: DEFAULT_OG_IMAGE_URL,
+    jsonLd: [
+      buildWebPageSchema({ name: title, description, url: canonicalUrl }),
+      buildBreadcrumbListSchema([
+        { name: "Home", url: buildCanonicalUrl("/car-marketplace") },
+        { name: "Marketplace", url: canonicalUrl }
+      ])
+    ]
+  };
+}
+function getStaticRouteSeo(normalizedRoute, queryString = "") {
+  if (normalizedRoute === "/" || normalizedRoute === "/car-marketplace" || normalizedRoute === "/marketplace") {
+    const url = buildCanonicalUrl("/car-marketplace");
+    const title = "MANIFOLD | Buy Verified Cars in Nigeria";
+    const description = "Discover verified cars for sale in Nigeria on MANIFOLD. Compare vehicle prices, explore trusted dealers and find your next car with confidence.";
+    return {
+      title,
+      description,
+      canonicalUrl: url,
+      robots: "index, follow",
+      ogType: "website",
+      ogImage: DEFAULT_OG_IMAGE_URL,
+      jsonLd: [
+        buildOrganizationSchema(),
+        buildWebSiteSchema(),
+        buildWebPageSchema({ name: title, description, url })
+      ]
+    };
+  }
+  if (normalizedRoute === "/cars") {
+    return buildMarketplaceListingSeo(queryString);
+  }
+  if (normalizedRoute === "/dealers") {
+    const url = buildCanonicalUrl("/dealers");
+    const title = "Verified Car Dealers in Nigeria | MANIFOLD Directory";
+    const description = "Browse approved car dealerships across Lagos, Abuja, and Nigeria on MANIFOLD. Open individual dealer showrooms and inspect live stock.";
+    return {
+      title,
+      description,
+      canonicalUrl: url,
+      robots: "index, follow",
+      ogType: "website",
+      ogImage: DEFAULT_OG_IMAGE_URL,
+      jsonLd: [
+        buildWebPageSchema({ name: title, description, url }),
+        buildBreadcrumbListSchema([
+          { name: "Home", url: buildCanonicalUrl("/car-marketplace") },
+          { name: "Dealers", url }
+        ])
+      ]
+    };
+  }
+  if (normalizedRoute === "/reviews") {
+    const url = buildCanonicalUrl("/reviews");
+    const title = "Car Reviews & Buying Guides in Nigeria | MANIFOLD";
+    const description = "Watch MANIFOLD automotive video reviews, inspection tips, and Nigerian car buying guides before choosing your next vehicle.";
+    return {
+      title,
+      description,
+      canonicalUrl: url,
+      robots: "index, follow",
+      ogType: "website",
+      ogImage: DEFAULT_OG_IMAGE_URL,
+      jsonLd: [
+        buildWebPageSchema({ name: title, description, url }),
+        buildBreadcrumbListSchema([
+          { name: "Home", url: buildCanonicalUrl("/car-marketplace") },
+          { name: "Reviews & Guides", url }
+        ])
+      ]
+    };
+  }
+  if (normalizedRoute === "/car-hunt") {
+    const url = buildCanonicalUrl("/car-hunt");
+    const title = "MANIFOLD Car Hunt | Source Verified Cars in Nigeria";
+    const description = "Submit your budget and preferred model to MANIFOLD Car Hunt. Our specialists source matching vehicles across verified Nigerian dealerships.";
+    return {
+      title,
+      description,
+      canonicalUrl: url,
+      robots: "index, follow",
+      ogType: "website",
+      ogImage: DEFAULT_OG_IMAGE_URL,
+      jsonLd: [
+        buildWebPageSchema({ name: title, description, url }),
+        buildBreadcrumbListSchema([
+          { name: "Home", url: buildCanonicalUrl("/car-marketplace") },
+          { name: "Car Hunt", url }
+        ])
+      ]
+    };
+  }
+  if (normalizedRoute === "/sell-a-car") {
+    const url = buildCanonicalUrl("/sell-a-car");
+    const title = "Sell Your Car in Nigeria | MANIFOLD Marketplace";
+    const description = "List your vehicle or connect with MANIFOLD to reach verified automotive buyers across Nigeria quickly and transparently.";
+    return {
+      title,
+      description,
+      canonicalUrl: url,
+      robots: "index, follow",
+      ogType: "website",
+      ogImage: DEFAULT_OG_IMAGE_URL,
+      jsonLd: [
+        buildWebPageSchema({ name: title, description, url }),
+        buildBreadcrumbListSchema([
+          { name: "Home", url: buildCanonicalUrl("/car-marketplace") },
+          { name: "Sell a Car", url }
+        ])
+      ]
+    };
+  }
+  if (normalizedRoute === "/services") {
+    const url = buildCanonicalUrl("/services");
+    const title = "Vehicle Inspection & Buying Services | MANIFOLD";
+    const description = "Explore MANIFOLD pre-purchase diagnostics, dealer sourcing, buying concierge, and ownership support across Nigeria.";
+    return {
+      title,
+      description,
+      canonicalUrl: url,
+      robots: "index, follow",
+      ogType: "website",
+      ogImage: DEFAULT_OG_IMAGE_URL,
+      jsonLd: [
+        buildWebPageSchema({ name: title, description, url }),
+        buildBreadcrumbListSchema([
+          { name: "Home", url: buildCanonicalUrl("/car-marketplace") },
+          { name: "Services", url }
+        ])
+      ]
+    };
+  }
+  if (normalizedRoute === "/about") {
+    const url = buildCanonicalUrl("/about");
+    const title = "About MANIFOLD | Connected Nigerian Car Marketplace";
+    const description = "Learn how MANIFOLD connects Nigerian vehicle buyers, verified dealerships, inspection support, and automotive services.";
+    return {
+      title,
+      description,
+      canonicalUrl: url,
+      robots: "index, follow",
+      ogType: "website",
+      ogImage: DEFAULT_OG_IMAGE_URL,
+      jsonLd: [
+        buildOrganizationSchema(),
+        buildWebPageSchema({ name: title, description, url }),
+        buildBreadcrumbListSchema([
+          { name: "Home", url: buildCanonicalUrl("/car-marketplace") },
+          { name: "About", url }
+        ])
+      ]
+    };
+  }
+  if (normalizedRoute === "/partners") {
+    const url = buildCanonicalUrl("/partners");
+    const title = "MANIFOLD Partnerships | Dealership & Auto Ecosystem";
+    const description = "Partner with MANIFOLD across automotive dealerships, vehicle inspections, media, and mobility services in Nigeria.";
+    return {
+      title,
+      description,
+      canonicalUrl: url,
+      robots: "index, follow",
+      ogType: "website",
+      ogImage: DEFAULT_OG_IMAGE_URL,
+      jsonLd: [
+        buildWebPageSchema({ name: title, description, url }),
+        buildBreadcrumbListSchema([
+          { name: "Home", url: buildCanonicalUrl("/car-marketplace") },
+          { name: "Partners", url }
+        ])
+      ]
+    };
+  }
+  if (normalizedRoute === "/3d-world" || normalizedRoute === "/world") {
+    const url = buildCanonicalUrl("/3d-world");
+    const title = "MANIFOLD 3D World | Interactive Automotive Showcase";
+    const description = "Drive through MANIFOLD 3D World, explore interactive virtual showrooms, and inspect featured Nigerian dealership vehicles.";
+    return {
+      title,
+      description,
+      canonicalUrl: url,
+      robots: "index, follow",
+      ogType: "website",
+      ogImage: DEFAULT_OG_IMAGE_URL,
+      jsonLd: [
+        buildWebPageSchema({ name: title, description, url }),
+        buildBreadcrumbListSchema([
+          { name: "Home", url: buildCanonicalUrl("/car-marketplace") },
+          { name: "3D World", url }
+        ])
+      ]
+    };
+  }
+  const privateUrl = buildCanonicalUrl(normalizedRoute);
+  const isPrivatePortal = normalizedRoute.startsWith("/admin") || normalizedRoute.startsWith("/dealer");
+  return {
+    title: isPrivatePortal ? "MANIFOLD Portal" : "Page Not Found | MANIFOLD",
+    description: isPrivatePortal ? "MANIFOLD operational management portal." : "The requested page could not be found on MANIFOLD.",
+    canonicalUrl: privateUrl,
+    robots: "noindex, nofollow",
+    ogType: "website",
+    ogImage: DEFAULT_OG_IMAGE_URL,
+    jsonLd: []
+  };
+}
+
+// server/routes/seo.ts
+var SITEMAP_SPLIT_THRESHOLD = 4e4;
+var STATIC_SITEMAP_ROUTES = [
+  { path: "/car-marketplace", changefreq: "daily", priority: "1.0" },
+  { path: "/cars", changefreq: "daily", priority: "0.9" },
+  { path: "/dealers", changefreq: "daily", priority: "0.8" },
+  { path: "/reviews", changefreq: "weekly", priority: "0.7" },
+  { path: "/car-hunt", changefreq: "weekly", priority: "0.7" },
+  { path: "/sell-a-car", changefreq: "weekly", priority: "0.7" },
+  { path: "/services", changefreq: "monthly", priority: "0.7" },
+  { path: "/about", changefreq: "monthly", priority: "0.6" },
+  { path: "/partners", changefreq: "monthly", priority: "0.6" },
+  { path: "/3d-world", changefreq: "weekly", priority: "0.6" }
+];
+function generateRobotsTxt(siteUrl = CANONICAL_SITE_URL) {
+  const cleanSiteUrl = siteUrl.replace(/\/+$/, "");
+  return [
+    "User-agent: *",
+    "Allow: /",
+    "Disallow: /admin/",
+    "Disallow: /dealer/dashboard",
+    "Disallow: /dealer/sign-in",
+    "Disallow: /dealer/register",
+    "Disallow: /dealer/",
+    "Disallow: /api/",
+    "",
+    `Sitemap: ${cleanSiteUrl}/sitemap.xml`,
+    ""
+  ].join("\n");
+}
+function escapeXml(value) {
+  return String(value || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+}
+function escapeHtml(value) {
+  return String(value || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+function formatValidLastMod(rawTimestamp) {
+  if (typeof rawTimestamp !== "string" || !rawTimestamp.trim()) return null;
+  const parsed = Date.parse(rawTimestamp);
+  if (Number.isNaN(parsed)) return null;
+  return new Date(parsed).toISOString();
+}
+function renderUrlSetXml(items) {
+  const urlNodes = items.map((item) => {
+    const parts = [`    <loc>${escapeXml(item.loc)}</loc>`];
+    if (item.lastmod) parts.push(`    <lastmod>${escapeXml(item.lastmod)}</lastmod>`);
+    if (item.changefreq) parts.push(`    <changefreq>${item.changefreq}</changefreq>`);
+    if (item.priority) parts.push(`    <priority>${item.priority}</priority>`);
+    return `  <url>
+${parts.join("\n")}
+  </url>`;
+  }).join("\n");
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    urlNodes,
+    "</urlset>",
+    ""
+  ].join("\n");
+}
+function generateSitemapXml(params) {
+  const base = (params.siteUrl || CANONICAL_SITE_URL).replace(/\/+$/, "");
+  const splitThreshold = Math.max(1, params.splitThreshold ?? SITEMAP_SPLIT_THRESHOLD);
+  const staticItems = STATIC_SITEMAP_ROUTES.map((r) => ({
+    loc: `${base}${r.path}`,
+    changefreq: r.changefreq,
+    priority: r.priority
+  }));
+  const seenCarPaths = /* @__PURE__ */ new Set();
+  const carItems = [];
+  for (const car of params.cars || []) {
+    if (!isPublicCarStatus(car?.status)) continue;
+    const rawSlug = String(car?.slug || car?.id || "").trim();
+    if (!rawSlug) continue;
+    const pathUrl = `/cars/${encodeURIComponent(rawSlug)}`;
+    if (seenCarPaths.has(pathUrl)) continue;
+    seenCarPaths.add(pathUrl);
+    carItems.push({
+      loc: `${base}${pathUrl}`,
+      lastmod: formatValidLastMod(car.updated_at || car.created_at),
+      changefreq: "daily",
+      priority: "0.8"
+    });
+  }
+  const eligibleDealers = (params.dealers || []).filter((d) => {
+    const status = String(d?.dealer_status || "").trim().toLowerCase();
+    return status !== "disapproved" && status !== "suspended";
+  });
+  const dealersWithPermalinks = assignDealerPermalinkSlugs(
+    eligibleDealers.map((d) => ({
+      id: String(d.id),
+      name: d.business_name || d.name || "",
+      slug: d.slug || null,
+      updated_at: d.updated_at || null
+    }))
+  );
+  const seenDealerPaths = /* @__PURE__ */ new Set();
+  const dealerItems = [];
+  for (const dealer of dealersWithPermalinks) {
+    if (!dealer.permalinkSlug) continue;
+    const pathUrl = `/dealers/${encodeURIComponent(dealer.permalinkSlug)}`;
+    if (seenDealerPaths.has(pathUrl)) continue;
+    seenDealerPaths.add(pathUrl);
+    dealerItems.push({
+      loc: `${base}${pathUrl}`,
+      lastmod: formatValidLastMod(dealer.updated_at),
+      changefreq: "weekly",
+      priority: "0.7"
+    });
+  }
+  const section = (params.section || "").trim().toLowerCase();
+  if (section === "static") {
+    return { xml: renderUrlSetXml(staticItems), found: true, urlCount: staticItems.length };
+  }
+  if (section === "dealers") {
+    return { xml: renderUrlSetXml(dealerItems), found: true, urlCount: dealerItems.length };
+  }
+  if (section.startsWith("cars-")) {
+    const pageNum = Number(section.slice("cars-".length));
+    if (!Number.isInteger(pageNum) || pageNum < 1) {
+      return { xml: "", found: false, urlCount: 0 };
+    }
+    const startIdx = (pageNum - 1) * splitThreshold;
+    const slice = carItems.slice(startIdx, startIdx + splitThreshold);
+    if (slice.length === 0 && pageNum > 1) {
+      return { xml: "", found: false, urlCount: 0 };
+    }
+    return { xml: renderUrlSetXml(slice), found: true, urlCount: slice.length };
+  }
+  if (section) {
+    return { xml: "", found: false, urlCount: 0 };
+  }
+  const allItems = [...staticItems, ...carItems, ...dealerItems];
+  if (allItems.length > splitThreshold) {
+    const childSitemaps = [
+      `${base}/sitemap-static.xml`,
+      ...dealerItems.length > 0 ? [`${base}/sitemap-dealers.xml`] : []
+    ];
+    const totalCarChunks = Math.max(1, Math.ceil(carItems.length / splitThreshold));
+    for (let i = 1; i <= totalCarChunks; i += 1) {
+      childSitemaps.push(`${base}/sitemap-cars-${i}.xml`);
+    }
+    const indexXml = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+      ...childSitemaps.map((loc) => `  <sitemap>
+    <loc>${escapeXml(loc)}</loc>
+  </sitemap>`),
+      "</sitemapindex>",
+      ""
+    ].join("\n");
+    return { xml: indexXml, found: true, urlCount: allItems.length };
+  }
+  return { xml: renderUrlSetXml(allItems), found: true, urlCount: allItems.length };
+}
+var PUBLIC_DEALER_SEO_CANDIDATES = [
+  "id, business_name, slug, city, state, is_verified, dealer_status, joined_year",
+  "id, name, business_name, slug, city, state, is_verified, dealer_status, joined_year",
+  "id, business_name, slug, city, state, is_verified, joined_year",
+  "id, name, slug, city, state, is_verified, joined_year"
+];
+async function fetchPublicDealersForSeo(client) {
+  if (!client) return { ok: false, dealers: [] };
+  let query = await client.from("public_dealers").select("id, name, business_name, slug, city, state, is_verified, dealer_status, joined_year");
+  if (query?.error) {
+    const adminOrClient = getSupabaseAdminClient() ?? client;
+    for (const cols of PUBLIC_DEALER_SEO_CANDIDATES) {
+      query = await adminOrClient.from("dealers").select(cols);
+      if (!query.error) break;
+      if (query.error?.code !== "42703") break;
+    }
+  }
+  if (query?.error) {
+    return { ok: false, dealers: [] };
+  }
+  const eligible = (query.data || []).filter((d) => {
+    const status = String(d?.dealer_status || "").trim().toLowerCase();
+    return status !== "disapproved" && status !== "suspended";
+  }).map((d) => sanitizePublicDealerPayload(d)).filter(Boolean).map((d) => ({
+    id: String(d.id),
+    name: String(d.business_name || d.name || "MANIFOLD Dealership"),
+    slug: d.slug || null,
+    city: String(d.city || "Lagos"),
+    state: String(d.state || "Lagos"),
+    verified_partner: Boolean(d.is_verified ?? d.verified_partner ?? false),
+    dealer_status: d.dealer_status || void 0,
+    joined_year: Number(d.joined_year) || 2024
+  }));
+  return {
+    ok: true,
+    dealers: assignDealerPermalinkSlugs(eligible)
+  };
+}
+function mapServerRowToVehicleSeoInput(row) {
+  const dealer = row?.dealers || null;
+  let gallery1 = row?.gallery_image_1_url || null;
+  let gallery2 = row?.gallery_image_2_url || null;
+  if (Array.isArray(row?.car_images) && row.car_images.length > 0) {
+    const img1 = row.car_images.find((img) => img.position === 1);
+    const img2 = row.car_images.find((img) => img.position === 2);
+    if (img1?.image_url) gallery1 = img1.image_url;
+    if (img2?.image_url) gallery2 = img2.image_url;
+  }
+  return {
+    id: String(row.id),
+    slug: row.slug || String(row.id),
+    title: String(row.title || `${row.year || ""} ${row.make || ""} ${row.model || ""}`.trim()),
+    make: String(row.make || ""),
+    model: String(row.model || ""),
+    year: Number(row.year) || 2024,
+    trim: row.trim || row.variant || void 0,
+    body_type: row.body_type || void 0,
+    condition: row.condition || void 0,
+    transmission: row.transmission || void 0,
+    fuel_type: row.fuel_type || void 0,
+    mileage: typeof row.mileage === "number" ? row.mileage : Number(row.mileage) || void 0,
+    exterior_color: row.exterior_color || void 0,
+    price: typeof row.price === "number" ? row.price : Number(row.price) || void 0,
+    location: row.location || row.state || "Nigeria",
+    state: row.state || void 0,
+    status: row.status || "PUBLISHED",
+    description: row.description || void 0,
+    gallery_image_1_url: gallery1,
+    gallery_image_2_url: gallery2,
+    dealer: dealer ? {
+      name: String(dealer.business_name || dealer.name || ""),
+      city: dealer.city || void 0,
+      state: dealer.state || void 0
+    } : row.dealer_name ? { name: String(row.dealer_name) } : void 0
+  };
+}
+async function fetchSingleCarForSeo(client, slugOrId, supabaseUrl) {
+  const listRes = await fetchPublicCarsFromSupabase(client);
+  if (listRes.ok) {
+    const matched = listRes.cars.find(
+      (c) => String(c.slug || "") === slugOrId || String(c.id || "") === slugOrId
+    );
+    if (matched) return { found: true, row: matched };
+  }
+  const adminOrClient = getSupabaseAdminClient() ?? client;
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  let carCols = [...PUBLIC_CAR_COLUMN_LIST];
+  let queryRes = { data: null, error: null };
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    let q = adminOrClient.from("cars").select(carCols.join(", "));
+    q = UUID_RE.test(slugOrId) ? q.eq("id", slugOrId) : q.eq("slug", slugOrId);
+    queryRes = await q.maybeSingle();
+    if (!queryRes.error) break;
+    const missingCol = extractMissingColumnFromError(queryRes.error);
+    if (missingCol && carCols.includes(missingCol)) {
+      carCols = carCols.filter((c) => c !== missingCol);
+      continue;
+    }
+    break;
+  }
+  if (queryRes.error) {
+    return { found: false, row: null };
+  }
+  const row = queryRes?.data;
+  const upperStatus = String(row?.status || "").trim().toUpperCase();
+  if (!row || upperStatus !== "PUBLISHED" && upperStatus !== "SOLD" && upperStatus !== "RESERVED") {
+    return { found: false, row: null };
+  }
+  const [imagesRes, dealerRes] = await Promise.allSettled([
+    adminOrClient.from("car_images").select(PUBLIC_CAR_IMAGE_COLUMNS).eq("car_id", row.id),
+    row.dealer_id ? adminOrClient.from("dealers").select("id, name, business_name, slug, city, state, is_verified, dealer_status, joined_year").eq("id", row.dealer_id).maybeSingle() : Promise.resolve({ data: null })
+  ]);
+  const rawImages = imagesRes.status === "fulfilled" && Array.isArray(imagesRes.value?.data) ? imagesRes.value.data : [];
+  const safeImages = rawImages.filter(
+    (img) => isApprovedVehicleImageUrl(img?.image_url, supabaseUrl)
+  );
+  const rawDealer = dealerRes.status === "fulfilled" ? dealerRes.value?.data || null : null;
+  return {
+    found: true,
+    row: {
+      ...sanitizePublicCarRow(row),
+      gallery_image_1_url: isApprovedVehicleImageUrl(row?.gallery_image_1_url, supabaseUrl) ? row.gallery_image_1_url : null,
+      gallery_image_2_url: isApprovedVehicleImageUrl(row?.gallery_image_2_url, supabaseUrl) ? row.gallery_image_2_url : null,
+      car_images: safeImages,
+      dealers: sanitizePublicDealerPayload(rawDealer)
+    }
+  };
+}
+function buildSemanticNavLinksHtml() {
+  return [
+    '<nav aria-label="Primary">',
+    '<a href="/car-marketplace">Home</a>',
+    '<a href="/cars">Marketplace</a>',
+    '<a href="/dealers">Verified Dealers</a>',
+    '<a href="/reviews">Reviews &amp; Guides</a>',
+    '<a href="/car-hunt">Car Hunt</a>',
+    '<a href="/sell-a-car">Sell a Car</a>',
+    '<a href="/services">Services</a>',
+    '<a href="/about">About MANIFOLD</a>',
+    '<a href="/partners">Partners</a>',
+    "</nav>"
+  ].join(" ");
+}
+function buildSemanticPageSummaryHtml(params) {
+  return [
+    '<main class="manifold-ssr-shell" style="font-family:Plus Jakarta Sans,sans-serif;max-width:960px;margin:0 auto;padding:32px 16px;">',
+    `<header>${buildSemanticNavLinksHtml()}</header>`,
+    `<h1 style="font-size:2rem;font-weight:800;color:#071A2B;margin-top:24px;">${escapeHtml(params.heading)}</h1>`,
+    `<p style="color:#4B5563;line-height:1.6;">${escapeHtml(params.description)}</p>`,
+    params.extraHtml || "",
+    "</main>"
+  ].join("\n");
+}
+function replaceOrInsertHeadTag(html, pattern, replacement) {
+  if (pattern.test(html)) {
+    return html.replace(pattern, replacement);
+  }
+  return html.replace(/<\/head>/i, `  ${replacement}
+  </head>`);
+}
+function injectSeoIntoHtml(baseHtml, seo, semanticBodyHtml = "") {
+  let out = baseHtml;
+  out = replaceOrInsertHeadTag(
+    out,
+    /<title>[\s\S]*?<\/title>/i,
+    `<title>${escapeHtml(seo.title)}</title>`
+  );
+  out = replaceOrInsertHeadTag(
+    out,
+    /<meta\s+name=["']description["'][^>]*>/i,
+    `<meta name="description" content="${escapeHtml(seo.description)}" />`
+  );
+  out = replaceOrInsertHeadTag(
+    out,
+    /<meta\s+name=["']robots["'][^>]*>/i,
+    `<meta name="robots" content="${escapeHtml(seo.robots)}" />`
+  );
+  out = replaceOrInsertHeadTag(
+    out,
+    /<link\s+rel=["']canonical["'][^>]*>/i,
+    `<link rel="canonical" href="${escapeHtml(seo.canonicalUrl)}" />`
+  );
+  out = replaceOrInsertHeadTag(
+    out,
+    /<meta\s+property=["']og:type["'][^>]*>/i,
+    `<meta property="og:type" content="${escapeHtml(seo.ogType)}" />`
+  );
+  out = replaceOrInsertHeadTag(
+    out,
+    /<meta\s+property=["']og:title["'][^>]*>/i,
+    `<meta property="og:title" content="${escapeHtml(seo.title)}" />`
+  );
+  out = replaceOrInsertHeadTag(
+    out,
+    /<meta\s+property=["']og:description["'][^>]*>/i,
+    `<meta property="og:description" content="${escapeHtml(seo.description)}" />`
+  );
+  out = replaceOrInsertHeadTag(
+    out,
+    /<meta\s+property=["']og:url["'][^>]*>/i,
+    `<meta property="og:url" content="${escapeHtml(seo.canonicalUrl)}" />`
+  );
+  out = replaceOrInsertHeadTag(
+    out,
+    /<meta\s+property=["']og:image["'][^>]*>/i,
+    `<meta property="og:image" content="${escapeHtml(seo.ogImage)}" />`
+  );
+  out = replaceOrInsertHeadTag(
+    out,
+    /<meta\s+name=["']twitter:card["'][^>]*>/i,
+    `<meta name="twitter:card" content="summary_large_image" />`
+  );
+  out = replaceOrInsertHeadTag(
+    out,
+    /<meta\s+name=["']twitter:title["'][^>]*>/i,
+    `<meta name="twitter:title" content="${escapeHtml(seo.title)}" />`
+  );
+  out = replaceOrInsertHeadTag(
+    out,
+    /<meta\s+name=["']twitter:description["'][^>]*>/i,
+    `<meta name="twitter:description" content="${escapeHtml(seo.description)}" />`
+  );
+  out = replaceOrInsertHeadTag(
+    out,
+    /<meta\s+name=["']twitter:image["'][^>]*>/i,
+    `<meta name="twitter:image" content="${escapeHtml(seo.ogImage)}" />`
+  );
+  out = out.replace(
+    /<script\b[^>]*id=["']manifold-structured-data["'][^>]*>[\s\S]*?<\/script>\s*/gi,
+    ""
+  );
+  if (seo.jsonLd && seo.jsonLd.length > 0) {
+    const serialized = JSON.stringify(seo.jsonLd.length === 1 ? seo.jsonLd[0] : seo.jsonLd).replace(
+      /</g,
+      "\\u003c"
+    );
+    out = out.replace(
+      /<\/head>/i,
+      `  <script id="manifold-structured-data" type="application/ld+json">${serialized}</script>
+  </head>`
+    );
+  }
+  if (semanticBodyHtml) {
+    out = out.replace(
+      /<div\s+id=["']root["']\s*><\/div>/i,
+      `<div id="root">${semanticBodyHtml}</div>`
+    );
+  }
+  return out;
+}
+var DEFAULT_FALLBACK_HTML_TEMPLATE = [
+  "<!doctype html>",
+  '<html lang="en">',
+  "  <head>",
+  '    <meta charset="UTF-8" />',
+  '    <meta name="viewport" content="width=device-width, initial-scale=1.0" />',
+  "    <title>MANIFOLD | Buy Verified Cars in Nigeria</title>",
+  '    <meta name="description" content="Discover verified cars for sale in Nigeria on MANIFOLD. Compare vehicle prices, explore trusted dealers and find your next car with confidence." />',
+  '    <meta name="robots" content="index, follow" />',
+  '    <link rel="canonical" href="https://manifold.com.ng/car-marketplace" />',
+  "  </head>",
+  "  <body>",
+  '    <div id="root"></div>',
+  "  </body>",
+  "</html>"
+].join("\n");
+function loadBaseIndexHtml() {
+  const candidates = [
+    path2.resolve(process.cwd(), "dist", "index.html"),
+    path2.resolve(process.cwd(), "index.html")
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs2.existsSync(candidate)) {
+        return fs2.readFileSync(candidate, "utf8");
+      }
+    } catch {
+    }
+  }
+  return DEFAULT_FALLBACK_HTML_TEMPLATE;
+}
+async function resolveSeoAndHtmlForRequest(rawUrl, baseHtml) {
+  const parsed = parseManifoldRoute(rawUrl);
+  const env = getServerEnv();
+  const client = getSupabaseAdminClient() ?? getSupabaseClient();
+  const supabaseUrl = env.supabaseUrl || null;
+  if (!parsed.isKnownRoute) {
+    const seo2 = getStaticRouteSeo("/404");
+    const html2 = injectSeoIntoHtml(
+      baseHtml,
+      seo2,
+      buildSemanticPageSummaryHtml({
+        heading: "Page Not Found",
+        description: seo2.description
+      })
+    );
+    return { status: 404, html: html2, seo: seo2 };
+  }
+  if (parsed.scope === "admin" || parsed.scope === "dealer") {
+    const seo2 = getStaticRouteSeo(parsed.normalizedRoute);
+    const html2 = injectSeoIntoHtml(
+      baseHtml,
+      seo2,
+      buildSemanticPageSummaryHtml({
+        heading: "MANIFOLD Portal",
+        description: seo2.description
+      })
+    );
+    return { status: 200, html: html2, seo: seo2 };
+  }
+  if (parsed.normalizedRoute === "/cars/:slug" && parsed.slug) {
+    if (client) {
+      const carLookup = await fetchSingleCarForSeo(client, parsed.slug, supabaseUrl);
+      if (!carLookup.found || !carLookup.row) {
+        const notFoundSeo = getStaticRouteSeo("/404");
+        const html3 = injectSeoIntoHtml(
+          baseHtml,
+          notFoundSeo,
+          buildSemanticPageSummaryHtml({
+            heading: "Vehicle Not Found",
+            description: "The requested vehicle listing could not be found on MANIFOLD."
+          })
+        );
+        return { status: 404, html: html3, seo: notFoundSeo };
+      }
+      const vehicleInput = mapServerRowToVehicleSeoInput(carLookup.row);
+      const seo2 = buildVehicleDetailSeo(vehicleInput, supabaseUrl);
+      const priceLine = typeof vehicleInput.price === "number" && vehicleInput.price > 0 ? `<p>Price: \u20A6${vehicleInput.price.toLocaleString("en-NG")}</p>` : "";
+      const extraLinks = [
+        priceLine,
+        `<p>Make: <a href="/cars?make=${encodeURIComponent(vehicleInput.make)}">${escapeHtml(vehicleInput.make)}</a> \xB7 Location: ${escapeHtml(vehicleInput.location || "Nigeria")}</p>`,
+        vehicleInput.body_type ? `<p>Category: <a href="/cars?type=${encodeURIComponent(vehicleInput.body_type)}">${escapeHtml(vehicleInput.body_type)}</a></p>` : ""
+      ].filter(Boolean).join("\n");
+      const html2 = injectSeoIntoHtml(
+        baseHtml,
+        seo2,
+        buildSemanticPageSummaryHtml({
+          heading: vehicleInput.title,
+          description: seo2.description,
+          extraHtml: extraLinks
+        })
+      );
+      return { status: 200, html: html2, seo: seo2 };
+    }
+    const fallbackCarSeo = {
+      title: "Vehicle Details | MANIFOLD",
+      description: "Inspect vehicle details and verified dealer information on MANIFOLD.",
+      canonicalUrl: buildCanonicalUrl(`/cars/${encodeURIComponent(parsed.slug)}`),
+      robots: "noindex, follow",
+      ogType: "product",
+      ogImage: getStaticRouteSeo("/cars").ogImage,
+      jsonLd: []
+    };
+    return {
+      status: 200,
+      html: injectSeoIntoHtml(baseHtml, fallbackCarSeo),
+      seo: fallbackCarSeo
+    };
+  }
+  if ((parsed.normalizedRoute === "/dealers/:dealerSlug" || parsed.normalizedRoute === "/:dealerSlug") && parsed.dealerSlug) {
+    const dealersRes = await fetchPublicDealersForSeo(client);
+    const matchedDealer = dealersRes.ok ? resolveDealerByPermalinkSlug(parsed.dealerSlug, dealersRes.dealers) : null;
+    if (dealersRes.ok && !matchedDealer) {
+      const notFoundSeo = getStaticRouteSeo("/404");
+      const html2 = injectSeoIntoHtml(
+        baseHtml,
+        notFoundSeo,
+        buildSemanticPageSummaryHtml({
+          heading: "Page Not Found",
+          description: notFoundSeo.description
+        })
+      );
+      return { status: 404, html: html2, seo: notFoundSeo };
+    }
+    if (matchedDealer) {
+      const seo2 = buildDealerStorefrontSeo({
+        name: matchedDealer.name,
+        permalinkSlug: matchedDealer.permalinkSlug,
+        city: matchedDealer.city,
+        state: matchedDealer.state
+      });
+      const html2 = injectSeoIntoHtml(
+        baseHtml,
+        seo2,
+        buildSemanticPageSummaryHtml({
+          heading: `${matchedDealer.name} Showroom`,
+          description: seo2.description,
+          extraHtml: `<p>Location: ${escapeHtml([matchedDealer.city, matchedDealer.state].filter(Boolean).join(", "))} \xB7 <a href="/dealers">All MANIFOLD Dealers</a></p>`
+        })
+      );
+      return { status: 200, html: html2, seo: seo2 };
+    }
+    const fallbackDealerSeo = getStaticRouteSeo("/dealers");
+    return {
+      status: 200,
+      html: injectSeoIntoHtml(baseHtml, fallbackDealerSeo),
+      seo: fallbackDealerSeo
+    };
+  }
+  const seo = getStaticRouteSeo(parsed.normalizedRoute, parsed.queryString);
+  const staticHeadingMap = {
+    "/car-marketplace": "Find the right car. With confidence.",
+    "/cars": "Verified Cars for Sale in Nigeria",
+    "/dealers": "Verified Car Dealers in Nigeria",
+    "/reviews": "Real Car Reviews & Nigerian Buying Guides",
+    "/car-hunt": "MANIFOLD Car Hunt Sourcing Concierge",
+    "/sell-a-car": "Sell Your Car in Nigeria with MANIFOLD",
+    "/services": "Vehicle Inspection & Automotive Services",
+    "/about": "About MANIFOLD Auto Ecosystem",
+    "/partners": "MANIFOLD Strategic Automotive Partnerships",
+    "/3d-world": "MANIFOLD 3D World Virtual Showrooms"
+  };
+  const extraHomeLinks = parsed.normalizedRoute === "/car-marketplace" ? [
+    '<section aria-label="Popular Categories">',
+    '<a href="/cars?type=SUV">SUV Cars for Sale</a> \xB7 ',
+    '<a href="/cars?type=Sedan">Sedan Cars for Sale</a> \xB7 ',
+    '<a href="/cars?type=Pickup">Pickup Trucks for Sale</a> \xB7 ',
+    '<a href="/cars?make=Toyota">Toyota Cars</a> \xB7 ',
+    '<a href="/cars?make=Lexus">Lexus Cars</a> \xB7 ',
+    '<a href="/cars?make=Mercedes-Benz">Mercedes-Benz Cars</a>',
+    "</section>"
+  ].join("") : "";
+  const html = injectSeoIntoHtml(
+    baseHtml,
+    seo,
+    buildSemanticPageSummaryHtml({
+      heading: staticHeadingMap[parsed.normalizedRoute] || seo.title,
+      description: seo.description,
+      extraHtml: extraHomeLinks
+    })
+  );
+  return { status: 200, html, seo };
+}
+async function handleRobotsTxt(_req, res) {
+  res.setHeader("Content-Type", "text/plain; charset=utf-8");
+  res.setHeader("Cache-Control", "public, max-age=3600, s-maxage=3600");
+  res.status(200).send(generateRobotsTxt(CANONICAL_SITE_URL));
+}
+async function fetchSitemapEntities() {
+  const client = getSupabaseAdminClient() ?? getSupabaseClient();
+  if (!client) {
+    return { cars: [], dealers: [] };
+  }
+  const [carsSettled, dealersSettled] = await Promise.allSettled([
+    fetchPublicCarsFromSupabase(client),
+    fetchPublicDealersForSeo(client)
+  ]);
+  const cars = carsSettled.status === "fulfilled" && carsSettled.value.ok ? carsSettled.value.cars.map((c) => ({
+    id: String(c.id),
+    slug: c.slug || null,
+    status: c.status,
+    updated_at: c.updated_at || null,
+    created_at: c.created_at || null
+  })) : [];
+  const dealers = dealersSettled.status === "fulfilled" && dealersSettled.value.ok ? dealersSettled.value.dealers.map((d) => ({
+    id: d.id,
+    name: d.name,
+    slug: d.slug || null,
+    city: d.city,
+    state: d.state,
+    verified_partner: d.verified_partner,
+    dealer_status: d.dealer_status,
+    joined_year: d.joined_year
+  })) : [];
+  return { cars, dealers };
+}
+async function handleSitemapXml(_req, res) {
+  const { cars, dealers } = await fetchSitemapEntities();
+  const result = generateSitemapXml({ cars, dealers, siteUrl: CANONICAL_SITE_URL });
+  res.setHeader("Content-Type", "application/xml; charset=utf-8");
+  res.setHeader("Cache-Control", "public, max-age=300, s-maxage=900");
+  res.status(200).send(result.xml);
+}
+async function handleSitemapSectionXml(req, res) {
+  const section = String(req.params.section || "").trim();
+  const { cars, dealers } = await fetchSitemapEntities();
+  const result = generateSitemapXml({
+    cars,
+    dealers,
+    siteUrl: CANONICAL_SITE_URL,
+    section
+  });
+  if (!result.found) {
+    res.status(404).setHeader("Content-Type", "text/plain; charset=utf-8").send("Sitemap not found.");
+    return;
+  }
+  res.setHeader("Content-Type", "application/xml; charset=utf-8");
+  res.setHeader("Cache-Control", "public, max-age=300, s-maxage=900");
+  res.status(200).send(result.xml);
+}
+var router9 = Router14();
+router9.get("/robots.txt", standardApiLimiter, handleRobotsTxt);
+router9.get("/sitemap.xml", standardApiLimiter, handleSitemapXml);
+router9.get("/sitemap-:section.xml", standardApiLimiter, handleSitemapSectionXml);
+router9.get("/render", standardApiLimiter, async (req, res) => {
+  const pathParam = typeof req.query.__path === "string" ? req.query.__path : "/";
+  const extraParams = new URLSearchParams();
+  for (const [key, val] of Object.entries(req.query)) {
+    if (key === "__path" || key === "__route") continue;
+    if (typeof val === "string") {
+      extraParams.append(key, val);
+    } else if (Array.isArray(val)) {
+      val.forEach((v) => {
+        if (typeof v === "string") extraParams.append(key, v);
+      });
+    }
+  }
+  const normalizedPath = pathParam.startsWith("/") ? pathParam : `/${pathParam}`;
+  const queryString = extraParams.toString();
+  const targetUrl = queryString ? `${normalizedPath}?${queryString}` : normalizedPath;
+  const baseHtml = loadBaseIndexHtml();
+  const rendered = await resolveSeoAndHtmlForRequest(targetUrl, baseHtml);
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", "public, max-age=60, s-maxage=300");
+  res.status(rendered.status).send(rendered.html);
+});
+var seoRouter = router9;
+
 // server/app.ts
 function createApp() {
   getServerEnv();
@@ -14810,6 +16257,10 @@ function createApp() {
   app2.use("/api/inquiries", inquiriesRouter);
   app2.use("/api/cars", carBuyerEngagementRouter);
   app2.use("/api/cars", carsRouter);
+  app2.get("/robots.txt", handleRobotsTxt);
+  app2.get("/sitemap.xml", handleSitemapXml);
+  app2.get("/sitemap-:section.xml", handleSitemapSectionXml);
+  app2.use("/api/seo", seoRouter);
   app2.use("/api/ai", aiRouter);
   app2.use("/api", (_req, res) => {
     res.status(404).json({ error: "API endpoint not found." });

@@ -1,0 +1,10 @@
+User-agent: *
+Allow: /
+Disallow: /admin/
+Disallow: /dealer/dashboard
+Disallow: /dealer/sign-in
+Disallow: /dealer/register
+Disallow: /dealer/
+Disallow: /api/
+
+Sitemap: https://manifold.com.ng/sitemap.xml

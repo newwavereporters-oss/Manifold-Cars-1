@@ -22,6 +22,12 @@ import {
   dealerSubscriptionRouter,
   subscriptionPlansRouter,
 } from './routes/subscriptions.js';
+import {
+  handleRobotsTxt,
+  handleSitemapSectionXml,
+  handleSitemapXml,
+  seoRouter,
+} from './routes/seo.js';
 
 export function createApp() {
   // Ensure server environment variables are loaded
@@ -59,6 +65,10 @@ export function createApp() {
   app.use('/api/inquiries', inquiriesRouter);
   app.use('/api/cars', carBuyerEngagementRouter);
   app.use('/api/cars', carsRouter);
+  app.get('/robots.txt', handleRobotsTxt);
+  app.get('/sitemap.xml', handleSitemapXml);
+  app.get('/sitemap-:section.xml', handleSitemapSectionXml);
+  app.use('/api/seo', seoRouter);
   app.use('/api/ai', aiRouter);
 
   // Explicit 404 JSON handler for unmatched /api/* routes so API requests never fall through to SPA HTML
