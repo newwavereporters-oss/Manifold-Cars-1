@@ -337,7 +337,7 @@ async function testScenario4MultiStepNavigation() {
   const draftId = getOrCreateStableDraftId({ userId, sourceCarId: null, storage });
 
   assert.equal(clampDraftStep(0), 1);
-  assert.equal(clampDraftStep(99), 6);
+  assert.equal(clampDraftStep(99), 5);
   assert.equal(clampDraftStep(NaN), 1);
 
   const controller = createCarListingAutosaveController({
@@ -346,7 +346,7 @@ async function testScenario4MultiStepNavigation() {
     persistFn: (input) => saveCarListingDraftToSupabase(input, db),
   });
 
-  for (const step of [2, 5, 6]) {
+  for (const step of [2, 4, 5]) {
     const ok = await controller.flushNow({
       draftId,
       userId,
@@ -361,7 +361,7 @@ async function testScenario4MultiStepNavigation() {
   controller.dispose();
 
   const loaded = await loadAndReconcileListingDraft({ userId, sourceCarId: null, storage }, db);
-  assert.equal(loaded.draft?.currentStep, 6);
+  assert.equal(loaded.draft?.currentStep, 5);
   console.log('✓ Scenario 4: Multi-step navigation persistence & bounds passed');
 }
 
@@ -527,7 +527,7 @@ async function testScenario7PublishCleanupAndZeroDuplicates() {
     userId,
     dealerId: 'dealer-7',
     sourceCarId: null,
-    currentStep: 6,
+    currentStep: 5,
     payload: makePayload(),
   });
   c.dispose();
@@ -550,6 +550,7 @@ async function testScenario7PublishCleanupAndZeroDuplicates() {
   const editPageSrc = readProjectFile('src/pages/dealer/DealerEditCarPage.tsx');
   assert.ok(addPageSrc.includes('cleanupCarListingDraftAfterPublish'));
   assert.ok(addPageSrc.includes('submissionAttemptIdRef'));
+  assert.ok(addPageSrc.includes('Submit Vehicle Listing'));
   assert.ok(editPageSrc.includes('cleanupCarListingDraftAfterPublish'));
   console.log('✓ Scenario 7: Publish cleanup, failure retention & zero duplicate submission guard passed');
 }

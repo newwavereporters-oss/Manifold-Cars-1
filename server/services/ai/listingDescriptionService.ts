@@ -70,6 +70,16 @@ export const ListingCopyInputSchema = z.object({
     .enum(['book_inspection', 'request_video_walkaround', 'concierge_enquiry'])
     .default('concierge_enquiry'),
   customInstructions: z.string().trim().max(400).optional(),
+  assistantNotes: z
+    .object({
+      keyFeatures: z.string().trim().max(400).optional(),
+      mechanicalCondition: z.string().trim().max(400).optional(),
+      serviceHistory: z.string().trim().max(400).optional(),
+      highlights: z.string().trim().max(400).optional(),
+      upgrades: z.string().trim().max(400).optional(),
+      knownDefects: z.string().trim().max(400).optional(),
+    })
+    .optional(),
 });
 
 export type ListingCopyInput = z.infer<typeof ListingCopyInputSchema>;
@@ -171,19 +181,32 @@ export async function generateDealerListingCopy(
   const instructions = `You are MANIFOLD Listing Intelligence, writing for Nigeria's verified automotive concierge marketplace.
 
 CRITICAL NON-FABRICATION RULES:
-1. NEVER invent features, service history, accident-free status, "first body", "buy and drive", duty papers/customs status, warranty, or inspection results unless explicitly provided in the Verified Vehicle Facts or Dealer Notes.
-2. ONLY mention attributes present in the supplied payload. If a field is omitted, do NOT guess or mention it.
-3. NEVER include dealer phone numbers, WhatsApp numbers, or direct contact bypassing MANIFOLD Concierge.
-4. Keep "seo_title" factual (e.g. "${input.make} ${input.model}${input.year ? ` (${input.year})` : ''} | MANIFOLD"). Keep the main listing title strictly as Make + Model (${input.make} ${input.model}).
-5. Generate exactly 5 factual selling_highlights as crisp single-line statements.
-6. Tone: ${input.tone}; Target Buyer: ${input.targetBuyer}; Length target: ${lengthGuidance}; Approach: ${input.approach}; Selling Angle: ${input.sellingAngle}; Call to Action: ${input.callToAction}.
-7. Action mode: ${actionGuidanceMap[input.action]}`;
+1. NEVER invent vehicle features, mechanical condition, service or maintenance history, accident-free status, "first body", "buy and drive", duty papers/customs status, ownership history, mileage, warranty, or inspection results unless explicitly provided in the Verified Vehicle Facts or Verified Dealer Notes.
+2. ONLY mention attributes present in the supplied payload. If a field or note is omitted or empty, do NOT guess, infer, or mention it.
+3. If knownDefects is provided, disclose them honestly and professionally without minimizing or fabricating repairs.
+4. NEVER include dealer phone numbers, WhatsApp numbers, or direct contact bypassing MANIFOLD Concierge.
+5. Keep "seo_title" factual (e.g. "${input.make} ${input.model}${input.year ? ` (${input.year})` : ''} | MANIFOLD"). Keep the main listing title strictly as Make + Model (${input.make} ${input.model}).
+6. Generate exactly 5 factual selling_highlights as crisp single-line statements grounded solely in verified facts.
+7. Tone: ${input.tone}; Target Buyer: ${input.targetBuyer}; Length target: ${lengthGuidance}; Approach: ${input.approach}; Selling Angle: ${input.sellingAngle}; Call to Action: ${input.callToAction}.
+8. Action mode: ${actionGuidanceMap[input.action]}`;
+
+  const cleanAssistantNotes = input.assistantNotes
+    ? Object.fromEntries(
+        Object.entries(input.assistantNotes).filter(
+          ([, val]) => typeof val === 'string' && val.trim().length > 0
+        )
+      )
+    : undefined;
 
   const promptPayload = {
     verifiedVehicleFacts: knownSpecs,
     existingDescription:
       input.action !== 'generate' && input.currentDescription ? input.currentDescription : undefined,
-    dealerNotes: input.customInstructions || undefined,
+    verifiedDealerNotes:
+      cleanAssistantNotes && Object.keys(cleanAssistantNotes).length > 0
+        ? cleanAssistantNotes
+        : undefined,
+    additionalInstructions: input.customInstructions || undefined,
   };
 
   const result = await runStructuredJsonResponse<{

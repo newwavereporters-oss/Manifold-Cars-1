@@ -1434,20 +1434,20 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
             </div>
           </div>
 
-          {/* SECTION 2: PRICING */}
+          {/* SECTION 2: PRICING & LOCATION */}
           <div
             ref={(el) => {
               sectionRefs.current[2] = el;
             }}
             onFocusCapture={() => handleStepChange(2, false)}
-            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-4 transition ${
-              currentStep === 2 ? 'border-[#071A2B]/30' : 'border-gray-200'
+            className={`bg-white rounded-2xl p-6 sm:p-8 border space-y-6 transition ${
+              currentStep === 2 ? 'border-[#071A2B]/40' : 'border-slate-200'
             }`}
           >
-            <div className="flex items-center gap-2 border-b border-gray-100 pb-3">
+            <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
               <DollarSign className="w-5 h-5 text-[#EF233C]" />
               <h2 className="text-sm font-bold uppercase tracking-wider text-gray-900">
-                2. Pricing
+                2. Pricing &amp; Location
               </h2>
             </div>
 
@@ -1509,35 +1509,34 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
               </div>
             </div>
 
-            {/* DEALER PRICING INTELLIGENCE LIVE PREVIEW */}
             {priceCalc && priceCalc.applicable && (
-              <div className="p-4 rounded-2xl bg-gradient-to-r from-red-50/70 to-slate-50 border border-red-100 shadow-sm space-y-3">
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     <TrendingUp className="w-4 h-4 text-[#EF233C]" />
-                    <span className="text-xs font-bold text-gray-900 font-display">
+                    <span className="text-xs font-bold text-gray-900">
                       Pricing Intelligence · {priceCalc.ruleName || 'Commission Tier'}
                     </span>
                   </div>
-                  <span className="text-[11px] font-extrabold text-[#EF233C] bg-red-100/70 border border-red-200 px-2.5 py-0.5 rounded-full">
+                  <span className="text-xs font-bold text-[#EF233C] tabular-nums">
                     {priceCalc.commissionPercentage}% Success Fee
                   </span>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3 pt-2 border-t border-gray-200/60 text-xs">
+                <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-200 text-xs">
                   <div>
-                    <span className="text-[10px] uppercase font-bold text-gray-500 block">
+                    <span className="text-[11px] font-semibold text-gray-500 block">
                       Estimated MANIFOLD Fee
                     </span>
-                    <span className="font-extrabold text-gray-800 text-sm">
+                    <span className="font-bold text-gray-800 text-sm tabular-nums">
                       ₦{priceCalc.estimatedCommission.toLocaleString()}
                     </span>
                   </div>
                   <div>
-                    <span className="text-[10px] uppercase font-bold text-gray-500 block">
+                    <span className="text-[11px] font-semibold text-gray-500 block">
                       Estimated Dealership Net Proceeds
                     </span>
-                    <span className="font-extrabold text-emerald-600 text-sm">
+                    <span className="font-bold text-emerald-700 text-sm tabular-nums">
                       ₦{priceCalc.estimatedDealerProceeds.toLocaleString()}
                     </span>
                   </div>
@@ -1557,80 +1556,64 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
               location={location}
               askingPrice={Number(price.replace(/[^0-9.]/g, '')) || undefined}
             />
+
+            <div className="pt-4 border-t border-slate-100 space-y-4">
+              <div className="flex items-center gap-2">
+                <MapPin className="w-4 h-4 text-[#EF233C]" />
+                <h3 className="text-xs font-bold uppercase tracking-wider text-gray-700">
+                  Vehicle Location
+                </h3>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5">
+                    Location / Area
+                  </label>
+                  <input
+                    type="text"
+                    value={location}
+                    onChange={(e) => setLocation(e.target.value)}
+                    className="w-full h-10 px-3 text-xs bg-gray-50 border border-gray-200 rounded-xl font-medium text-gray-800 focus:outline-none focus:border-[#EF233C]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5">
+                    State
+                  </label>
+                  <select
+                    value={state}
+                    onChange={(e) => setState(e.target.value)}
+                    className="w-full h-10 px-3 text-xs bg-gray-50 border border-gray-200 rounded-xl font-medium text-gray-800 focus:outline-none focus:border-[#EF233C]"
+                  >
+                    <option value="Lagos">Lagos</option>
+                    <option value="Abuja (FCT)">Abuja (FCT)</option>
+                    <option value="Rivers">Rivers</option>
+                    <option value="Oyo">Oyo</option>
+                    <option value="Edo">Edo</option>
+                  </select>
+                </div>
+              </div>
+            </div>
           </div>
 
-          {/* SECTION 3: LOCATION */}
+          {/* SECTION 3: DESCRIPTION */}
           <div
             ref={(el) => {
               sectionRefs.current[3] = el;
             }}
             onFocusCapture={() => handleStepChange(3, false)}
-            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-4 transition ${
-              currentStep === 3 ? 'border-[#071A2B]/30' : 'border-gray-200'
+            className={`bg-white rounded-2xl p-6 sm:p-8 border space-y-4 transition ${
+              currentStep === 3 ? 'border-[#071A2B]/40' : 'border-slate-200'
             }`}
           >
-            <div className="flex items-center gap-2 border-b border-gray-100 pb-3">
-              <MapPin className="w-5 h-5 text-[#EF233C]" />
-              <h2 className="text-sm font-bold uppercase tracking-wider text-gray-900">
-                3. Location
-              </h2>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5">
-                  Location / Area
-                </label>
-                <input
-                  type="text"
-                  value={location}
-                  onChange={(e) => setLocation(e.target.value)}
-                  className="w-full h-10 px-3 text-xs bg-gray-50 border border-gray-200 rounded-xl font-medium text-gray-800 focus:outline-none focus:border-[#EF233C]"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5">
-                  State
-                </label>
-                <select
-                  value={state}
-                  onChange={(e) => setState(e.target.value)}
-                  className="w-full h-10 px-3 text-xs bg-gray-50 border border-gray-200 rounded-xl font-medium text-gray-800 focus:outline-none focus:border-[#EF233C]"
-                >
-                  <option value="Lagos">Lagos</option>
-                  <option value="Abuja (FCT)">Abuja (FCT)</option>
-                  <option value="Rivers">Rivers</option>
-                  <option value="Oyo">Oyo</option>
-                  <option value="Edo">Edo</option>
-                </select>
-              </div>
-            </div>
-          </div>
-
-          {/* SECTION 4: DESCRIPTION */}
-          <div
-            ref={(el) => {
-              sectionRefs.current[4] = el;
-            }}
-            onFocusCapture={() => handleStepChange(4, false)}
-            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-4 transition ${
-              currentStep === 4 ? 'border-[#071A2B]/30' : 'border-gray-200'
-            }`}
-          >
-            <div className="flex items-center gap-2 border-b border-gray-100 pb-3">
+            <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
               <FileText className="w-5 h-5 text-[#EF233C]" />
               <h2 className="text-sm font-bold uppercase tracking-wider text-gray-900">
-                4. Description
+                3. Vehicle Description
               </h2>
             </div>
-
-            <textarea
-              rows={4}
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              className="w-full p-3.5 text-xs bg-gray-50 border border-gray-200 rounded-xl font-normal text-gray-800 focus:outline-none focus:border-[#EF233C] leading-relaxed"
-            />
 
             <DealerListingAiPanel
               carId={carId}
@@ -1659,77 +1642,24 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
             />
           </div>
 
-          {/* SECTION 5: VIDEO-FIRST (OPTIONAL) */}
+          {/* SECTION 4: PHOTOS & VIDEO */}
           <div
             ref={(el) => {
-              sectionRefs.current[5] = el;
+              sectionRefs.current[4] = el;
             }}
-            onFocusCapture={() => handleStepChange(5, false)}
-            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-5 transition ${
-              currentStep === 5 ? 'border-[#071A2B]/30' : 'border-gray-200'
+            onFocusCapture={() => handleStepChange(4, false)}
+            className={`bg-white rounded-2xl p-6 sm:p-8 border space-y-6 transition ${
+              currentStep === 4 ? 'border-[#071A2B]/40' : 'border-slate-200'
             }`}
           >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-3">
-              <div className="flex items-center gap-2">
-                <Video className="w-5 h-5 text-[#EF233C]" />
-                <h2 className="text-sm font-bold uppercase tracking-wider text-gray-900">
-                  5. Video Review <span className="text-gray-400 font-normal normal-case">(Optional — attach or update anytime)</span>
-                </h2>
-              </div>
-              <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded">
-                Optional
-              </span>
-            </div>
-
-            <DealerVideoMarketingNotice compact />
-
-            <div>
-              <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5">
-                YouTube Video URL <span className="text-gray-400 font-normal lowercase">(optional)</span>
-              </label>
-              <input
-                type="url"
-                value={youtubeUrl}
-                onChange={(e) => setYoutubeUrl(e.target.value)}
-                placeholder="https://www.youtube.com/watch?v=... (optional)"
-                className="w-full h-10 px-3 text-xs bg-gray-50 border border-gray-200 rounded-xl font-medium text-gray-800 focus:outline-none focus:border-[#EF233C]"
-              />
-            </div>
-
-            {derivedVideoId ? (
-              <div className="relative aspect-video rounded-xl overflow-hidden bg-black max-w-md mx-auto">
-                <iframe
-                  src={`https://www.youtube-nocookie.com/embed/${derivedVideoId}`}
-                  title="YouTube video preview"
-                  className="w-full h-full border-0"
-                  allowFullScreen
-                />
-              </div>
-            ) : (
-              <div className="p-4 rounded-2xl bg-gray-50 border border-dashed border-gray-200 text-center text-xs text-gray-500">
-                No YouTube video linked yet. Buyers see a clean <strong>&ldquo;Video loading...&rdquo;</strong> status until you paste a video link here.
-              </div>
-            )}
-          </div>
-
-          {/* SECTION 6: VEHICLE PHOTO GALLERY (UP TO 8 PHOTOS) */}
-          <div
-            ref={(el) => {
-              sectionRefs.current[6] = el;
-            }}
-            onFocusCapture={() => handleStepChange(6, false)}
-            className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-sm space-y-4 transition ${
-              currentStep === 6 ? 'border-[#071A2B]/30' : 'border-gray-200'
-            }`}
-          >
-            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2">
                 <ImageIcon className="w-5 h-5 text-[#EF233C]" />
                 <h2 className="text-sm font-bold uppercase tracking-wider text-gray-900">
-                  6. Vehicle Photo Gallery (Up to 8 Photos)
+                  4. Photos &amp; Video
                 </h2>
               </div>
-              <span className="text-[11px] font-extrabold uppercase px-2.5 py-0.5 rounded-full bg-red-100 text-[#EF233C]">
+              <span className="text-xs font-bold text-slate-600 tabular-nums">
                 {images.length} / 8 Photos
               </span>
             </div>
@@ -1742,10 +1672,53 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
               onChangeImages={setImages}
               disabled={submitting}
             />
+
+            <div className="pt-6 border-t border-slate-200 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Video className="w-4 h-4 text-[#EF233C]" />
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-gray-800">
+                    Vehicle Video <span className="text-gray-400 font-normal normal-case">(Optional)</span>
+                  </h3>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5">
+                  YouTube Video URL <span className="text-gray-400 font-normal lowercase">(optional)</span>
+                </label>
+                <input
+                  type="url"
+                  value={youtubeUrl}
+                  onChange={(e) => setYoutubeUrl(e.target.value)}
+                  placeholder="https://www.youtube.com/watch?v=... (optional)"
+                  className="w-full h-10 px-3 text-xs bg-gray-50 border border-gray-200 rounded-xl font-medium text-gray-800 focus:outline-none focus:border-[#EF233C]"
+                />
+              </div>
+
+              {derivedVideoId && (
+                <div className="relative aspect-video rounded-xl overflow-hidden bg-black max-w-md">
+                  <iframe
+                    src={`https://www.youtube-nocookie.com/embed/${derivedVideoId}`}
+                    title="YouTube video preview"
+                    className="w-full h-full border-0"
+                    allowFullScreen
+                  />
+                </div>
+              )}
+
+              <DealerVideoMarketingNotice compact />
+            </div>
           </div>
 
-          {/* ACTIONS */}
-          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-4">
+          {/* SECTION 5: ACTIONS */}
+          <div
+            ref={(el) => {
+              sectionRefs.current[5] = el;
+            }}
+            onFocusCapture={() => handleStepChange(5, false)}
+            className="bg-white rounded-2xl p-6 sm:p-8 border border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-4"
+          >
             <div className="space-y-1.5">
               <DraftAutosaveStatusBadge autosaveState={autosaveState} onRetrySave={handleRetryAutosave} />
               <p className="text-xs text-gray-500">
@@ -1769,7 +1742,7 @@ export const DealerEditCarPage: React.FC<DealerEditCarPageProps> = ({ carId, nav
                 onClick={() => handleSave(false)}
                 disabled={submitting || !isApproved}
                 title={!isApproved ? 'Admin approval required before publishing' : undefined}
-                className="flex-1 sm:flex-initial px-6 py-3 bg-[#EF233C] hover:bg-[#D90429] text-white text-xs font-bold uppercase rounded-xl transition flex items-center justify-center gap-2 shadow-lg shadow-red-900/30 disabled:opacity-50 disabled:cursor-not-allowed"
+                className="flex-1 sm:flex-initial px-6 py-3 bg-[#EF233C] hover:bg-[#D90429] text-white text-xs font-bold uppercase rounded-xl transition flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {submitting ? (
                   <Loader2 className="w-4 h-4 animate-spin" />

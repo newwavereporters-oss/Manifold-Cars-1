@@ -212,6 +212,15 @@ export type ListingCallToAction =
   | 'request_video_walkaround'
   | 'concierge_enquiry';
 
+export interface ListingAssistantNotes {
+  keyFeatures?: string;
+  mechanicalCondition?: string;
+  serviceHistory?: string;
+  highlights?: string;
+  upgrades?: string;
+  knownDefects?: string;
+}
+
 export interface GenerateListingCopyPayload {
   carId?: string;
   make: string;
@@ -244,6 +253,7 @@ export interface GenerateListingCopyPayload {
   sellingAngle: ListingSellingAngle;
   callToAction: ListingCallToAction;
   customInstructions?: string;
+  assistantNotes?: ListingAssistantNotes;
 }
 
 export interface ListingCopyResponse {

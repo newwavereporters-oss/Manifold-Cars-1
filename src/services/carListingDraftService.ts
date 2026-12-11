@@ -2,12 +2,11 @@ import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import { generateUuid, MAX_VEHICLE_IMAGES } from '../utils/carMedia';
 
 export const CAR_LISTING_STEPS = [
-  { step: 1, key: 'details', label: 'Vehicle Details' },
-  { step: 2, key: 'pricing', label: 'Pricing' },
-  { step: 3, key: 'location', label: 'Location' },
-  { step: 4, key: 'description', label: 'Description' },
-  { step: 5, key: 'video', label: 'Video' },
-  { step: 6, key: 'photos', label: 'Photo Gallery' },
+  { step: 1, key: 'vehicle_info', label: 'Vehicle Information' },
+  { step: 2, key: 'pricing_location', label: 'Pricing & Location' },
+  { step: 3, key: 'description', label: 'Vehicle Description' },
+  { step: 4, key: 'photos_video', label: 'Photos & Video' },
+  { step: 5, key: 'review_submit', label: 'Review & Submit' },
 ] as const;
 
 export const CAR_LISTING_TOTAL_STEPS = CAR_LISTING_STEPS.length;
