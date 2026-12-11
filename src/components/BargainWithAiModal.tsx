@@ -13,7 +13,7 @@ import {
   BadgeDollarSign,
 } from 'lucide-react';
 import { Car } from '../types';
-import { FORMAT_CURRENCY } from '../data/mockCars';
+import { FORMAT_CURRENCY } from '../utils/formatters';
 import {
   buyerEngagementService,
   BuyerEngagementApiError,

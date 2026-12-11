@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { X, ShieldCheck, CheckCircle2, Phone, MessageSquare, Mail, Loader2, AlertCircle } from 'lucide-react';
 import { Car } from '../types';
-import { FORMAT_CURRENCY } from '../data/mockCars';
+import { FORMAT_CURRENCY } from '../utils/formatters';
 import { inquiryService } from '../services/inquiryService';
 import { getCarCardPrimaryImage } from '../utils/carMedia';
 import { WatermarkedVehicleImage } from './WatermarkedVehicleImage';

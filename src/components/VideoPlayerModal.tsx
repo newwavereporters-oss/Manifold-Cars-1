@@ -1,7 +1,7 @@
 import React from 'react';
 import { X, ShieldCheck, PhoneCall, ArrowRight, Video, Image as ImageIcon } from 'lucide-react';
 import { Car } from '../types';
-import { FORMAT_CURRENCY } from '../data/mockCars';
+import { FORMAT_CURRENCY } from '../utils/formatters';
 import { getCarCardPrimaryImage, resolveCarYouTubeVideoId } from '../utils/carMedia';
 import { WatermarkedVehicleImage } from './WatermarkedVehicleImage';
 

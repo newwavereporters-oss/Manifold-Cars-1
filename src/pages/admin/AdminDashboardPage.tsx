@@ -58,7 +58,7 @@ import { AdminDealerManagement } from '../../components/admin/AdminDealerManagem
 import { AdminSubscriptionsView } from '../../components/admin/AdminSubscriptionsView';
 import { WatermarkedVehicleImage } from '../../components/WatermarkedVehicleImage';
 import { useAuth } from '../../context/AuthContext';
-import { FORMAT_CURRENCY, FORMAT_NUMBER } from '../../data/mockCars';
+import { FORMAT_CURRENCY, FORMAT_NUMBER } from '../../utils/formatters';
 import { Car, CarBrand, BodyTypeCategory } from '../../types';
 import { carService } from '../../services/carService';
 import {

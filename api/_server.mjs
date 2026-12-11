@@ -6579,7 +6579,15 @@ var ListingCopyInputSchema = z2.object({
     "reliability_and_low_running_cost"
   ]).default("verified_condition"),
   callToAction: z2.enum(["book_inspection", "request_video_walkaround", "concierge_enquiry"]).default("concierge_enquiry"),
-  customInstructions: z2.string().trim().max(400).optional()
+  customInstructions: z2.string().trim().max(400).optional(),
+  assistantNotes: z2.object({
+    keyFeatures: z2.string().trim().max(400).optional(),
+    mechanicalCondition: z2.string().trim().max(400).optional(),
+    serviceHistory: z2.string().trim().max(400).optional(),
+    highlights: z2.string().trim().max(400).optional(),
+    upgrades: z2.string().trim().max(400).optional(),
+    knownDefects: z2.string().trim().max(400).optional()
+  }).optional()
 });
 var LISTING_OUTPUT_SCHEMA = {
   type: "object",
@@ -6655,17 +6663,24 @@ async function generateDealerListingCopy(input, options) {
   const instructions = `You are MANIFOLD Listing Intelligence, writing for Nigeria's verified automotive concierge marketplace.
 
 CRITICAL NON-FABRICATION RULES:
-1. NEVER invent features, service history, accident-free status, "first body", "buy and drive", duty papers/customs status, warranty, or inspection results unless explicitly provided in the Verified Vehicle Facts or Dealer Notes.
-2. ONLY mention attributes present in the supplied payload. If a field is omitted, do NOT guess or mention it.
-3. NEVER include dealer phone numbers, WhatsApp numbers, or direct contact bypassing MANIFOLD Concierge.
-4. Keep "seo_title" factual (e.g. "${input.make} ${input.model}${input.year ? ` (${input.year})` : ""} | MANIFOLD"). Keep the main listing title strictly as Make + Model (${input.make} ${input.model}).
-5. Generate exactly 5 factual selling_highlights as crisp single-line statements.
-6. Tone: ${input.tone}; Target Buyer: ${input.targetBuyer}; Length target: ${lengthGuidance}; Approach: ${input.approach}; Selling Angle: ${input.sellingAngle}; Call to Action: ${input.callToAction}.
-7. Action mode: ${actionGuidanceMap[input.action]}`;
+1. NEVER invent vehicle features, mechanical condition, service or maintenance history, accident-free status, "first body", "buy and drive", duty papers/customs status, ownership history, mileage, warranty, or inspection results unless explicitly provided in the Verified Vehicle Facts or Verified Dealer Notes.
+2. ONLY mention attributes present in the supplied payload. If a field or note is omitted or empty, do NOT guess, infer, or mention it.
+3. If knownDefects is provided, disclose them honestly and professionally without minimizing or fabricating repairs.
+4. NEVER include dealer phone numbers, WhatsApp numbers, or direct contact bypassing MANIFOLD Concierge.
+5. Keep "seo_title" factual (e.g. "${input.make} ${input.model}${input.year ? ` (${input.year})` : ""} | MANIFOLD"). Keep the main listing title strictly as Make + Model (${input.make} ${input.model}).
+6. Generate exactly 5 factual selling_highlights as crisp single-line statements grounded solely in verified facts.
+7. Tone: ${input.tone}; Target Buyer: ${input.targetBuyer}; Length target: ${lengthGuidance}; Approach: ${input.approach}; Selling Angle: ${input.sellingAngle}; Call to Action: ${input.callToAction}.
+8. Action mode: ${actionGuidanceMap[input.action]}`;
+  const cleanAssistantNotes = input.assistantNotes ? Object.fromEntries(
+    Object.entries(input.assistantNotes).filter(
+      ([, val]) => typeof val === "string" && val.trim().length > 0
+    )
+  ) : void 0;
   const promptPayload = {
     verifiedVehicleFacts: knownSpecs,
     existingDescription: input.action !== "generate" && input.currentDescription ? input.currentDescription : void 0,
-    dealerNotes: input.customInstructions || void 0
+    verifiedDealerNotes: cleanAssistantNotes && Object.keys(cleanAssistantNotes).length > 0 ? cleanAssistantNotes : void 0,
+    additionalInstructions: input.customInstructions || void 0
   };
   const result = await runStructuredJsonResponse({
     instructions,
@@ -15357,7 +15372,7 @@ async function selectCarMediaRows(client, configure) {
 }
 async function persistCarMediaWrite(client, mode, payload, id) {
   const working = { ...payload };
-  for (let attempt = 0; attempt < 12; attempt += 1) {
+  for (let attempt = 0; attempt < 15; attempt += 1) {
     const query = mode === "insert" ? client.from("car_media").insert(working).select("*").single() : client.from("car_media").update(working).eq("id", id).select("*").single();
     const { data, error } = await query;
     if (!error) {
@@ -15367,6 +15382,29 @@ async function persistCarMediaWrite(client, mode, payload, id) {
     if (missingCol && missingCol in working) {
       delete working[missingCol];
       continue;
+    }
+    const msg = String(error?.message || "");
+    const enumMatch = msg.match(
+      /invalid input value for enum\s+(?:[a-z_]+\.)?["']?([a-z0-9_]+)["']?:\s*["']([^"']+)["']/i
+    );
+    if (enumMatch) {
+      const enumName = enumMatch[1].toLowerCase();
+      const badVal = enumMatch[2];
+      if (enumName.includes("media_type") && working.media_type === badVal && badVal !== "youtube_video") {
+        working.media_type = "youtube_video";
+        continue;
+      }
+      if (enumName.includes("video_type") && working.video_type === badVal && badVal !== "full_review") {
+        working.video_type = "full_review";
+        continue;
+      }
+      if (enumName.includes("status") && typeof working.status === "string") {
+        const capitalized = working.status.charAt(0).toUpperCase() + working.status.slice(1).toLowerCase();
+        if (working.status !== capitalized) {
+          working.status = capitalized;
+          continue;
+        }
+      }
     }
     return { data: null, error };
   }
@@ -15378,7 +15416,7 @@ async function listPublicVideoBlogPosts(client, params = {}) {
   const categoryFilter = (params.category || "").trim();
   const searchQuery = (params.q || "").trim().toLowerCase();
   const res = await selectCarMediaRows(client, (query, usePublishedSort) => {
-    let q = query.is("car_id", null).ilike("status", "published");
+    let q = query.is("car_id", null);
     if (usePublishedSort) {
       q = q.order("published_at", { ascending: false, nullsFirst: false });
     }

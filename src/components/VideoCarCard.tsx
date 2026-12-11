@@ -11,7 +11,7 @@ import {
   ArrowRight,
 } from 'lucide-react';
 import { Car } from '../types';
-import { FORMAT_CURRENCY, FORMAT_NUMBER } from '../data/mockCars';
+import { FORMAT_CURRENCY, FORMAT_NUMBER } from '../utils/formatters';
 import {
   getCarCardPrimaryImage,
   getCarVideoAvailability,

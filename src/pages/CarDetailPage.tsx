@@ -24,7 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { Car } from '../types';
-import { FORMAT_CURRENCY, FORMAT_NUMBER } from '../data/mockCars';
+import { FORMAT_CURRENCY, FORMAT_NUMBER } from '../utils/formatters';
 import { VideoCarCard } from '../components/VideoCarCard';
 import { PriceIntelligenceCard } from '../components/ai/PriceIntelligenceCard';
 import { BargainWithAiModal } from '../components/BargainWithAiModal';

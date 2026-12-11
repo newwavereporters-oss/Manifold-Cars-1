@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowRight } from 'lucide-react';
 import { brandService } from '../services/brandService';
 import { Car, CarBrand } from '../types';
-import { FORMAT_NUMBER } from '../data/mockCars';
+import { FORMAT_NUMBER } from '../utils/formatters';
 
 interface BrowseByBrandProps {
   onSelectBrand: (brandName: string) => void;

@@ -1,7 +1,7 @@
 import React, { useMemo } from 'react';
 import { ArrowRight } from 'lucide-react';
 import { Car } from '../types';
-import { FORMAT_NUMBER } from '../data/mockCars';
+import { FORMAT_NUMBER } from '../utils/formatters';
 import { normalizeBodyTypeKey } from '../utils/listingFilters';
 
 interface BrowseByTypeProps {

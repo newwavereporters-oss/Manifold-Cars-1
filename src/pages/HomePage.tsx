@@ -9,7 +9,7 @@ import { WhyManifold } from '../components/WhyManifold';
 import { HowItWorks } from '../components/HowItWorks';
 import { CarHuntBanner } from '../components/CarHuntBanner';
 import { Car } from '../types';
-import { FORMAT_CURRENCY, FORMAT_NUMBER } from '../data/mockCars';
+import { FORMAT_CURRENCY, FORMAT_NUMBER } from '../utils/formatters';
 import { getCarCardPrimaryImage } from '../utils/carMedia';
 import { carService, CarServiceLoadState } from '../services/carService';
 import {

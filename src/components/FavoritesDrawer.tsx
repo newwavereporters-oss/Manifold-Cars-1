@@ -1,7 +1,7 @@
 import React from 'react';
 import { X, Heart, Trash2, ArrowRight, ShieldCheck } from 'lucide-react';
 import { Car } from '../types';
-import { FORMAT_CURRENCY } from '../data/mockCars';
+import { FORMAT_CURRENCY } from '../utils/formatters';
 import { getCarCardPrimaryImage } from '../utils/carMedia';
 import { WatermarkedVehicleImage } from './WatermarkedVehicleImage';
 
